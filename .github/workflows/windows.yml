@@ -42,13 +42,15 @@ jobs:
 
       - name: Install Blood toolchain
         run: |
-          $BloodDir = Join-Path $env:USERPROFILE '.blood\bin'
-          New-Item -ItemType Directory -Path $BloodDir -Force | Out-Null
+          $BloodRoot = Join-Path $env:USERPROFILE '.blood'
+          if (Test-Path -LiteralPath $BloodRoot) { Remove-Item -LiteralPath $BloodRoot -Recurse -Force }
+          New-Item -ItemType Directory -Path $BloodRoot -Force | Out-Null
           $ArchiveName = "blood-$env:BLOOD_VERSION-windows-x86_64.zip"
           $BaseUrl = "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION"
           $ZipPath = Join-Path $env:TEMP $ArchiveName
           $SumsPath = Join-Path $env:TEMP 'blood-SHA256SUMS.txt'
           $ExtractDir = Join-Path $env:TEMP 'blood-windows-extract'
+          if (Test-Path -LiteralPath $ExtractDir) { Remove-Item -LiteralPath $ExtractDir -Recurse -Force }
           Invoke-WebRequest -Uri "$BaseUrl/$ArchiveName" -OutFile $ZipPath
           Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumsPath
           $ExpectedLine = Get-Content -LiteralPath $SumsPath | Where-Object { $_ -match ("\s+" + [regex]::Escape($ArchiveName) + "$") } | Select-Object -First 1
@@ -60,11 +62,17 @@ jobs:
           }
           Write-Host "SHA-256 OK: $ActualHash"
           Expand-Archive -Path $ZipPath -DestinationPath $ExtractDir -Force
-          $Found = Get-ChildItem -LiteralPath $ExtractDir -Filter 'blood.exe' -Recurse | Select-Object -First 1
-          if (-not $Found) { throw "blood.exe not found inside downloaded archive" }
-          Copy-Item -Path (Join-Path $Found.DirectoryName '*') -Destination $BloodDir -Recurse -Force
-          Add-Content -Path $env:GITHUB_PATH -Value $BloodDir
-          & (Join-Path $BloodDir 'blood.exe') --version
+          Copy-Item -Path (Join-Path $ExtractDir '*') -Destination $BloodRoot -Recurse -Force
+          $BloodExe = Get-ChildItem -LiteralPath $BloodRoot -Filter 'blood.exe' -Recurse | Select-Object -First 1
+          if (-not $BloodExe) { throw "blood.exe not found inside downloaded archive" }
+          $Sysroot = Get-ChildItem -LiteralPath $BloodRoot -Filter 'sysroot.k2' -Recurse | Select-Object -First 1
+          if (-not $Sysroot) { throw "std-store/sysroot.k2 not found inside downloaded archive" }
+          Add-Content -Path $env:GITHUB_PATH -Value $BloodExe.DirectoryName
+          Add-Content -Path $env:GITHUB_ENV -Value "BLOOD_STD_STORE=$($Sysroot.DirectoryName)"
+          Write-Host "blood    : $($BloodExe.FullName)"
+          Write-Host "std-store: $($Sysroot.DirectoryName)"
+          $env:BLOOD_STD_STORE = $Sysroot.DirectoryName
+          & $BloodExe.FullName --version
 
       - name: Generate benchmark & smoke fixtures
         run: |
