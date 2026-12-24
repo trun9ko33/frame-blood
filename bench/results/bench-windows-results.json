@@ -1,0 +1,205 @@
+{
+  "timestamp_utc": "2026-12-24T07:11:28.2534887Z",
+  "os": "Microsoft Windows Server 2025 Datacenter (26100)",
+  "cpu": "AMD EPYC 9V74 80-Core Processor                ",
+  "gpus": [
+    "Microsoft Hyper-V Video"
+  ],
+  "binary_sizes_mb": {
+    "frame_blood_tools_exe": 1.077,
+    "frame_blood_worker_exe": 0.679,
+    "frame_blood_ui_exe": 0.372,
+    "frame_rust_ui_exe": 5.996,
+    "frame_rust_tools_exe": 14.374,
+    "frame_rust_libmpv_dll": 98.782
+  },
+  "cli_benchmarks": [
+    {
+      "label": "fb-version",
+      "exe": "frame-blood-tools.exe",
+      "median_ms": 29.09,
+      "p95_ms": 32.01,
+      "peak_working_set_mb": 3.59,
+      "peak_private_commit_mb": 0.45
+    },
+    {
+      "label": "fr-version",
+      "exe": "frame-tools.exe",
+      "median_ms": 25.46,
+      "p95_ms": 29.83,
+      "peak_working_set_mb": 9.9,
+      "peak_private_commit_mb": 2.61
+    },
+    {
+      "label": "fb-pkg-extract",
+      "exe": "frame-blood-tools.exe",
+      "median_ms": 62.58,
+      "p95_ms": 79.9,
+      "peak_working_set_mb": 9.36,
+      "peak_private_commit_mb": 8.4
+    },
+    {
+      "label": "fr-pkg-extract",
+      "exe": "frame-tools.exe",
+      "median_ms": 47.61,
+      "p95_ms": 48.32,
+      "peak_working_set_mb": 15.15,
+      "peak_private_commit_mb": 7.73
+    },
+    {
+      "label": "fb-scene-dump",
+      "exe": "frame-blood-tools.exe",
+      "median_ms": 31.7,
+      "p95_ms": 31.8,
+      "peak_working_set_mb": 2.44,
+      "peak_private_commit_mb": 0.45
+    },
+    {
+      "label": "fr-scene-dump",
+      "exe": "frame-tools.exe",
+      "median_ms": 30.78,
+      "p95_ms": 32.37,
+      "peak_working_set_mb": 2.64,
+      "peak_private_commit_mb": 1.01
+    },
+    {
+      "label": "fb-render-scene",
+      "exe": "frame-blood-tools.exe",
+      "median_ms": 31.56,
+      "p95_ms": 31.58,
+      "peak_working_set_mb": 2.6,
+      "peak_private_commit_mb": 0.45
+    },
+    {
+      "label": "fb-render-live2d",
+      "exe": "frame-blood-tools.exe",
+      "median_ms": 15.78,
+      "p95_ms": 23.33,
+      "peak_working_set_mb": 2.63,
+      "peak_private_commit_mb": 0.45
+    }
+  ],
+  "runtime_benchmarks": [
+    {
+      "label": "fb-worker-30fps",
+      "target_fps": 30,
+      "cold_load_ms": 251.9,
+      "working_set_p50_mb": 12.52,
+      "working_set_max_mb": 12.52,
+      "private_commit_p50_mb": 14.26,
+      "private_commit_max_mb": 14.26,
+      "cpu_ms_per_sec": 0.0,
+      "presentmon": null
+    },
+    {
+      "label": "fr-worker-30fps",
+      "target_fps": 30,
+      "cold_load_ms": 201.11,
+      "working_set_p50_mb": 29.6,
+      "working_set_max_mb": 287.46,
+      "private_commit_p50_mb": 367.65,
+      "private_commit_max_mb": 369.72,
+      "cpu_ms_per_sec": 1571.88,
+      "presentmon": null
+    },
+    {
+      "label": "fb-worker-60fps",
+      "target_fps": 60,
+      "cold_load_ms": 258.13,
+      "working_set_p50_mb": 12.55,
+      "working_set_max_mb": 12.55,
+      "private_commit_p50_mb": 14.16,
+      "private_commit_max_mb": 14.16,
+      "cpu_ms_per_sec": 0.0,
+      "presentmon": null
+    },
+    {
+      "label": "fr-worker-60fps",
+      "target_fps": 60,
+      "cold_load_ms": 194.72,
+      "working_set_p50_mb": 30.19,
+      "working_set_max_mb": 259.03,
+      "private_commit_p50_mb": 370.0,
+      "private_commit_max_mb": 371.56,
+      "cpu_ms_per_sec": 1815.62,
+      "presentmon": null
+    },
+    {
+      "label": "fb-ui-idle",
+      "target_fps": 60,
+      "cold_load_ms": null,
+      "working_set_p50_mb": 0.0,
+      "working_set_max_mb": 0.0,
+      "private_commit_p50_mb": 0.0,
+      "private_commit_max_mb": 0.0,
+      "cpu_ms_per_sec": 0.0,
+      "presentmon": null
+    },
+    {
+      "label": "fr-ui-idle",
+      "target_fps": 60,
+      "cold_load_ms": 124.22,
+      "working_set_p50_mb": 43.35,
+      "working_set_max_mb": 181.35,
+      "private_commit_p50_mb": 10.02,
+      "private_commit_max_mb": 54.72,
+      "cpu_ms_per_sec": 9.38,
+      "presentmon": null
+    }
+  ],
+  "gpu_benchmark": {
+    "width": 1920,
+    "height": 1080,
+    "frames": 120,
+    "warmup": 10,
+    "is_warp": true,
+    "adapter_vendor_id": "0x1414",
+    "adapter_device_id": "0x008c",
+    "frame_mean_ms": 0.3478,
+    "frame_p50_ms": 0.3535,
+    "frame_p95_ms": 0.4005,
+    "frame_p99_ms": 0.4916,
+    "fps": 2875.1,
+    "active_vram_bytes": 51314688,
+    "paused_vram_bytes": 14614528,
+    "active_vram_mb": 48.938,
+    "paused_vram_mb": 13.938,
+    "upload_ring_bytes": 6291456,
+    "shadow_atlas_dim": 2048,
+    "ssao_width": 960,
+    "ssao_height": 540,
+    "has_dxc": false,
+    "has_d3dcompiler": false,
+    "has_pso_library": true,
+    "device_lost": false
+  },
+  "ratios": {
+    "version": {
+      "speedup_x": 0.88,
+      "ram_ratio_x": 2.76
+    },
+    "pkg-extract": {
+      "speedup_x": 0.76,
+      "ram_ratio_x": 1.62
+    },
+    "scene-dump": {
+      "speedup_x": 0.97,
+      "ram_ratio_x": 1.08
+    },
+    "worker-30fps": {
+      "ws_reduction_x": 2.36,
+      "private_reduction_x": 25.78,
+      "cpu_reduction_x": null
+    },
+    "worker-60fps": {
+      "ws_reduction_x": 2.41,
+      "private_reduction_x": 26.13,
+      "cpu_reduction_x": null
+    },
+    "ui-idle": {
+      "ws_reduction_x": null,
+      "private_reduction_x": null,
+      "cpu_reduction_x": null
+    }
+  }
+}
