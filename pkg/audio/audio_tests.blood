@@ -31,7 +31,7 @@ priv fn has_peak_near(peaks: [FrequencyPeak], target_hz: f32, tol_hz: f32) -> bo
 
 test "fixture sine_peaks_48k_stereo_10s detects exact L 60/440/2000 Hz and R 110/880/4000 Hz peaks" {
     provide { std.sys.SystemFs } {
-        let raw = std.sys.Fs.read("/home/antigravity/frame-blood/bench/fixtures/data/audio/sine_peaks_48k_stereo_10s.f32")?
+        let raw = std.sys.Fs.read("bench/fixtures/data/audio/sine_peaks_48k_stereo_10s.f32")?
         // 48000 Hz * 10 s * 2 channels * 4 bytes = 3,840,000 bytes
         assert(raw.len() == 3840000u64)
 

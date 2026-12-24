@@ -488,7 +488,8 @@ pub fn parse_library_json(bytes: [u8]) -> LibraryModel fails { std.json.Bad } {
             } else if f.key_eq("source") {
                 source = ItemSource.from_str(f.value.as_str()?)
             } else if f.key_eq("tags") {
-                while (f.value.next_elem()?) is .Some(te) {
+                let tag_cur = f.value
+                while (tag_cur.next_elem()?) is .Some(te) {
                     tags.push(te.as_str()?)
                 }
             } else if f.key_eq("favorite") {

@@ -2,7 +2,7 @@
 /// Unicode label escaping (#81), binary disk cache roundtrip, built-in manifest, and `@budget(max_heap_allocs: 0)`.
 namespace shader
 
-priv const FIXTURE_DIR: str = "/home/antigravity/frame-blood/bench/fixtures/data/shaders"
+priv const FIXTURE_DIR: str = "bench/fixtures/data/shaders"
 
 priv fn load_common_includes() -> Vec<IncludeEntry> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let lighting = std.sys.Fs.read_text("$FIXTURE_DIR/common/lighting.h")?

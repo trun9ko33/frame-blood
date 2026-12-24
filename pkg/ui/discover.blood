@@ -257,7 +257,8 @@ pub fn parse_wallhaven_json(bytes: [u8], page: u32, req_id: u64) -> DiscoverPage
         total_count = meta.u64_or("total", 0u64)?
     }
     if root.get_field("data")? is .Some(data) {
-        while (data.next_elem()?) is .Some(elem) {
+        let data_cur = data
+        while (data_cur.next_elem()?) is .Some(elem) {
             let id = elem.str_or("id", "")?
             let dl = elem.str_or("path", "")?
             let src = elem.str_or("url", "https://wallhaven.cc/w/$id")?
@@ -306,12 +307,14 @@ pub fn parse_nasa_json(bytes: [u8], page: u32, req_id: u64) -> DiscoverPage fail
             total_count = meta.u64_or("total_hits", 0u64)?
         }
         if col.get_field("items")? is .Some(arr) {
-            while (arr.next_elem()?) is .Some(elem) {
+            let arr_cur = arr
+            while (arr_cur.next_elem()?) is .Some(elem) {
                 let nasa_id: str = ""
                 let title: str = ""
                 let center: str = "NASA"
                 if elem.get_field("data")? is .Some(data_arr) {
-                    if data_arr.next_elem()? is .Some(d0) {
+                    let d_arr_cur = data_arr
+                    if d_arr_cur.next_elem()? is .Some(d0) {
                         nasa_id = d0.str_or("nasa_id", "")?
                         title = d0.str_or("title", nasa_id)?
                         center = d0.str_or("center", "NASA")?
@@ -319,7 +322,8 @@ pub fn parse_nasa_json(bytes: [u8], page: u32, req_id: u64) -> DiscoverPage fail
                 }
                 let preview: str = ""
                 if elem.get_field("links")? is .Some(links) {
-                    while (links.next_elem()?) is .Some(lk) {
+                    let links_cur = links
+                    while (links_cur.next_elem()?) is .Some(lk) {
                         let href = lk.str_or("href", "")?
                         if preview.is_empty() && is_allowed_https_url(href) {
                             preview = href
@@ -363,7 +367,8 @@ pub fn parse_wikimedia_json(bytes: [u8], page: u32, req_id: u64) -> DiscoverPage
     let items: Vec<DiscoverItem> = []
     if root.get_field("query")? is .Some(query) {
         if query.get_field("pages")? is .Some(pages) {
-            while (pages.next_field()?) is .Some(pf) {
+            let pages_cur = pages
+            while (pages_cur.next_field()?) is .Some(pf) {
                 let pval = pf.value
                 let pid = pval.u64_or("pageid", 0u64)?
                 let title = pval.str_or("title", "")?
@@ -374,7 +379,8 @@ pub fn parse_wikimedia_json(bytes: [u8], page: u32, req_id: u64) -> DiscoverPage
                 let size: u64 = 0u64
                 let license: str = "CC"
                 if pval.get_field("imageinfo")? is .Some(ii_arr) {
-                    if ii_arr.next_elem()? is .Some(ii) {
+                    let ii_cur = ii_arr
+                    if ii_cur.next_elem()? is .Some(ii) {
                         url = ii.str_or("url", "")?
                         thumb = ii.str_or("thumburl", "")?
                         w = ii.u64_or("width", 0u64)?
@@ -424,7 +430,8 @@ pub fn parse_workshop_json(bytes: [u8], page: u32, req_id: u64) -> DiscoverPage 
     let items: Vec<DiscoverItem> = []
     if root.get_field("response")? is .Some(resp) {
         if resp.get_field("publishedfiledetails")? is .Some(details) {
-            while (details.next_elem()?) is .Some(elem) {
+            let details_cur = details
+            while (details_cur.next_elem()?) is .Some(elem) {
                 let id = elem.str_or("publishedfileid", "")?
                 let title = elem.str_or("title", id)?
                 let preview = elem.str_or("preview_url", "")?

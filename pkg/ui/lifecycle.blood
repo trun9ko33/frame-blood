@@ -359,12 +359,6 @@ pub fn drop_ui_state(
     mut thumbs: Option<ThumbCacheIndex>,
     mut frame: Option<LayoutFrame>,
 ) {
-    if thumbs is .Some(t) {
-        t.clear()
-    }
-    if frame is .Some(f) {
-        f.clear()
-    }
     thumbs = .None
     frame = .None
     session.tray_minimized = true

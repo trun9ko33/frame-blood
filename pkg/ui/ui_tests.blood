@@ -27,7 +27,7 @@ priv fn hot_i18n_check() -> bool {
 }
 
 test "library_500.json fixture loads, selects O(1) zero-alloc, filters, sorts, and hides (#77)" {
-    let fixture_path = "/home/antigravity/frame-blood/bench/fixtures/data/ui/library_500.json"
+    let fixture_path = "bench/fixtures/data/ui/library_500.json"
     let raw = provide { std.sys.SystemFs } {
         std.sys.Fs.read(fixture_path)?
     }

@@ -2,7 +2,7 @@
 /// language features, step-limit safety, and `@budget(max_heap_allocs: 0)` steady-state tick wrappers.
 namespace script
 
-priv const SCRIPT_DIR: str = "/home/antigravity/frame-blood/bench/fixtures/data/scripts"
+priv const SCRIPT_DIR: str = "bench/fixtures/data/scripts"
 
 priv fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
     std.f64.abs(a - b) <= eps

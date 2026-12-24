@@ -192,7 +192,7 @@ test "PuppetRig 21-bone hierarchy, SIMD skinning, blend early-skip, and zero-all
 test "Live2D clean-room .moc3 fixture parse (sample.moc3), update zero-alloc, and hit test" {
     let bytes = provide { std.sys.SystemFs } {
         try {
-            std.sys.Fs.read("/home/antigravity/frame-blood/bench/fixtures/data/live2d/sample.moc3")?
+            std.sys.Fs.read("bench/fixtures/data/live2d/sample.moc3")?
         } catch {
             std.sys.IoError { .. } => fail Error.InvalidFormat { code: 404u32 }
         }
@@ -263,7 +263,7 @@ test "Live2D rejects bad magic and invalid alignment" {
 test "Real sample.mdl header validates 21-bone MDLV0019 fixture layout" {
     let bytes = provide { std.sys.SystemFs } {
         try {
-            std.sys.Fs.read("/home/antigravity/frame-blood/bench/fixtures/data/sample.mdl")?
+            std.sys.Fs.read("bench/fixtures/data/sample.mdl")?
         } catch {
             std.sys.IoError { .. } => fail Error.InvalidFormat { code: 405u32 }
         }

@@ -1,7 +1,7 @@
 /// Unit, fixture, and zero-allocation budget tests for `scene`.
 namespace scene
 
-priv const FIXTURE_BASE: str = "/home/antigravity/frame-blood/bench/fixtures/data"
+priv const FIXTURE_BASE: str = "bench/fixtures/data"
 
 @budget(max_heap_allocs: 0)
 priv fn jsonc_scan_zero_alloc(src: [u8]) -> u64 fails { Error } {
