@@ -1,14 +1,9 @@
-name: Windows x64 Build & Smoke
+name: Windows x64 Build & Release
 
 on:
   push:
     branches: [main]
-    paths:
-      - "pkg/**"
-      - "apps/**"
-      - "windows/**"
-      - "workspace.blood"
-      - ".github/workflows/windows.yml"
+    tags: ["v*"]
   pull_request:
     paths:
       - "pkg/**"
@@ -22,7 +17,7 @@ permissions:
   contents: read
 
 env:
-  BLOOD_VERSION: "0.0.20"
+  BLOOD_VERSION: "0.0.21"
   CARGO_TERM_COLOR: always
 
 jobs:
@@ -42,22 +37,32 @@ jobs:
             choco install llvm --no-progress -y
           }
           Add-Content -Path $env:GITHUB_PATH -Value 'C:\Program Files\LLVM\bin'
-          clang --version
-          lld-link --version
+          & 'C:\Program Files\LLVM\bin\clang.exe' --version
+          & 'C:\Program Files\LLVM\bin\lld-link.exe' --version
 
       - name: Install Blood toolchain
         run: |
           $BloodDir = Join-Path $env:USERPROFILE '.blood\bin'
           New-Item -ItemType Directory -Path $BloodDir -Force | Out-Null
-          if (-not (Get-Command blood.exe -ErrorAction SilentlyContinue)) {
-            $ZipPath = Join-Path $env:TEMP 'blood-windows.zip'
-            $ExtractDir = Join-Path $env:TEMP 'blood-windows-extract'
-            Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION/blood-$env:BLOOD_VERSION-windows-x86_64.zip" -OutFile $ZipPath
-            Expand-Archive -Path $ZipPath -DestinationPath $ExtractDir -Force
-            $Found = Get-ChildItem -LiteralPath $ExtractDir -Filter 'blood.exe' -Recurse | Select-Object -First 1
-            if (-not $Found) { throw "blood.exe not found inside downloaded archive" }
-            Copy-Item -Path (Join-Path $Found.DirectoryName '*') -Destination $BloodDir -Recurse -Force
+          $ArchiveName = "blood-$env:BLOOD_VERSION-windows-x86_64.zip"
+          $BaseUrl = "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION"
+          $ZipPath = Join-Path $env:TEMP $ArchiveName
+          $SumsPath = Join-Path $env:TEMP 'blood-SHA256SUMS.txt'
+          $ExtractDir = Join-Path $env:TEMP 'blood-windows-extract'
+          Invoke-WebRequest -Uri "$BaseUrl/$ArchiveName" -OutFile $ZipPath
+          Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumsPath
+          $ExpectedLine = Get-Content -LiteralPath $SumsPath | Where-Object { $_ -match ("\s+" + [regex]::Escape($ArchiveName) + "$") } | Select-Object -First 1
+          if (-not $ExpectedLine) { throw "Missing checksum entry for $ArchiveName in SHA256SUMS.txt" }
+          $ExpectedHash = ($ExpectedLine -split '\s+')[0].ToLowerInvariant()
+          $ActualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $ZipPath).Hash.ToLowerInvariant()
+          if ($ActualHash -ne $ExpectedHash) {
+            throw "SHA-256 mismatch for ${ArchiveName}: expected $ExpectedHash got $ActualHash"
           }
+          Write-Host "SHA-256 OK: $ActualHash"
+          Expand-Archive -Path $ZipPath -DestinationPath $ExtractDir -Force
+          $Found = Get-ChildItem -LiteralPath $ExtractDir -Filter 'blood.exe' -Recurse | Select-Object -First 1
+          if (-not $Found) { throw "blood.exe not found inside downloaded archive" }
+          Copy-Item -Path (Join-Path $Found.DirectoryName '*') -Destination $BloodDir -Recurse -Force
           Add-Content -Path $env:GITHUB_PATH -Value $BloodDir
           & (Join-Path $BloodDir 'blood.exe') --version
 
@@ -82,40 +87,101 @@ jobs:
             $Path = Join-Path 'dist\windows-x64' $Exe
             if (-not (Test-Path -LiteralPath $Path)) { throw "Missing artifact: $Path" }
             $Out = & $ObjDump -p $Path | Select-String 'DLL Name:'
-            Write-Host "=== $Exe ==="
+            Write-Host "=== $Exe ($((Get-Item -LiteralPath $Path).Length) bytes) ==="
             $Out | ForEach-Object { Write-Host $_ }
-            if ($Out -match 'libmpv|WebView2Loader') {
+            if ($Out -match 'libmpv|WebView2Loader|d3dcompiler|dxcompiler') {
               throw "Forbidden hard DLL dependency detected in $Exe"
             }
           }
 
       - name: Smoke-test Windows CLI, worker, and UI binaries
         run: |
-          $Tools = 'dist\windows-x64\frame-blood-tools.exe'
+          $Tools = (Resolve-Path 'dist\windows-x64\frame-blood-tools.exe').Path
+          $Worker = (Resolve-Path 'dist\windows-x64\frame-blood-worker.exe').Path
+          $Ui = (Resolve-Path 'dist\windows-x64\frame-blood-ui.exe').Path
+
           & $Tools --version
+          if ($LASTEXITCODE -ne 0) { throw "tools --version failed" }
           & $Tools pkg-extract bench\fixtures\data\sample.pkg $env:TEMP\fb-ci-pkg
+          if ($LASTEXITCODE -ne 0) { throw "tools pkg-extract failed" }
           $Count = (Get-ChildItem -LiteralPath $env:TEMP\fb-ci-pkg -Recurse -File).Count
           if ($Count -lt 69) { throw "Expected >=69 extracted files, got $Count" }
           & $Tools scene-dump bench\fixtures\data\scene
+          if ($LASTEXITCODE -ne 0) { throw "tools scene-dump failed" }
           & $Tools render-scene bench\fixtures\data\scene --out $env:TEMP\fb-ci-scene.png --size 320x180
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $env:TEMP\fb-ci-scene.png)) { throw "tools render-scene failed" }
           & $Tools render-live2d bench\fixtures\data\live2d\sample.moc3 --out $env:TEMP\fb-ci-live2d.png --size 256x256
-          .\dist\windows-x64\frame-blood-worker.exe bench\fixtures\data\scene --seconds 1 --no-pause --no-tray --headless-out $env:TEMP\fb-ci-worker.png
-          .\dist\windows-x64\frame-blood-ui.exe --library bench\fixtures\data\ui\library_500.json --close-to-tray --headless-ticks 5
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $env:TEMP\fb-ci-live2d.png)) { throw "tools render-live2d failed" }
+
+          $wOut = Join-Path $env:TEMP 'fb-ci-worker.png'
+          $wp = Start-Process -FilePath $Worker -ArgumentList @('bench\fixtures\data\scene', '--seconds', '1', '--no-pause', '--no-tray', '--headless-out', $wOut) -Wait -PassThru
+          if ($wp.ExitCode -ne 0) { throw "worker exited with code $($wp.ExitCode)" }
+          if (-not (Test-Path -LiteralPath $wOut) -or (Get-Item -LiteralPath $wOut).Length -eq 0) { throw "worker headless output missing or empty" }
+
+          $up = Start-Process -FilePath $Ui -ArgumentList @('--library', 'bench\fixtures\data\ui\library_500.json', '--close-to-tray', '--headless-ticks', '5') -Wait -PassThru
+          if ($up.ExitCode -ne 0) { throw "ui exited with code $($up.ExitCode)" }
+          Write-Host "All Windows smoke tests PASSED!"
 
       - name: Package portable Windows archive
         run: |
-          Compress-Archive -Path 'dist\windows-x64\frame-blood-*.exe', 'dist\windows-x64\SHA256SUMS.txt', 'LICENSE', 'THIRD_PARTY_NOTICES.txt' `
-            -DestinationPath 'dist\frame-blood-win64-portable.zip' -Force
-          Get-FileHash -Algorithm SHA256 'dist\frame-blood-win64-portable.zip' | ForEach-Object {
-            "$($_.Hash.ToLowerInvariant())  frame-blood-win64-portable.zip"
-          } | Set-Content -Path 'dist\frame-blood-win64-portable.zip.sha256' -Encoding ascii
+          $Tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { 'win64' }
+          $ZipName = if ($env:GITHUB_REF_TYPE -eq 'tag') { "frame-blood-$Tag-win64-portable.zip" } else { 'frame-blood-win64-portable.zip' }
+          $ZipPath = Join-Path 'dist' $ZipName
+          Compress-Archive -Path 'dist\windows-x64\frame-blood-*.exe', 'dist\windows-x64\SHA256SUMS.txt', 'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.txt' `
+            -DestinationPath $ZipPath -Force
+          $Hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $ZipPath).Hash.ToLowerInvariant()
+          Set-Content -Path "$ZipPath.sha256" -Value "$Hash  $ZipName" -Encoding ascii
+          $AllSums = Get-Content -LiteralPath 'dist\windows-x64\SHA256SUMS.txt'
+          $AllSums += "$Hash  $ZipName"
+          Set-Content -Path 'dist\windows-x64\RELEASE_SHA256SUMS.txt' -Value $AllSums -Encoding ascii
 
       - name: Upload Windows portable build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: frame-blood-win64-portable
           path: |
+            dist/frame-blood-*-win64-portable.zip
+            dist/frame-blood-*-win64-portable.zip.sha256
             dist/frame-blood-win64-portable.zip
             dist/frame-blood-win64-portable.zip.sha256
+            dist/windows-x64/frame-blood-*.exe
             dist/windows-x64/SHA256SUMS.txt
+            dist/windows-x64/RELEASE_SHA256SUMS.txt
           if-no-files-found: error
+
+  release:
+    needs: windows-x64
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download built Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: frame-blood-win64-portable
+          path: release-assets
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p publish
+          ZIP=$(find release-assets -type f -name 'frame-blood-*-win64-portable.zip' | head -n 1)
+          test -n "$ZIP"
+          cp "$ZIP" publish/
+          cp "${ZIP}.sha256" publish/
+          find release-assets -type f -name 'frame-blood-*.exe' -exec cp {} publish/ \;
+          SUMS=$(find release-assets -type f -name 'RELEASE_SHA256SUMS.txt' | head -n 1)
+          cp "$SUMS" publish/SHA256SUMS.txt
+          ls -lh publish/
+          if gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" publish/* --clobber -R "${{ github.repository }}"
+          else
+            gh release create "$TAG" publish/* \
+              --title "frame-blood $TAG" \
+              --generate-notes \
+              -R "${{ github.repository }}"
+          fi
