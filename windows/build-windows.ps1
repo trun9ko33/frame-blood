@@ -115,22 +115,47 @@ $C23Flags = @(
     '-DWIN32_LEAN_AND_MEAN', '-DNOMINMAX', '-DUNICODE', '-D_UNICODE', '-DCOBJMACROS'
 ) + $LtoCFlags
 
+$Cpp20Flags = @(
+    '-c', '-std=c++20', '-fno-exceptions', '-fno-rtti', '-O3', '-march=x86-64-v3',
+    '-ffunction-sections', '-fdata-sections', '-fms-runtime-lib=dll',
+    '--target=x86_64-pc-windows-msvc',
+    '-Wall', '-Wextra', '-Werror',
+    '-I', $ScriptDir,
+    '-I', (Join-Path $RepoRoot 'pkg\render\c'),
+    '-I', (Join-Path $RepoRoot 'pkg\audio\c'),
+    '-I', (Join-Path $RepoRoot 'pkg\video\c'),
+    '-I', (Join-Path $RepoRoot 'pkg\web\c'),
+    '-I', (Join-Path $RepoRoot 'pkg\desktop\c'),
+    '-I', (Join-Path $RepoRoot 'pkg\ui\c'),
+    '-DWIN32_LEAN_AND_MEAN', '-DNOMINMAX', '-DUNICODE', '-D_UNICODE'
+) + $LtoCFlags
+
 function Invoke-C23Compile([string]$Src, [string]$Obj, [string[]]$ExtraArgs = @()) {
     Write-Host "  [C23] $(Split-Path -Leaf $Src) -> $(Split-Path -Leaf $Obj)"
     & $Clang @C23Flags @ExtraArgs $Src '-o' $Obj
     if ($LASTEXITCODE -ne 0) { throw "C23 compile failed for $Src (exit $LASTEXITCODE)" }
 }
 
-Write-Host "==> Compiling Windows x64 C23 shims"
-$DesktopObj = Join-Path $ShimDir 'desktop_win.obj'
-$D3D12Obj   = Join-Path $ShimDir 'd3d12_renderer.obj'
-$WasapiObj  = Join-Path $ShimDir 'wasapi_smtc.obj'
-$VideoObj   = Join-Path $ShimDir 'video_win.obj'
-$WebViewObj = Join-Path $ShimDir 'webview2_win.obj'
-$WinHttpObj = Join-Path $ShimDir 'winhttp_win.obj'
-$UiHostObj  = Join-Path $ShimDir 'ui_win_host.obj'
-$RtWorkerObj = Join-Path $ShimDir 'fb_win_runtime_worker.obj'
-$RtUiObj     = Join-Path $ShimDir 'fb_win_runtime_ui.obj'
+function Invoke-Cpp20Compile([string]$Src, [string]$Obj, [string[]]$ExtraArgs = @()) {
+    Write-Host "  [C++20] $(Split-Path -Leaf $Src) -> $(Split-Path -Leaf $Obj)"
+    & $Clang @Cpp20Flags @ExtraArgs $Src '-o' $Obj
+    if ($LASTEXITCODE -ne 0) { throw "C++20 compile failed for $Src (exit $LASTEXITCODE)" }
+}
+
+Write-Host "==> Compiling Windows x64 C23/C++20 shims"
+$DesktopObj     = Join-Path $ShimDir 'desktop_win.obj'
+$D3D12Obj       = Join-Path $ShimDir 'd3d12_renderer.obj'
+$WasapiObj      = Join-Path $ShimDir 'wasapi_smtc.obj'
+$VideoObj       = Join-Path $ShimDir 'video_win.obj'
+$WebViewObj     = Join-Path $ShimDir 'webview2_win.obj'
+$WinHttpObj     = Join-Path $ShimDir 'winhttp_win.obj'
+$UiHostObj      = Join-Path $ShimDir 'ui_win_host.obj'
+$RtWorkerObj    = Join-Path $ShimDir 'fb_win_runtime_worker.obj'
+$RtUiObj        = Join-Path $ShimDir 'fb_win_runtime_ui.obj'
+$WorkerLiveObj  = Join-Path $ShimDir 'fb_worker_live.obj'
+$UiInterObj     = Join-Path $ShimDir 'fb_ui_interactive.obj'
+$EntryWorkerObj = Join-Path $ShimDir 'fb_win_entry_worker.obj'
+$EntryUiObj     = Join-Path $ShimDir 'fb_win_entry_ui.obj'
 
 Invoke-C23Compile (Join-Path $RepoRoot 'pkg\desktop\c\desktop_win.c') $DesktopObj
 Invoke-C23Compile (Join-Path $RepoRoot 'pkg\render\c\d3d12_renderer.c') $D3D12Obj
@@ -141,6 +166,10 @@ Invoke-C23Compile (Join-Path $RepoRoot 'pkg\ui\c\winhttp_win.c') $WinHttpObj
 Invoke-C23Compile (Join-Path $RepoRoot 'pkg\ui\c\ui_win_host.c') $UiHostObj
 Invoke-C23Compile (Join-Path $ScriptDir 'fb_win_runtime.c') $RtWorkerObj @('-DFB_ROLE_WORKER=1')
 Invoke-C23Compile (Join-Path $ScriptDir 'fb_win_runtime.c') $RtUiObj @('-DFB_ROLE_UI=1')
+Invoke-Cpp20Compile (Join-Path $ScriptDir 'fb_worker_live.cpp') $WorkerLiveObj
+Invoke-Cpp20Compile (Join-Path $ScriptDir 'fb_ui_interactive.cpp') $UiInterObj
+Invoke-Cpp20Compile (Join-Path $ScriptDir 'fb_win_entry.cpp') $EntryWorkerObj @('-DFB_ROLE_WORKER=1')
+Invoke-Cpp20Compile (Join-Path $ScriptDir 'fb_win_entry.cpp') $EntryUiObj @('-DFB_ROLE_UI=1')
 
 function Build-Target(
     [string]$Role,
@@ -206,7 +235,7 @@ function Build-Target(
     ) + $LtoLdFlags
 
     if ($Subsystem -eq 'WINDOWS') {
-        $LinkArgs += '/ENTRY:mainCRTStartup'
+        $LinkArgs += '/ENTRY:wWinMainCRTStartup'
     }
     if ($Role -eq 'worker' -or $Role -eq 'ui') {
         $LinkArgs += @(
@@ -235,12 +264,12 @@ Build-Target -Role 'tools' -Entry $CliEntry -ExeName 'frame-blood-tools.exe' -Su
     -ExtraObjs @() -ExtraLibs @()
 
 Build-Target -Role 'worker' -Entry $WorkerEntry -ExeName 'frame-blood-worker.exe' -Subsystem 'WINDOWS' `
-    -ExtraObjs @($D3D12Obj, $WasapiObj, $VideoObj, $WebViewObj, $DesktopObj, $RtWorkerObj) `
-    -ExtraLibs @('user32.lib', 'shell32.lib', 'ole32.lib', 'uuid.lib', 'advapi32.lib', 'd3d12.lib', 'dxgi.lib', 'dxguid.lib', 'mfplat.lib', 'mfreadwrite.lib', 'mfuuid.lib')
+    -ExtraObjs @($D3D12Obj, $WasapiObj, $VideoObj, $WebViewObj, $DesktopObj, $RtWorkerObj, $WorkerLiveObj, $EntryWorkerObj) `
+    -ExtraLibs @('user32.lib', 'gdi32.lib', 'shell32.lib', 'ole32.lib', 'oleaut32.lib', 'uuid.lib', 'advapi32.lib', 'd3d12.lib', 'dxgi.lib', 'dxguid.lib', 'd2d1.lib', 'windowscodecs.lib', 'mf.lib', 'mfplat.lib', 'mfreadwrite.lib', 'mfuuid.lib')
 
 Build-Target -Role 'ui' -Entry $UiEntry -ExeName 'frame-blood-ui.exe' -Subsystem 'WINDOWS' `
-    -ExtraObjs @($DesktopObj, $WinHttpObj, $UiHostObj, $RtUiObj) `
-    -ExtraLibs @('user32.lib', 'shell32.lib', 'ole32.lib', 'uuid.lib', 'advapi32.lib', 'd3d12.lib', 'dxgi.lib', 'dxguid.lib', 'winhttp.lib')
+    -ExtraObjs @($DesktopObj, $WinHttpObj, $UiHostObj, $RtUiObj, $UiInterObj, $EntryUiObj) `
+    -ExtraLibs @('user32.lib', 'gdi32.lib', 'shell32.lib', 'ole32.lib', 'oleaut32.lib', 'uuid.lib', 'advapi32.lib', 'comdlg32.lib', 'dwmapi.lib', 'd3d12.lib', 'dxgi.lib', 'dxguid.lib', 'd2d1.lib', 'dwrite.lib', 'windowscodecs.lib', 'winhttp.lib')
 
 Write-Host "==> Writing SHA256SUMS.txt"
 $SumLines = Get-ChildItem -LiteralPath $OutDir -Filter 'frame-blood-*.exe' | Sort-Object Name | ForEach-Object {

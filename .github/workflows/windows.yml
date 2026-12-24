@@ -127,8 +127,14 @@ jobs:
           if (-not (Test-Path -LiteralPath $wOut) -or (Get-Item -LiteralPath $wOut).Length -eq 0) { throw "worker headless output missing or empty" }
 
           $up = Start-Process -FilePath $Ui -ArgumentList @('--library', 'bench\fixtures\data\ui\library_500.json', '--close-to-tray', '--headless-ticks', '5') -Wait -PassThru
-          if ($up.ExitCode -ne 0) { throw "ui exited with code $($up.ExitCode)" }
-          Write-Host "All Windows smoke tests PASSED!"
+          if ($up.ExitCode -ne 0) { throw "ui headless exited with code $($up.ExitCode)" }
+
+          $gp = Start-Process -FilePath $Ui -ArgumentList @('--gui-smoke', '--library', 'bench\fixtures\data') -Wait -PassThru
+          if ($gp.ExitCode -ne 0) { throw "ui --gui-smoke exited with code $($gp.ExitCode)" }
+
+          $lp = Start-Process -FilePath $Worker -ArgumentList @('bench\fixtures\data\scene', '--seconds', '1', '--no-pause', '--no-tray') -Wait -PassThru
+          if ($lp.ExitCode -ne 0) { throw "worker live exited with code $($lp.ExitCode)" }
+          Write-Host "All Windows smoke tests (CLI + headless + live GUI + live worker) PASSED!"
 
       - name: Package portable Windows archive
         run: |

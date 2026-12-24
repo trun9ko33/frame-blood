@@ -90,11 +90,19 @@ frame-blood-worker <wallpaper_id_or_path> \
 
 ### `frame-blood-ui`
 
+Double-click **`frame-blood-ui.exe`** on Windows 10/11 to launch the **native interactive GPU manager UI** (Direct2D + DirectWrite + WIC + WinHTTP, zero WebView2):
+- **Library**: auto-scans Steam Wallpaper Engine (`libraryfolders.vdf` + `431960`), `%LOCALAPPDATA%\frame-blood\downloads`, and `%APPDATA%\frame-blood\library.json`; drag & drop files/folders or use `+ Add File` / `+ Add Folder`. Single-click selects, double-click applies immediately.
+- **Inspector**: Apply, **Try 60s** (auto-rollback), Stop, live sliders (`Brightness`, `Contrast`, `Saturation`, `Hue`, `Gamma`, `Speed`, `Volume`), `Mute`, `Flip H`, `Flip V`, `Reset`, alignment (`Fill`/`Fit`/`Stretch`/`Center`), `Open Folder`, `Remove`.
+- **Discover / Now Playing / Displays / Settings**: live HTTPS catalog fetch (`Wallhaven`, `NASA`, `Wikimedia`), animated preview, multi-monitor `Per-Display`/`Clone`/`Span`, pause rules, AV-safe autostart, static wallpaper sync, hide desktop icons, 6 languages (`EN`/`VI`/`TR`/`ES`/`AR`/`ZH`).
+- **Tray & Hotkeys**: closing the window hides to the system tray and frees GPU bitmaps (`< 3–5 MiB`); `Ctrl+Alt+P` pause, `Ctrl+Alt+M` mute, `Ctrl+Alt+N` next wallpaper.
+
+Headless / smoke flags are preserved:
+
 ```sh
 frame-blood-ui \
   [--library <library.json>] [--lang <en|tr|es|ar|zh-CN>] \
   [--dump-layout <library|discover|now-playing|displays|settings|inspector|setup>] \
-  [--headless-ticks <N>] [--select <idx>] [--close-to-tray]
+  [--headless-ticks <N>] [--select <idx>] [--close-to-tray] [--gui-smoke]
 ```
 
 ## Regenerating Fixtures

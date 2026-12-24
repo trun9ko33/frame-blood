@@ -106,12 +106,40 @@ C23_CFLAGS=(
     "${LTO_CFLAGS[@]}"
 )
 
+CPP20_CFLAGS=(
+    -c -std=c++20 -fno-exceptions -fno-rtti -O3 -march=x86-64-v3
+    -ffunction-sections -fdata-sections -fms-runtime-lib=dll
+    --target=x86_64-pc-windows-msvc
+    -Wall -Wextra -Werror
+    -isystem "$XWIN/crt/include"
+    -isystem "$XWIN/sdk/include/ucrt"
+    -isystem "$XWIN/sdk/include/um"
+    -isystem "$XWIN/sdk/include/shared"
+    -I"$SCRIPT_DIR"
+    -I"$REPO_ROOT/pkg/render/c"
+    -I"$REPO_ROOT/pkg/audio/c"
+    -I"$REPO_ROOT/pkg/video/c"
+    -I"$REPO_ROOT/pkg/web/c"
+    -I"$REPO_ROOT/pkg/desktop/c"
+    -I"$REPO_ROOT/pkg/ui/c"
+    -DWIN32_LEAN_AND_MEAN -DNOMINMAX -DUNICODE -D_UNICODE
+    "${LTO_CFLAGS[@]}"
+)
+
 compile_c_shim() {
     local src="$1"
     local obj="$2"
     shift 2
     echo "  [C23] $(basename "$src") -> $(basename "$obj")"
     "$CLANG" "${C23_CFLAGS[@]}" "$@" "$src" -o "$obj"
+}
+
+compile_cpp_shim() {
+    local src="$1"
+    local obj="$2"
+    shift 2
+    echo "  [C++20] $(basename "$src") -> $(basename "$obj")"
+    "$CLANG" "${CPP20_CFLAGS[@]}" "$@" "$src" -o "$obj"
 }
 
 need_worker=0
@@ -121,7 +149,7 @@ for t in "${TARGETS[@]}"; do
     [[ "$t" == "ui" ]] && need_ui=1
 done
 
-echo "==> Compiling Windows x64 C23 shims (xwin 10.0.26100, LTO=$USE_LTO, jobs=$JOBS)"
+echo "==> Compiling Windows x64 C23/C++20 shims (xwin 10.0.26100, LTO=$USE_LTO, jobs=$JOBS)"
 if [[ "$need_worker" -eq 1 || "$need_ui" -eq 1 ]]; then
     compile_c_shim "$REPO_ROOT/pkg/desktop/c/desktop_win.c" "$WORK_DIR/shims/desktop_win.obj"
 fi
@@ -131,11 +159,15 @@ if [[ "$need_worker" -eq 1 ]]; then
     compile_c_shim "$REPO_ROOT/pkg/video/c/video_win.c" "$WORK_DIR/shims/video_win.obj"
     compile_c_shim "$REPO_ROOT/pkg/web/c/webview2_win.c" "$WORK_DIR/shims/webview2_win.obj"
     compile_c_shim "$SCRIPT_DIR/fb_win_runtime.c" "$WORK_DIR/shims/fb_win_runtime_worker.obj" -DFB_ROLE_WORKER=1
+    compile_cpp_shim "$SCRIPT_DIR/fb_worker_live.cpp" "$WORK_DIR/shims/fb_worker_live.obj"
+    compile_cpp_shim "$SCRIPT_DIR/fb_win_entry.cpp" "$WORK_DIR/shims/fb_win_entry_worker.obj" -DFB_ROLE_WORKER=1
 fi
 if [[ "$need_ui" -eq 1 ]]; then
     compile_c_shim "$REPO_ROOT/pkg/ui/c/winhttp_win.c" "$WORK_DIR/shims/winhttp_win.obj"
     compile_c_shim "$REPO_ROOT/pkg/ui/c/ui_win_host.c" "$WORK_DIR/shims/ui_win_host.obj"
     compile_c_shim "$SCRIPT_DIR/fb_win_runtime.c" "$WORK_DIR/shims/fb_win_runtime_ui.obj" -DFB_ROLE_UI=1
+    compile_cpp_shim "$SCRIPT_DIR/fb_ui_interactive.cpp" "$WORK_DIR/shims/fb_ui_interactive.obj"
+    compile_cpp_shim "$SCRIPT_DIR/fb_win_entry.cpp" "$WORK_DIR/shims/fb_win_entry_ui.obj" -DFB_ROLE_UI=1
 fi
 
 build_target() {
@@ -189,23 +221,24 @@ build_target() {
     )
 
     if [[ "$subsystem" == "WINDOWS" ]]; then
-        # Blood emits standard C `int main(int argc, char **argv, char **envp)`.
-        entry_args+=("/ENTRY:mainCRTStartup")
+        # fb_win_entry.cpp dispatches headless flags to Blood's `main(argc, argv, envp)`
+        # and normal launches to the native interactive Direct2D UI / live desktop worker.
+        entry_args+=("/ENTRY:wWinMainCRTStartup")
     fi
 
     if [[ "$role" == "worker" ]]; then
         export_args+=("/IMPLIB:$WORK_DIR/$role.lib" "/EXPORT:fb_win_runtime_info" "/EXPORT:fb_win_runtime_get_shims" "/EXPORT:fb_win_runtime_find_shim")
         sys_libs+=(
-            user32.lib shell32.lib ole32.lib uuid.lib advapi32.lib
-            d3d12.lib dxgi.lib dxguid.lib
-            mfplat.lib mfreadwrite.lib mfuuid.lib
+            user32.lib gdi32.lib shell32.lib ole32.lib oleaut32.lib uuid.lib advapi32.lib
+            d3d12.lib dxgi.lib dxguid.lib d2d1.lib windowscodecs.lib
+            mf.lib mfplat.lib mfreadwrite.lib mfuuid.lib
         )
     elif [[ "$role" == "ui" ]]; then
         export_args+=("/IMPLIB:$WORK_DIR/$role.lib" "/EXPORT:fb_win_runtime_info" "/EXPORT:fb_win_runtime_get_shims" "/EXPORT:fb_win_runtime_find_shim")
         sys_libs+=(
-            user32.lib shell32.lib ole32.lib uuid.lib advapi32.lib
-            d3d12.lib dxgi.lib dxguid.lib
-            winhttp.lib
+            user32.lib gdi32.lib shell32.lib ole32.lib oleaut32.lib uuid.lib advapi32.lib
+            comdlg32.lib dwmapi.lib d3d12.lib dxgi.lib dxguid.lib
+            d2d1.lib dwrite.lib windowscodecs.lib winhttp.lib
         )
     fi
 
@@ -267,14 +300,18 @@ for t in "${TARGETS[@]}"; do
                 "$WORK_DIR/shims/video_win.obj" \
                 "$WORK_DIR/shims/webview2_win.obj" \
                 "$WORK_DIR/shims/desktop_win.obj" \
-                "$WORK_DIR/shims/fb_win_runtime_worker.obj"
+                "$WORK_DIR/shims/fb_win_runtime_worker.obj" \
+                "$WORK_DIR/shims/fb_worker_live.obj" \
+                "$WORK_DIR/shims/fb_win_entry_worker.obj"
             ;;
         ui)
             build_target ui "$UI_ENTRY" "frame-blood-ui.exe" "WINDOWS" \
                 "$WORK_DIR/shims/desktop_win.obj" \
                 "$WORK_DIR/shims/winhttp_win.obj" \
                 "$WORK_DIR/shims/ui_win_host.obj" \
-                "$WORK_DIR/shims/fb_win_runtime_ui.obj"
+                "$WORK_DIR/shims/fb_win_runtime_ui.obj" \
+                "$WORK_DIR/shims/fb_ui_interactive.obj" \
+                "$WORK_DIR/shims/fb_win_entry_ui.obj"
             ;;
         *)
             echo "error: unknown target: $t (expected tools, worker, or ui)" >&2
