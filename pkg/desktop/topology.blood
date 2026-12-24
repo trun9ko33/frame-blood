@@ -1,0 +1,375 @@
+/// Multi-monitor topology management, DPI scaling, and per-display / clone / span rect layout.
+namespace desktop
+
+/// Standard 100% Windows DPI baseline.
+pub const DEFAULT_DPI: u32 = 96
+
+/// Axis-aligned rectangle in physical virtual-desktop pixels (`@repr(C)` for Win32 FFI).
+@repr(C)
+@derive(Eq, Copy)
+pub struct PixelRect {
+    pub left: i32 = 0
+    pub top: i32 = 0
+    pub right: i32 = 0
+    pub bottom: i32 = 0
+}
+
+@inline
+pub fn PixelRect.new(left: i32, top: i32, right: i32, bottom: i32) -> PixelRect {
+    PixelRect { left, top, right, bottom }
+}
+
+@inline
+pub fn PixelRect.width(r: PixelRect) -> u32 {
+    let w = r.right.to_i64() - r.left.to_i64()
+    if w > 0i64 { w.to_u32() } else { 0u32 }
+}
+
+@inline
+pub fn PixelRect.height(r: PixelRect) -> u32 {
+    let h = r.bottom.to_i64() - r.top.to_i64()
+    if h > 0i64 { h.to_u32() } else { 0u32 }
+}
+
+@inline
+pub fn PixelRect.area_i64(r: PixelRect) -> i64 {
+    r.width().to_i64() * r.height().to_i64()
+}
+
+@inline
+pub fn PixelRect.is_empty(r: PixelRect) -> bool {
+    r.right <= r.left || r.bottom <= r.top
+}
+
+@inline
+pub fn PixelRect.contains_point(r: PixelRect, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+/// Translates `r` from virtual screen coordinates into parent client coordinates.
+@inline
+pub fn PixelRect.relative_to_origin(r: PixelRect, origin_x: i32, origin_y: i32) -> PixelRect {
+    PixelRect {
+        left: r.left - origin_x,
+        top: r.top - origin_y,
+        right: r.right - origin_x,
+        bottom: r.bottom - origin_y,
+    }
+}
+
+/// Returns `true` when `other` covers `r` within `tolerance_px` on every edge.
+@inline
+pub fn PixelRect.is_covered_by(r: PixelRect, other: PixelRect, tolerance_px: i32) -> bool {
+    let tol = tolerance_px.to_i64()
+    other.left.to_i64() <= r.left.to_i64() + tol
+        && other.top.to_i64() <= r.top.to_i64() + tol
+        && other.right.to_i64() >= r.right.to_i64() - tol
+        && other.bottom.to_i64() >= r.bottom.to_i64() - tol
+}
+
+pub fn PixelRect.union_rect(a: PixelRect, b: PixelRect) -> PixelRect {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    PixelRect {
+        left: if a.left < b.left { a.left } else { b.left },
+        top: if a.top < b.top { a.top } else { b.top },
+        right: if a.right > b.right { a.right } else { b.right },
+        bottom: if a.bottom > b.bottom { a.bottom } else { b.bottom },
+    }
+}
+
+pub fn PixelRect.intersect(a: PixelRect, b: PixelRect) -> PixelRect {
+    let l = if a.left > b.left { a.left } else { b.left }
+    let t = if a.top > b.top { a.top } else { b.top }
+    let r = if a.right < b.right { a.right } else { b.right }
+    let bt = if a.bottom < b.bottom { a.bottom } else { b.bottom }
+    if r <= l || bt <= t {
+        PixelRect { left: 0, top: 0, right: 0, bottom: 0 }
+    } else {
+        PixelRect { left: l, top: t, right: r, bottom: bt }
+    }
+}
+
+@inline
+pub fn PixelRect.to_rect_i(r: PixelRect) -> core.RectI {
+    core.RectI {
+        x: r.left,
+        y: r.top,
+        w: r.width().to_i32(),
+        h: r.height().to_i32(),
+    }
+}
+
+/// Scales a logical DIP integer value to physical pixels at `dpi` (rounded to nearest).
+@inline
+pub fn scale_px(logical: i32, dpi: u32) -> i32 {
+    let eff = if dpi == 0u32 { DEFAULT_DPI } else { dpi }
+    let num = logical.to_i64() * eff.to_i64()
+    if num >= 0i64 {
+        ((num + 48i64) / 96i64).to_i32()
+    } else {
+        ((num - 48i64) / 96i64).to_i32()
+    }
+}
+
+/// Scales a logical DIP float value to physical pixels at `dpi`.
+@inline
+pub fn scale_f32(logical: f32, dpi: u32) -> f32 {
+    let eff = if dpi == 0u32 { DEFAULT_DPI } else { dpi }
+    logical * (eff.to_f32() / 96.0)
+}
+
+/// Returns `true` when two positive display sizes match aspect ratio within 1% (`#85` clone mode).
+@inline
+pub fn clone_aspect_matches(w_a: u32, h_a: u32, w_b: u32, h_b: u32) -> bool {
+    if w_a == 0u32 || h_a == 0u32 || w_b == 0u32 || h_b == 0u32 {
+        return false
+    }
+    let lhs = w_a.to_u64() * h_b.to_u64()
+    let rhs = w_b.to_u64() * h_a.to_u64()
+    let diff = if lhs >= rhs { lhs - rhs } else { rhs - lhs }
+    let max_side = if lhs >= rhs { lhs } else { rhs }
+    diff * 100u64 <= max_side
+}
+
+/// Snapshot of one active physical monitor.
+pub struct MonitorInfo {
+    pub id: u64 = 0
+    pub handle: i64 = 0
+    pub device_name: str = ""
+    pub bounds: PixelRect = PixelRect { left: 0, top: 0, right: 0, bottom: 0 }
+    pub work_area: PixelRect = PixelRect { left: 0, top: 0, right: 0, bottom: 0 }
+    pub dpi_x: u32 = DEFAULT_DPI
+    pub dpi_y: u32 = DEFAULT_DPI
+    pub is_primary: bool = false
+}
+
+pub fn MonitorInfo.new(
+    device_name: str,
+    handle: i64,
+    bounds: PixelRect,
+    work_area: PixelRect,
+    dpi_x: u32,
+    dpi_y: u32,
+    is_primary: bool,
+) -> MonitorInfo {
+    MonitorInfo {
+        id: core.fnv1a_64_str(device_name),
+        handle,
+        device_name: device_name.clone(),
+        bounds,
+        work_area,
+        dpi_x: if dpi_x == 0u32 { DEFAULT_DPI } else { dpi_x },
+        dpi_y: if dpi_y == 0u32 { DEFAULT_DPI } else { dpi_y },
+        is_primary,
+    }
+}
+
+@inline
+pub fn MonitorInfo.scale_factor(m: MonitorInfo) -> f32 {
+    m.dpi_x.to_f32() / DEFAULT_DPI.to_f32()
+}
+
+@inline
+pub fn MonitorInfo.scale_factor_y(m: MonitorInfo) -> f32 {
+    m.dpi_y.to_f32() / DEFAULT_DPI.to_f32()
+}
+
+@inline
+pub fn MonitorInfo.logical_width(m: MonitorInfo) -> f32 {
+    let sx = m.scale_factor()
+    if sx <= 0.0 { m.bounds.width().to_f32() } else { m.bounds.width().to_f32() / sx }
+}
+
+@inline
+pub fn MonitorInfo.logical_height(m: MonitorInfo) -> f32 {
+    let sy = m.scale_factor_y()
+    if sy <= 0.0 { m.bounds.height().to_f32() } else { m.bounds.height().to_f32() / sy }
+}
+
+/// Resolved per-monitor target rect and normalized UV sub-rectangle for rendering.
+@repr(C)
+@derive(Eq, Copy)
+pub struct MonitorSlotRect {
+    pub monitor_index: u64 = 0
+    pub monitor_id: u64 = 0
+    pub handle: i64 = 0
+    pub canvas_rect: PixelRect = PixelRect { left: 0, top: 0, right: 0, bottom: 0 }
+    pub uv_rect: core.Rect = core.Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }
+    pub dpi_scale: f32 = 1.0
+    pub shares_decoder: bool = false
+}
+
+/// Complete multi-monitor layout computed for `PerDisplay`, `Clone`, or `Span` mode.
+pub struct TopologyLayout {
+    pub mode: core.SpanMode = .PerDisplay
+    pub virtual_bounds: PixelRect = PixelRect { left: 0, top: 0, right: 0, bottom: 0 }
+    pub shared_surface_w: u32 = 0
+    pub shared_surface_h: u32 = 0
+    pub slots: Vec<MonitorSlotRect>
+}
+
+/// Minimal monitor topology delta between two snapshots.
+pub struct TopologyDiff {
+    pub added: Vec<u64>
+    pub updated: Vec<u64>
+    pub removed: Vec<u64>
+}
+
+pub fn TopologyDiff.is_empty(d: TopologyDiff) -> bool {
+    d.added.is_empty() && d.updated.is_empty() && d.removed.is_empty()
+}
+
+/// Computes the union bounding box spanning all active monitors (handles negative origins).
+pub fn compute_virtual_bounds(monitors: [MonitorInfo]) -> PixelRect {
+    let n = monitors.len()
+    if n == 0u64 {
+        return PixelRect { left: 0, top: 0, right: 0, bottom: 0 }
+    }
+    let acc: PixelRect = monitors[0u64].bounds
+    for i in 1u64..n {
+        acc = acc.union_rect(monitors[i].bounds)
+    }
+    acc
+}
+
+/// Computes aspect-preserving cover UV crop when sampling a `src_w x src_h` frame on `dst_w x dst_h`.
+priv fn compute_cover_uv(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> core.Rect {
+    if src_w == 0u32 || src_h == 0u32 || dst_w == 0u32 || dst_h == 0u32 {
+        return core.Rect.new(0.0, 0.0, 1.0, 1.0)
+    }
+    let src_ar = src_w.to_f32() / src_h.to_f32()
+    let dst_ar = dst_w.to_f32() / dst_h.to_f32()
+    if dst_ar > src_ar {
+        let h = src_ar / dst_ar
+        core.Rect.new(0.0, (1.0 - h) * 0.5, 1.0, h)
+    } else if dst_ar < src_ar {
+        let w = dst_ar / src_ar
+        core.Rect.new((1.0 - w) * 0.5, 0.0, w, 1.0)
+    } else {
+        core.Rect.new(0.0, 0.0, 1.0, 1.0)
+    }
+}
+
+/// Calculates per-monitor canvas rects, shared composition surface dims, and UV sub-rects.
+pub fn compute_layout(monitors: [MonitorInfo], mode: core.SpanMode) -> TopologyLayout {
+    let n = monitors.len()
+    let vb = compute_virtual_bounds(monitors)
+    let slots: Vec<MonitorSlotRect> = Vec.with_capacity<MonitorSlotRect>(n)
+    let max_w: u32 = 0u32
+    let max_h: u32 = 0u32
+
+    for i in 0u64..n {
+        let mw = monitors[i].bounds.width()
+        let mh = monitors[i].bounds.height()
+        if mw > max_w { max_w = mw }
+        if mh > max_h { max_h = mh }
+    }
+
+    let vb_w = vb.width()
+    let vb_h = vb.height()
+    let inv_w = if vb_w > 0u32 { 1.0 / vb_w.to_f32() } else { 0.0 }
+    let inv_h = if vb_h > 0u32 { 1.0 / vb_h.to_f32() } else { 0.0 }
+
+    let shared_w: u32 = match mode {
+        .PerDisplay => 0u32
+        .Clone => max_w
+        .Span => vb_w
+    }
+    let shared_h: u32 = match mode {
+        .PerDisplay => 0u32
+        .Clone => max_h
+        .Span => vb_h
+    }
+
+    for i in 0u64..n {
+        let m_bounds = monitors[i].bounds
+        let m_id = monitors[i].id
+        let m_handle = monitors[i].handle
+        let m_dpi = monitors[i].scale_factor()
+        let mw = m_bounds.width()
+        let mh = m_bounds.height()
+
+        let canvas = match mode {
+            .PerDisplay => PixelRect.new(0, 0, mw.to_i32(), mh.to_i32())
+            .Clone => PixelRect.new(0, 0, mw.to_i32(), mh.to_i32())
+            .Span => m_bounds.relative_to_origin(vb.left, vb.top)
+        }
+        let uv = match mode {
+            .PerDisplay => core.Rect.new(0.0, 0.0, 1.0, 1.0)
+            .Clone => compute_cover_uv(max_w, max_h, mw, mh)
+            .Span => core.Rect.new(
+                canvas.left.to_f32() * inv_w,
+                canvas.top.to_f32() * inv_h,
+                mw.to_f32() * inv_w,
+                mh.to_f32() * inv_h,
+            )
+        }
+        let share = match mode {
+            .PerDisplay => false
+            .Clone => clone_aspect_matches(max_w, max_h, mw, mh)
+            .Span => true
+        }
+        slots.push(MonitorSlotRect {
+            monitor_index: i,
+            monitor_id: m_id,
+            handle: m_handle,
+            canvas_rect: canvas,
+            uv_rect: uv,
+            dpi_scale: m_dpi,
+            shares_decoder: share,
+        })
+    }
+
+    TopologyLayout {
+        mode,
+        virtual_bounds: vb,
+        shared_surface_w: shared_w,
+        shared_surface_h: shared_h,
+        slots,
+    }
+}
+
+/// Computes minimal add/update/remove ID diff between two monitor snapshots.
+pub fn compute_topology_diff(prev: [MonitorInfo], curr: [MonitorInfo]) -> TopologyDiff {
+    let added: Vec<u64> = []
+    let updated: Vec<u64> = []
+    let removed: Vec<u64> = []
+
+    for ci in 0u64..curr.len() {
+        let cid = curr[ci].id
+        let found = for pi in 0u64..prev.len() {
+            if prev[pi].id == cid {
+                let changed = prev[pi].bounds != curr[ci].bounds
+                    || prev[pi].dpi_x != curr[ci].dpi_x
+                    || prev[pi].dpi_y != curr[ci].dpi_y
+                    || prev[pi].is_primary != curr[ci].is_primary
+                if changed {
+                    updated.push(cid)
+                }
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            added.push(cid)
+        }
+    }
+
+    for pi in 0u64..prev.len() {
+        let pid = prev[pi].id
+        let found = for ci in 0u64..curr.len() {
+            if curr[ci].id == pid {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            removed.push(pid)
+        }
+    }
+
+    TopologyDiff { added, updated, removed }
+}

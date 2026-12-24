@@ -1,0 +1,595 @@
+/// Pure-Blood 2D/3D scene composition graph, 4-light shadow atlas planner,
+/// on-demand half-resolution `SCENESSAO` planner, and `300/72 px/pt` text layout engine.
+namespace render
+
+pub const SHADOW_TILE_DIM: u32 = 1024u32
+pub const SHADOW_MAX_LIGHTS: u64 = 4u64
+pub const SHADOW_MAX_DRAWS: u32 = 256u32
+pub const SHADOW_UBO_STRIDE: u32 = 256u32
+
+/// Wallpaper Engine point-size scaling factor (`300 / 72` ≈ `4.1667` px/pt per `RE_SPEC.md`).
+pub const WE_TEXT_PX_PER_PT: f32 = 300.0 / 72.0
+
+/// Scene layer node classification.
+@derive(Eq, Copy)
+pub enum LayerKind {
+    Sprite
+    Particle
+    Puppet
+    Live2d
+    Text
+    Model3d
+    Light
+    Camera
+}
+
+/// Layer transform, color/tone/flip/alignment uniform, and composition metadata.
+pub struct LayerNode {
+    pub id: u32 = 0u32
+    pub parent: i32 = -1i32
+    pub kind: LayerKind = .Sprite
+    pub blend: BlendMode = .Normal
+    pub alignment: core.Alignment = .Fill
+    pub flip: core.FlipMode = .None
+    pub tone: core.ToneAdjust = core.ToneAdjust.IDENTITY
+    pub origin: core.Vec3 = core.Vec3.ZERO
+    pub angles_rad: core.Vec3 = core.Vec3.ZERO
+    pub scale: core.Vec3 = core.Vec3.ONE
+    pub size: core.Vec2 = core.Vec2 { x: 100.0, y: 100.0 }
+    pub color: core.Color = core.Color.WHITE
+    pub brightness: f32 = 1.0
+    pub alpha: f32 = 1.0
+    pub visible: bool = true
+    pub cast_shadow: bool = false
+    pub texture_id: u32 = 0u32
+    pub depth_order: i32 = 0i32
+}
+
+/// Evaluated layer state produced after parent-chain matrix composition.
+pub struct LayerEval {
+    pub world_mat: core.Mat4 = core.Mat4.IDENTITY
+    pub effective_color: core.Color = core.Color.WHITE
+    pub effective_alpha: f32 = 1.0
+    pub visible: bool = true
+}
+
+/// Pre-allocated scene composition graph supporting zero-alloc transform evaluation & draw sorting.
+pub struct SceneGraph {
+    pub nodes: Vec<LayerNode>
+    pub evals: Vec<LayerEval>
+    pub visit: Vec<u8>
+    pub draw_order: Vec<u32>
+}
+
+pub fn SceneGraph.with_capacity(cap: u64) -> SceneGraph {
+    SceneGraph {
+        nodes: Vec.with_capacity<LayerNode>(cap),
+        evals: Vec.with_capacity<LayerEval>(cap),
+        visit: Vec.with_capacity<u8>(cap),
+        draw_order: Vec.with_capacity<u32>(cap),
+    }
+}
+
+pub fn SceneGraph.add_node(mut sg: SceneGraph, move node: LayerNode) -> u64 {
+    let idx = sg.nodes.len()
+    let c = node.color
+    let a = node.alpha
+    let v = node.visible
+    sg.nodes.push(move node)
+    sg.evals.push(LayerEval {
+        world_mat: core.Mat4.IDENTITY,
+        effective_color: c,
+        effective_alpha: a,
+        visible: v,
+    })
+    sg.visit.push(0u8)
+    sg.draw_order.push(idx.to_u32())
+    idx
+}
+
+/// Evaluates parent transform chains, visibility propagation, and tint/alpha (zero heap alloc).
+pub fn SceneGraph.evaluate(mut sg: SceneGraph) {
+    let n = sg.nodes.len()
+    if n == 0u64 { return }
+    let vis = sg.visit.items.slice_mut(0u64, n)
+    let ev = sg.evals.items.slice_mut(0u64, n)
+    let nodes = sg.nodes.view_of()
+
+    for i in 0u64..n {
+        vis[i] = 0u8
+    }
+
+    let pass: u64 = 0u64
+    while pass < n {
+        let progressed = false
+        for i in 0u64..n {
+            if vis[i] != 0u8 { continue }
+            let local = core.mat4_from_trs(nodes[i].origin, nodes[i].angles_rad, nodes[i].scale)
+            let eff_c = core.Color.rgba(
+                nodes[i].color.r * nodes[i].brightness,
+                nodes[i].color.g * nodes[i].brightness,
+                nodes[i].color.b * nodes[i].brightness,
+                nodes[i].alpha,
+            )
+            let nd_alpha = clamp01(nodes[i].alpha)
+            let nd_vis = nodes[i].visible
+            let par = nodes[i].parent
+            if par < 0i32 || par.to_u64() >= n || par.to_u64() == i {
+                ev[i] = LayerEval {
+                    world_mat: local,
+                    effective_color: eff_c,
+                    effective_alpha: nd_alpha,
+                    visible: nd_vis,
+                }
+                vis[i] = 2u8
+                progressed = true
+            } else {
+                let pi = par.to_u64()
+                if vis[pi] == 2u8 {
+                    let pe_mat = ev[pi].world_mat
+                    let pe_col = ev[pi].effective_color
+                    let pe_alpha = ev[pi].effective_alpha
+                    let pe_vis = ev[pi].visible
+                    ev[i] = LayerEval {
+                        world_mat: core.mul_mat4_mat4(pe_mat, local),
+                        effective_color: core.Color.rgba(
+                            pe_col.r * eff_c.r,
+                            pe_col.g * eff_c.g,
+                            pe_col.b * eff_c.b,
+                            pe_alpha * nd_alpha,
+                        ),
+                        effective_alpha: pe_alpha * nd_alpha,
+                        visible: pe_vis && nd_vis,
+                    }
+                    vis[i] = 2u8
+                    progressed = true
+                }
+            }
+        }
+        if !progressed { break }
+        pass += 1u64
+    }
+
+    // Insertion-sort `draw_order` by `depth_order` (preserving insertion order for ties).
+    let ord = sg.draw_order.items.slice_mut(0u64, n)
+    let k: u64 = 1u64
+    while k < n {
+        let key = ord[k]
+        let kd = nodes[key.to_u64()].depth_order
+        let j = k
+        while j > 0u64 && nodes[ord[j - 1u64].to_u64()].depth_order > kd {
+            ord[j] = ord[j - 1u64]
+            j -= 1u64
+        }
+        ord[j] = key
+        k += 1u64
+    }
+}
+
+/// Computes aligned UV rect and destination rect for `Fill`, `Fit`, `Stretch`, `Center`, `Tile`.
+pub fn compute_alignment_rects(
+    mode: core.Alignment,
+    src_w: f32,
+    src_h: f32,
+    dst_w: f32,
+    dst_h: f32,
+) -> (core.Rect, core.Rect) {
+    let sw = core.max_f32(1.0, src_w)
+    let sh = core.max_f32(1.0, src_h)
+    let dw = core.max_f32(1.0, dst_w)
+    let dh = core.max_f32(1.0, dst_h)
+    let s_aspect = sw / sh
+    let d_aspect = dw / dh
+    match mode {
+        .Stretch => (core.Rect.new(0.0, 0.0, dw, dh), core.Rect.new(0.0, 0.0, 1.0, 1.0))
+        .Fill => {
+            if s_aspect > d_aspect {
+                let u_span = d_aspect / s_aspect
+                let u0 = (1.0 - u_span) * 0.5
+                (core.Rect.new(0.0, 0.0, dw, dh), core.Rect.new(u0, 0.0, u_span, 1.0))
+            } else {
+                let v_span = s_aspect / d_aspect
+                let v0 = (1.0 - v_span) * 0.5
+                (core.Rect.new(0.0, 0.0, dw, dh), core.Rect.new(0.0, v0, 1.0, v_span))
+            }
+        }
+        .Fit => {
+            if s_aspect > d_aspect {
+                let h = dw / s_aspect
+                (core.Rect.new(0.0, (dh - h) * 0.5, dw, h), core.Rect.new(0.0, 0.0, 1.0, 1.0))
+            } else {
+                let w = dh * s_aspect
+                (core.Rect.new((dw - w) * 0.5, 0.0, w, dh), core.Rect.new(0.0, 0.0, 1.0, 1.0))
+            }
+        }
+        .Center => (
+            core.Rect.new((dw - sw) * 0.5, (dh - sh) * 0.5, sw, sh),
+            core.Rect.new(0.0, 0.0, 1.0, 1.0),
+        )
+        .Tile => (
+            core.Rect.new(0.0, 0.0, dw, dh),
+            core.Rect.new(0.0, 0.0, dw / sw, dh / sh),
+        )
+    }
+}
+
+// --- 4-Light Real-Time Shadow Atlas Planner ---
+
+/// Input light descriptor for shadow atlas planning.
+@derive(Copy)
+pub struct ShadowLight {
+    pub light_id: u32 = 0u32
+    pub position: core.Vec3 = core.Vec3.ZERO
+    pub target: core.Vec3 = core.Vec3.ZERO
+    pub radius: f32 = 500.0
+    pub cast_shadow: bool = false
+}
+
+/// Allocated quadrant tile inside the shadow atlas.
+pub struct ShadowTile {
+    pub light_index: u32 = 0u32
+    pub x: u32 = 0u32
+    pub y: u32 = 0u32
+    pub w: u32 = 0u32
+    pub h: u32 = 0u32
+    pub uv_min_x: f32 = 0.0
+    pub uv_min_y: f32 = 0.0
+    pub uv_scale: f32 = 0.0
+    pub view_proj: core.Mat4 = core.Mat4.IDENTITY
+}
+
+/// Output plan matching `scene_renderer.rs` (`0` = disabled, `1` = `1024x1024`, `2..4` = `2048x2048`).
+pub struct ShadowAtlasPlan {
+    pub enabled: bool = false
+    pub atlas_width: u32 = 0u32
+    pub atlas_height: u32 = 0u32
+    pub tile_count: u32 = 0u32
+    pub tile_scale: f32 = 0.0
+    pub inv_atlas_dim: f32 = 0.0
+    pub t0: ShadowTile
+    pub t1: ShadowTile
+    pub t2: ShadowTile
+    pub t3: ShadowTile
+}
+
+priv fn empty_shadow_tile() -> ShadowTile {
+    ShadowTile {
+        light_index: 0u32, x: 0u32, y: 0u32, w: 0u32, h: 0u32,
+        uv_min_x: 0.0, uv_min_y: 0.0, uv_scale: 0.0, view_proj: core.Mat4.IDENTITY,
+    }
+}
+
+priv fn build_shadow_tile(
+    lights: [ShadowLight],
+    selected: [u32; 4],
+    count: u64,
+    dim: u32,
+    t_scale: f32,
+    slot: u64,
+) -> ShadowTile {
+    if slot >= count { return empty_shadow_tile() }
+    let li = selected[slot].to_u64()
+    let l = lights[li]
+    let qx = if (slot & 1u64) == 1u64 && count > 1u64 { SHADOW_TILE_DIM } else { 0u32 }
+    let qy = if slot >= 2u64 { SHADOW_TILE_DIM } else { 0u32 }
+    let view = core.look_at(l.position, l.target, core.Vec3.Y)
+    let far_z = core.max_f32(1.0, l.radius)
+    let proj = core.perspective(core.HALF_PI, 1.0, 0.5, far_z)
+    ShadowTile {
+        light_index: selected[slot],
+        x: qx,
+        y: qy,
+        w: SHADOW_TILE_DIM,
+        h: SHADOW_TILE_DIM,
+        uv_min_x: qx.to_f32() / dim.to_f32(),
+        uv_min_y: qy.to_f32() / dim.to_f32(),
+        uv_scale: t_scale,
+        view_proj: core.mul_mat4_mat4(proj, view),
+    }
+}
+
+/// Plans shadow atlas allocation: 0 cost when 0 shadow lights, 1024x1024 for 1, 2048x2048 2x2 for 2..4.
+pub fn plan_shadow_atlas(lights: [ShadowLight]) -> ShadowAtlasPlan {
+    let selected: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    let count: u64 = 0u64
+    for i in 0u64..lights.len() {
+        if lights[i].cast_shadow && count < SHADOW_MAX_LIGHTS {
+            selected[count] = i.to_u32()
+            count += 1u64
+        }
+    }
+    if count == 0u64 {
+        return ShadowAtlasPlan {
+            enabled: false, atlas_width: 0u32, atlas_height: 0u32, tile_count: 0u32,
+            tile_scale: 0.0, inv_atlas_dim: 0.0,
+            t0: empty_shadow_tile(), t1: empty_shadow_tile(), t2: empty_shadow_tile(), t3: empty_shadow_tile(),
+        }
+    }
+    let dim = if count == 1u64 { SHADOW_TILE_DIM } else { SHADOW_TILE_DIM * 2u32 }
+    let t_scale = if count == 1u64 { 1.0 } else { 0.5 }
+    ShadowAtlasPlan {
+        enabled: true,
+        atlas_width: dim,
+        atlas_height: dim,
+        tile_count: count.to_u32(),
+        tile_scale: t_scale,
+        inv_atlas_dim: 1.0 / dim.to_f32(),
+        t0: build_shadow_tile(lights, selected, count, dim, t_scale, 0u64),
+        t1: build_shadow_tile(lights, selected, count, dim, t_scale, 1u64),
+        t2: build_shadow_tile(lights, selected, count, dim, t_scale, 2u64),
+        t3: build_shadow_tile(lights, selected, count, dim, t_scale, 3u64),
+    }
+}
+
+// --- On-Demand Half-Resolution SCENESSAO Planner ---
+
+/// Descriptor for the clip-`w` depth pre-pass and 8-tap spiral SSAO pass (0 cost when disabled).
+pub struct SsaoPlan {
+    pub enabled: bool = false
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub texel_x: f32 = 0.0
+    pub texel_y: f32 = 0.0
+    pub strength: f32 = 0.0
+    pub radius_px: f32 = 0.0
+    pub bias: f32 = 0.0
+    pub range_ratio: f32 = 0.12
+    pub min_range: f32 = 0.5
+    pub tap_count: u32 = 0u32
+    pub tap_dirs: [core.Vec2; 8]
+}
+
+pub fn plan_ssao(
+    enabled: bool,
+    scene_w: u32,
+    scene_h: u32,
+    strength: f32,
+    radius_px: f32,
+    bias: f32,
+) -> SsaoPlan {
+    let dirs: [core.Vec2; 8] = [
+        core.Vec2.new(1.0, 0.0),
+        core.Vec2.new(-1.0, 0.0),
+        core.Vec2.new(0.0, 1.0),
+        core.Vec2.new(0.0, -1.0),
+        core.Vec2.new(0.70710678, 0.70710678),
+        core.Vec2.new(-0.70710678, 0.70710678),
+        core.Vec2.new(0.70710678, -0.70710678),
+        core.Vec2.new(-0.70710678, -0.70710678),
+    ]
+    if !enabled || scene_w == 0u32 || scene_h == 0u32 {
+        return SsaoPlan {
+            enabled: false, width: 0u32, height: 0u32, texel_x: 0.0, texel_y: 0.0,
+            strength: 0.0, radius_px: 0.0, bias: 0.0, range_ratio: 0.12, min_range: 0.5,
+            tap_count: 0u32, tap_dirs: dirs,
+        }
+    }
+    let hw = if scene_w / 2u32 > 0u32 { scene_w / 2u32 } else { 1u32 }
+    let hh = if scene_h / 2u32 > 0u32 { scene_h / 2u32 } else { 1u32 }
+    SsaoPlan {
+        enabled: true,
+        width: hw,
+        height: hh,
+        texel_x: 1.0 / hw.to_f32(),
+        texel_y: 1.0 / hh.to_f32(),
+        strength: core.clamp_f32(strength, 0.0, 4.0),
+        radius_px: core.max_f32(1.0, radius_px),
+        bias: core.max_f32(0.0, bias),
+        range_ratio: 0.12,
+        min_range: 0.5,
+        tap_count: 8u32,
+        tap_dirs: dirs,
+    }
+}
+
+// --- Fast Bitmap / Metrics Text Layout (`300/72 px/pt`) ---
+
+@derive(Eq, Copy)
+pub enum TextHAlign {
+    Left
+    Center
+    Right
+}
+
+@derive(Eq, Copy)
+pub enum TextVAlign {
+    Top
+    Middle
+    Bottom
+}
+
+@derive(Copy)
+pub struct TextLayoutConfig {
+    pub point_size: f32 = 24.0
+    pub h_align: TextHAlign = .Left
+    pub v_align: TextVAlign = .Top
+    pub pad_x: f32 = 4.0
+    pub pad_y: f32 = 4.0
+    pub limit_width: bool = false
+    pub max_width: f32 = 0.0
+    pub limit_rows: bool = false
+    pub max_rows: u32 = 0u32
+    pub ellipsis: bool = true
+}
+
+/// Positioned glyph cell produced by `layout_text`.
+@derive(Copy)
+pub struct GlyphCell {
+    pub ch: u8 = 32u8
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+}
+
+/// Laid-out text block with dirty-tracking cache hash.
+pub struct TextLayout {
+    pub px_height: f32 = 0.0
+    pub cell_w: f32 = 0.0
+    pub cell_h: f32 = 0.0
+    pub line_height: f32 = 0.0
+    pub total_w: f32 = 0.0
+    pub total_h: f32 = 0.0
+    pub row_count: u32 = 0u32
+    pub cache_key: core.Hash128
+    pub glyphs: Vec<GlyphCell>
+}
+
+/// Converts Wallpaper Engine `pointsize` to pixels using `300.0 / 72.0`.
+@inline
+pub fn we_point_size_to_px(point_size: f32) -> f32 {
+    core.max_f32(1.0, point_size) * WE_TEXT_PX_PER_PT
+}
+
+/// Measures and lays out ASCII/UTF-8 text into a deterministic bitmap grid (`5x7` cells scaled by `300/72 px/pt`).
+pub fn layout_text(text: str, config: TextLayoutConfig) -> TextLayout {
+    let px_h = we_point_size_to_px(config.point_size)
+    let cell_h = px_h
+    let cell_w = px_h * (6.0 / 7.0)
+    let line_h = px_h * 1.25
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let max_cols: u64 = if config.limit_width && config.max_width > config.pad_x * 2.0 {
+        let usable = config.max_width - config.pad_x * 2.0
+        let c = (usable / cell_w).to_u64()
+        if c == 0u64 { 1u64 } else { c }
+    } else {
+        1024u64
+    }
+    let max_rows: u64 = if config.limit_rows && config.max_rows > 0u32 { config.max_rows.to_u64() } else { 256u64 }
+
+    let row_starts: Vec<u64> = []
+    let row_lens: Vec<u64> = []
+    let row_trunc: Vec<bool> = []
+    let pos: u64 = 0u64
+    while pos < n && row_starts.len() < max_rows {
+        let r_start = pos
+        let r_len: u64 = 0u64
+        let trunc = false
+        while pos < n {
+            let b = bytes[pos]
+            if b == 10u8 { // '\n'
+                pos += 1u64
+                break
+            }
+            if r_len >= max_cols {
+                trunc = true
+                // Skip remaining bytes until newline or end.
+                while pos < n && bytes[pos] != 10u8 { pos += 1u64 }
+                if pos < n { pos += 1u64 }
+                break
+            }
+            r_len += 1u64
+            pos += 1u64
+        }
+        row_starts.push(r_start)
+        row_lens.push(r_len)
+        row_trunc.push(trunc)
+    }
+    if row_starts.is_empty() {
+        row_starts.push(0u64)
+        row_lens.push(0u64)
+        row_trunc.push(false)
+    }
+
+    let rcount = row_starts.len()
+    let max_row_w: f32 = 0.0
+    for ri in 0u64..rcount {
+        let rw = row_lens[ri].to_f32() * cell_w
+        if rw > max_row_w { max_row_w = rw }
+    }
+    let box_w = if config.limit_width && config.max_width > 0.0 {
+        config.max_width
+    } else {
+        max_row_w + config.pad_x * 2.0
+    }
+    let content_h = rcount.to_f32() * line_h
+    let box_h = content_h + config.pad_y * 2.0
+
+    let glyphs: Vec<GlyphCell> = []
+    for ri in 0u64..rcount {
+        let st = row_starts[ri]
+        let ln = row_lens[ri]
+        let rw = ln.to_f32() * cell_w
+        let base_x = match config.h_align {
+            .Left => config.pad_x
+            .Center => (box_w - rw) * 0.5
+            .Right => box_w - config.pad_x - rw
+        }
+        let base_y = config.pad_y + ri.to_f32() * line_h
+        let trunc_ell = row_trunc[ri] && config.ellipsis && ln >= 3u64
+        for ci in 0u64..ln {
+            let ch = if trunc_ell && ci >= ln - 3u64 {
+                46u8 // '.'
+            } else {
+                bytes[st + ci]
+            }
+            glyphs.push(GlyphCell {
+                ch,
+                x: base_x + ci.to_f32() * cell_w,
+                y: base_y,
+                w: cell_w * (5.0 / 6.0),
+                h: cell_h,
+            })
+        }
+    }
+
+    let h = core.fnv1a_128(bytes)
+    let mix_cfg = core.mix_u64(h.hi, std.f32.to_bits(config.point_size).to_u64() ^ (max_rows << 32) ^ max_cols)
+
+    TextLayout {
+        px_height: px_h,
+        cell_w,
+        cell_h,
+        line_height: line_h,
+        total_w: box_w,
+        total_h: box_h,
+        row_count: rcount.to_u32(),
+        cache_key: core.Hash128 { lo: h.lo, hi: mix_cfg },
+        glyphs,
+    }
+}
+
+/// Compact 5x7 bitmap glyph row mask (5 LSB bits per row, rows 0..7) for built-in software text rendering.
+pub fn glyph_5x7_row(ch: u8, row: u32) -> u8 {
+    if row >= 7u32 { return 0u8 }
+    let c = if ch >= 97u8 && ch <= 122u8 { ch - 32u8 } else { ch }
+    // Encode digits 0..9, uppercase A..Z, punctuation (.,:;-+!?/%_space).
+    match c {
+        32u8 => 0u8
+        46u8 => if row == 6u32 { 0x04u8 } else { 0u8 } // '.'
+        58u8 => if row == 2u32 || row == 5u32 { 0x04u8 } else { 0u8 } // ':'
+        45u8 => if row == 3u32 { 0x0Eu8 } else { 0u8 } // '-'
+        47u8 => match row { 0u32 => 0x01u8, 1u32 => 0x02u8, 2u32 => 0x02u8, 3u32 => 0x04u8, 4u32 => 0x08u8, 5u32 => 0x08u8, _ => 0x10u8 } // '/'
+        48u8 => match row { 0u32 => 0x0Eu8, 6u32 => 0x0Eu8, 2u32 => 0x13u8, 3u32 => 0x15u8, 4u32 => 0x19u8, _ => 0x11u8 } // '0'
+        49u8 => match row { 0u32 => 0x04u8, 1u32 => 0x0Cu8, 6u32 => 0x0Eu8, _ => 0x04u8 } // '1'
+        50u8 => match row { 0u32 => 0x0Eu8, 1u32 => 0x11u8, 2u32 => 0x01u8, 3u32 => 0x02u8, 4u32 => 0x04u8, 5u32 => 0x08u8, _ => 0x1Fu8 } // '2'
+        51u8 => match row { 0u32 => 0x1Fu8, 1u32 => 0x02u8, 2u32 => 0x04u8, 3u32 => 0x02u8, 4u32 => 0x01u8, 5u32 => 0x11u8, _ => 0x0Eu8 } // '3'
+        52u8 => match row { 0u32 => 0x02u8, 1u32 => 0x06u8, 2u32 => 0x0Au8, 3u32 => 0x12u8, 4u32 => 0x1Fu8, _ => 0x02u8 } // '4'
+        53u8 => match row { 0u32 => 0x1Fu8, 1u32 => 0x10u8, 2u32 => 0x1Eu8, 3u32 => 0x01u8, 4u32 => 0x01u8, 5u32 => 0x11u8, _ => 0x0Eu8 } // '5'
+        54u8 => match row { 0u32 => 0x06u8, 1u32 => 0x08u8, 2u32 => 0x10u8, 3u32 => 0x1Eu8, 4u32 => 0x11u8, 5u32 => 0x11u8, _ => 0x0Eu8 } // '6'
+        55u8 => match row { 0u32 => 0x1Fu8, 1u32 => 0x01u8, 2u32 => 0x02u8, 3u32 => 0x04u8, 4u32 => 0x08u8, _ => 0x08u8 } // '7'
+        56u8 => match row { 0u32 => 0x0Eu8, 3u32 => 0x0Eu8, 6u32 => 0x0Eu8, _ => 0x11u8 } // '8'
+        57u8 => match row { 0u32 => 0x0Eu8, 1u32 => 0x11u8, 2u32 => 0x11u8, 3u32 => 0x0Fu8, 4u32 => 0x01u8, 5u32 => 0x02u8, _ => 0x0Cu8 } // '9'
+        65u8 => match row { 0u32 => 0x0Eu8, 3u32 => 0x1Fu8, _ => 0x11u8 } // 'A'
+        66u8 => match row { 0u32 => 0x1Eu8, 3u32 => 0x1Eu8, 6u32 => 0x1Eu8, _ => 0x11u8 } // 'B'
+        67u8 => match row { 0u32 => 0x0Eu8, 6u32 => 0x0Eu8, 1u32 => 0x11u8, 5u32 => 0x11u8, _ => 0x10u8 } // 'C'
+        68u8 => match row { 0u32 => 0x1Cu8, 1u32 => 0x12u8, 5u32 => 0x12u8, 6u32 => 0x1Cu8, _ => 0x11u8 } // 'D'
+        69u8 => match row { 0u32 => 0x1Fu8, 3u32 => 0x1Eu8, 6u32 => 0x1Fu8, _ => 0x10u8 } // 'E'
+        70u8 => match row { 0u32 => 0x1Fu8, 3u32 => 0x1Eu8, _ => 0x10u8 } // 'F'
+        71u8 => match row { 0u32 => 0x0Eu8, 1u32 => 0x11u8, 2u32 => 0x10u8, 3u32 => 0x17u8, 4u32 => 0x11u8, 5u32 => 0x11u8, _ => 0x0Fu8 } // 'G'
+        72u8 => if row == 3u32 { 0x1Fu8 } else { 0x11u8 } // 'H'
+        73u8 => if row == 0u32 || row == 6u32 { 0x0Eu8 } else { 0x04u8 } // 'I'
+        76u8 => if row == 6u32 { 0x1Fu8 } else { 0x10u8 } // 'L'
+        77u8 => match row { 1u32 => 0x1Bu8, 2u32 => 0x15u8, 3u32 => 0x15u8, _ => 0x11u8 } // 'M'
+        78u8 => match row { 1u32 => 0x19u8, 2u32 => 0x15u8, 3u32 => 0x13u8, _ => 0x11u8 } // 'N'
+        79u8 => if row == 0u32 || row == 6u32 { 0x0Eu8 } else { 0x11u8 } // 'O'
+        80u8 => match row { 0u32 => 0x1Eu8, 1u32 => 0x11u8, 2u32 => 0x11u8, 3u32 => 0x1Eu8, _ => 0x10u8 } // 'P'
+        82u8 => match row { 0u32 => 0x1Eu8, 1u32 => 0x11u8, 2u32 => 0x11u8, 3u32 => 0x1Eu8, 4u32 => 0x14u8, 5u32 => 0x12u8, _ => 0x11u8 } // 'R'
+        83u8 => match row { 0u32 => 0x0Fu8, 1u32 => 0x10u8, 2u32 => 0x10u8, 3u32 => 0x0Eu8, 4u32 => 0x01u8, 5u32 => 0x01u8, _ => 0x1Eu8 } // 'S'
+        84u8 => if row == 0u32 { 0x1Fu8 } else { 0x04u8 } // 'T'
+        87u8 => match row { 3u32 => 0x15u8, 4u32 => 0x15u8, 5u32 => 0x1Bu8, _ => 0x11u8 } // 'W'
+        88u8 => match row { 0u32 => 0x11u8, 1u32 => 0x11u8, 2u32 => 0x0Au8, 3u32 => 0x04u8, 4u32 => 0x0Au8, _ => 0x11u8 } // 'X'
+        _ => if row == 0u32 || row == 6u32 { 0x1Fu8 } else if row == 3u32 { 0x15u8 } else { 0x11u8 } // fallback box
+    }
+}

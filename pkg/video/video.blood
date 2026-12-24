@@ -1,0 +1,667 @@
+/// Pure-Blood video playback controller: scaling, backend fallback ladder, frame pacing,
+/// tone/flip uniform state, clone-mode single-decode ref-table (#85), and stall watchdog (#91).
+namespace video
+
+/// Duration a playing video's `time-pos` may remain bit-identical before triggering rebuild (#91).
+pub const STALL_AFTER_NS: u64 = 3_000_000_000u64
+/// Maximum automatic rebuild attempts per video player (#91).
+pub const MAX_STALL_REBUILDS: u32 = 3u32
+/// Number of initial 1-second trace samples logged on video startup (#91).
+pub const TRACE_EVERY_SECOND_COUNT: u64 = 30u64
+
+/// How a video frame fits inside a monitor's physical pixel viewport.
+@derive(Eq, Copy)
+pub enum VideoScaleMode {
+    Fill
+    Fit
+    Stretch
+    Center
+}
+
+/// Parses scaling mode strings case-insensitively (`fill|cover`, `fit|contain`, `stretch`, `center|unscaled`).
+pub fn VideoScaleMode.parse(raw: str) -> Option<VideoScaleMode> {
+    let t = raw.trim()
+    if equals_ascii_ci(t, "fill") || equals_ascii_ci(t, "cover") {
+        .Some(.Fill)
+    } else if equals_ascii_ci(t, "fit") || equals_ascii_ci(t, "contain") {
+        .Some(.Fit)
+    } else if equals_ascii_ci(t, "stretch") {
+        .Some(.Stretch)
+    } else if equals_ascii_ci(t, "center") || equals_ascii_ci(t, "unscaled") {
+        .Some(.Center)
+    } else {
+        .None
+    }
+}
+
+/// Converts a shared `core.Alignment` into a `VideoScaleMode`.
+pub fn VideoScaleMode.from_alignment(a: core.Alignment) -> VideoScaleMode {
+    match a {
+        .Fill => .Fill
+        .Fit => .Fit
+        .Stretch => .Stretch
+        .Center => .Center
+        .Tile => .Fill
+    }
+}
+
+/// Native `libmpv` scaling properties (`keepaspect`, `panscan`, `video-unscaled`).
+@derive(Eq)
+pub struct MpvScalingOptions {
+    pub keepaspect: str
+    pub panscan: str
+    pub video_unscaled: str
+}
+
+/// Returns the `libmpv` scaling properties for `mode`.
+pub fn VideoScaleMode.mpv_properties(mode: VideoScaleMode) -> MpvScalingOptions {
+    match mode {
+        .Fill => MpvScalingOptions { keepaspect: "yes", panscan: "1.0", video_unscaled: "no" }
+        .Fit => MpvScalingOptions { keepaspect: "yes", panscan: "0.0", video_unscaled: "no" }
+        .Stretch => MpvScalingOptions { keepaspect: "no", panscan: "0.0", video_unscaled: "no" }
+        .Center => MpvScalingOptions { keepaspect: "yes", panscan: "0.0", video_unscaled: "yes" }
+    }
+}
+
+/// Computes destination `(x, y, width, height)` in monitor pixels for `(video_w, video_h)`
+/// inside `(viewport_w, viewport_h)`.
+pub fn VideoScaleMode.compute_dest_rect(
+    mode: VideoScaleMode,
+    video_w: u32,
+    video_h: u32,
+    viewport_w: u32,
+    viewport_h: u32,
+) -> core.RectI {
+    if video_w == 0u32 || video_h == 0u32 || viewport_w == 0u32 || viewport_h == 0u32 {
+        return core.RectI.new(0i32, 0i32, viewport_w.to_i32(), viewport_h.to_i32())
+    }
+    let vw = video_w.to_f64()
+    let vh = video_h.to_f64()
+    let dw = viewport_w.to_f64()
+    let dh = viewport_h.to_f64()
+
+    let out_w: f64 = dw
+    let out_h: f64 = dh
+    match mode {
+        .Stretch => {
+            out_w = dw
+            out_h = dh
+        }
+        .Center => {
+            out_w = vw
+            out_h = vh
+        }
+        .Fit => {
+            let sx = dw / vw
+            let sy = dh / vh
+            let scale = if sx < sy { sx } else { sy }
+            out_w = vw * scale
+            out_h = vh * scale
+        }
+        .Fill => {
+            let sx = dw / vw
+            let sy = dh / vh
+            let scale = if sx > sy { sx } else { sy }
+            out_w = vw * scale
+            out_h = vh * scale
+        }
+    }
+    let rw_f = std.f64.round(out_w)
+    let rh_f = std.f64.round(out_h)
+    let rw: u32 = if rw_f < 1.0 { 1u32 } else { rw_f.to_u32() }
+    let rh: u32 = if rh_f < 1.0 { 1u32 } else { rh_f.to_u32() }
+    let x = std.f64.round((dw - rw.to_f64()) * 0.5).to_i32()
+    let y = std.f64.round((dh - rh.to_f64()) * 0.5).to_i32()
+    core.RectI.new(x, y, rw.to_i32(), rh.to_i32())
+}
+
+/// GPU scaling filter & dithering tier (#82).
+@derive(Eq, Copy)
+pub enum VideoScalingQuality {
+    /// Low-power `bilinear` + `dither-depth=no` (default; ~3x lower iGPU 3D load).
+    Fast
+    /// Ultra `spline36`/`mitchell` + `dither-depth=auto`.
+    High
+}
+
+/// Key/value option pair passed to `libmpv` or Media Foundation config.
+@derive(Eq)
+pub struct OptionPair {
+    pub key: str
+    pub val: str
+}
+
+/// Returns the scaling quality option pairs for `libmpv` fallback.
+pub fn VideoScalingQuality.mpv_options(q: VideoScalingQuality) -> Vec<OptionPair> {
+    match q {
+        .Fast => [
+            OptionPair { key: "scale", val: "bilinear" },
+            OptionPair { key: "cscale", val: "bilinear" },
+            OptionPair { key: "dscale", val: "bilinear" },
+            OptionPair { key: "dither-depth", val: "no" },
+        ]
+        .High => [
+            OptionPair { key: "scale", val: "spline36" },
+            OptionPair { key: "cscale", val: "spline36" },
+            OptionPair { key: "dscale", val: "mitchell" },
+            OptionPair { key: "dither-depth", val: "auto" },
+        ]
+    }
+}
+
+/// Video backend fallback ladder: primary zero-DLL Windows Media Foundation, then optional
+/// dynamic `libmpv-2.dll` profiles for MKV/WebM/AVI/open-GOP or exotic streams.
+@derive(Eq, Copy)
+pub enum VideoBackend {
+    MediaFoundationD3d11
+    MpvGpuNextD3d11ZeroCopy
+    MpvGpuNextD3d11Copy
+    MpvGpuD3d11
+    MpvSoftwareFallback
+}
+
+/// Parses a CLI backend selector string.
+pub fn VideoBackend.parse(raw: str) -> Option<VideoBackend> {
+    let t = raw.trim()
+    if equals_ascii_ci(t, "mf") || equals_ascii_ci(t, "media-foundation") || equals_ascii_ci(t, "auto") {
+        .Some(.MediaFoundationD3d11)
+    } else if equals_ascii_ci(t, "gpu-next-zero-copy") || equals_ascii_ci(t, "zero-copy") {
+        .Some(.MpvGpuNextD3d11ZeroCopy)
+    } else if equals_ascii_ci(t, "gpu-next-copy") || equals_ascii_ci(t, "copy") {
+        .Some(.MpvGpuNextD3d11Copy)
+    } else if equals_ascii_ci(t, "gpu-d3d11") || equals_ascii_ci(t, "gpu") {
+        .Some(.MpvGpuD3d11)
+    } else if equals_ascii_ci(t, "software") || equals_ascii_ci(t, "sw") {
+        .Some(.MpvSoftwareFallback)
+    } else {
+        .None
+    }
+}
+
+/// Returns the next fallback backend in the ladder, or `.None` at the bottom.
+pub fn VideoBackend.next_fallback(b: VideoBackend) -> Option<VideoBackend> {
+    match b {
+        .MediaFoundationD3d11 => .Some(.MpvGpuNextD3d11ZeroCopy)
+        .MpvGpuNextD3d11ZeroCopy => .Some(.MpvGpuNextD3d11Copy)
+        .MpvGpuNextD3d11Copy => .Some(.MpvGpuD3d11)
+        .MpvGpuD3d11 => .Some(.MpvSoftwareFallback)
+        .MpvSoftwareFallback => .None
+    }
+}
+
+/// Returns `true` for container extensions that should bypass Media Foundation and use optional `libmpv`.
+pub fn should_fallback_to_mpv(path_or_ext: str) -> bool {
+    let b: [u8] = path_or_ext
+    let n = b.len()
+    let dot: u64 = n
+    for i in 0u64..n {
+        if b[i] == 46u8 {
+            dot = i
+        }
+    }
+    let ext = if dot < n { path_or_ext[dot + 1u64..n] } else { path_or_ext }
+    equals_ascii_ci(ext, "mkv")
+        || equals_ascii_ci(ext, "webm")
+        || equals_ascii_ci(ext, "avi")
+        || equals_ascii_ci(ext, "flv")
+        || equals_ascii_ci(ext, "ogv")
+        || equals_ascii_ci(ext, "ts")
+        || equals_ascii_ci(ext, "m3u8")
+}
+
+/// Returns `libmpv` backend options (always includes `stop-screensaver=no` safe policy).
+pub fn VideoBackend.mpv_options(b: VideoBackend, flip_requested: bool) -> Vec<OptionPair> {
+    let opts: Vec<OptionPair> = []
+    match b {
+        .MediaFoundationD3d11 => ()
+        .MpvGpuNextD3d11ZeroCopy => {
+            opts.push(OptionPair { key: "vo", val: "gpu-next" })
+            opts.push(OptionPair { key: "gpu-api", val: "d3d11" })
+            opts.push(OptionPair {
+                key: "hwdec",
+                val: if flip_requested { "d3d11va-copy" } else { "d3d11va" },
+            })
+            opts.push(OptionPair {
+                key: "d3d11va-zero-copy",
+                val: if flip_requested { "no" } else { "yes" },
+            })
+            opts.push(OptionPair { key: "d3d11-flip", val: "yes" })
+            opts.push(OptionPair { key: "hwdec-codecs", val: "all" })
+            opts.push(OptionPair { key: "stop-screensaver", val: "no" })
+        }
+        .MpvGpuNextD3d11Copy => {
+            opts.push(OptionPair { key: "vo", val: "gpu-next" })
+            opts.push(OptionPair { key: "gpu-api", val: "d3d11" })
+            opts.push(OptionPair { key: "hwdec", val: "d3d11va-copy" })
+            opts.push(OptionPair { key: "d3d11va-zero-copy", val: "no" })
+            opts.push(OptionPair { key: "d3d11-flip", val: "yes" })
+            opts.push(OptionPair { key: "hwdec-codecs", val: "all" })
+            opts.push(OptionPair { key: "stop-screensaver", val: "no" })
+        }
+        .MpvGpuD3d11 => {
+            opts.push(OptionPair { key: "vo", val: "gpu" })
+            opts.push(OptionPair { key: "gpu-api", val: "d3d11" })
+            opts.push(OptionPair {
+                key: "hwdec",
+                val: if flip_requested { "d3d11va-copy" } else { "d3d11va" },
+            })
+            opts.push(OptionPair { key: "d3d11-flip", val: "yes" })
+            opts.push(OptionPair { key: "hwdec-codecs", val: "all" })
+            opts.push(OptionPair { key: "stop-screensaver", val: "no" })
+        }
+        .MpvSoftwareFallback => {
+            opts.push(OptionPair { key: "vo", val: "gpu" })
+            opts.push(OptionPair { key: "hwdec", val: "no" })
+            opts.push(OptionPair { key: "stop-screensaver", val: "no" })
+        }
+    }
+    opts
+}
+
+/// Frame pacing mode (`30 FPS`, `60 FPS`, `Uncapped`, or custom FPS cap).
+@derive(Eq, Copy)
+pub enum FramePacingMode {
+    Fps30
+    Fps60
+    Uncapped
+    Custom { fps: u32 }
+}
+
+/// Zero-allocation frame pacing scheduler for video presentation loops.
+@derive(Eq, Copy)
+pub struct FramePacer {
+    pub mode: FramePacingMode = .Fps30
+    pub interval_ns: u64 = 33_333_333
+    pub next_due_ns: u64 = 0
+    pub paused: bool = false
+    pub presented_frames: u64 = 0
+    pub skipped_ticks: u64 = 0
+}
+
+priv fn pacing_interval_ns(mode: FramePacingMode) -> u64 {
+    match mode {
+        .Fps30 => 33_333_333u64
+        .Fps60 => 16_666_667u64
+        .Uncapped => 0u64
+        .Custom { fps } => {
+            if fps == 0u32 { 0u64 } else { 1_000_000_000u64 / fps.to_u64() }
+        }
+    }
+}
+
+pub fn FramePacer.new(mode: FramePacingMode) -> FramePacer {
+    FramePacer {
+        mode,
+        interval_ns: pacing_interval_ns(mode),
+        next_due_ns: 0u64,
+        paused: false,
+        presented_frames: 0u64,
+        skipped_ticks: 0u64,
+    }
+}
+
+/// Updates target pacing mode and resets deadline on next tick.
+pub fn FramePacer.set_mode(mut p: FramePacer, mode: FramePacingMode) {
+    p.mode = mode
+    p.interval_ns = pacing_interval_ns(mode)
+    p.next_due_ns = 0u64
+}
+
+/// Pauses or resumes frame pacing.
+pub fn FramePacer.set_paused(mut p: FramePacer, paused: bool) {
+    p.paused = paused
+    if !paused {
+        p.next_due_ns = 0u64
+    }
+}
+
+/// Returns `true` when a new frame should be decoded/presented at monotonic `now_ns`.
+/// Zero heap allocations.
+pub fn FramePacer.should_present(mut p: FramePacer, now_ns: u64) -> bool {
+    if p.paused {
+        p.skipped_ticks += 1u64
+        return false
+    }
+    if p.interval_ns == 0u64 {
+        p.presented_frames += 1u64
+        return true
+    }
+    if p.next_due_ns == 0u64 || now_ns >= p.next_due_ns {
+        let base = if p.next_due_ns == 0u64 || now_ns > p.next_due_ns + p.interval_ns {
+            now_ns
+        } else {
+            p.next_due_ns
+        }
+        p.next_due_ns = base + p.interval_ns
+        p.presented_frames += 1u64
+        true
+    } else {
+        p.skipped_ticks += 1u64
+        false
+    }
+}
+
+/// Per-wallpaper video color/tone, flip, speed, volume, and alignment uniform state (`@repr(C)`).
+@repr(C)
+@derive(Eq, Copy)
+pub struct VideoToneUniform {
+    pub brightness: f32 = 1.0
+    pub contrast: f32 = 1.0
+    pub saturation: f32 = 1.0
+    pub hue_deg: f32 = 0.0
+    pub gamma: f32 = 1.0
+    pub flip_x: u32 = 0
+    pub flip_y: u32 = 0
+    pub speed: f32 = 1.0
+    pub volume: f32 = 0.5
+    pub muted: u32 = 1
+    pub scale_mode: VideoScaleMode = .Fill
+    pub quality: VideoScalingQuality = .Fast
+}
+
+/// `libmpv` video-eq parameters mapped to `-100..=100`.
+@derive(Eq, Copy)
+pub struct MpvEqParams {
+    pub brightness: f32
+    pub contrast: f32
+    pub saturation: f32
+    pub hue: f32
+    pub gamma: f32
+}
+
+pub fn VideoToneUniform.from_core(
+    tone: core.ToneAdjust,
+    flip: core.FlipMode,
+    alignment: core.Alignment,
+    speed: f32,
+    volume: f32,
+    muted: bool,
+    quality: VideoScalingQuality,
+) -> VideoToneUniform {
+    VideoToneUniform {
+        brightness: core.clamp_f32(tone.brightness, 0.0, 2.0),
+        contrast: core.clamp_f32(tone.contrast, 0.0, 2.0),
+        saturation: core.clamp_f32(tone.saturation, 0.0, 2.0),
+        hue_deg: core.clamp_f32(tone.hue_deg, -180.0, 180.0),
+        gamma: core.clamp_f32(tone.gamma, 0.25, 2.5),
+        flip_x: if flip.flip_x() { 1u32 } else { 0u32 },
+        flip_y: if flip.flip_y() { 1u32 } else { 0u32 },
+        speed: core.clamp_f32(speed, 0.25, 2.0),
+        volume: core.clamp_f32(volume, 0.0, 100.0),
+        muted: if muted { 1u32 } else { 0u32 },
+        scale_mode: VideoScaleMode.from_alignment(alignment),
+        quality,
+    }
+}
+
+/// Returns the `libmpv` `vf` flip string (`hflip`, `vflip`, `hflip,vflip`), or `.None` (#93).
+pub fn mpv_flip_vf(flip_x: bool, flip_y: bool) -> Option<str> {
+    if flip_x && flip_y {
+        .Some("hflip,vflip")
+    } else if flip_x {
+        .Some("hflip")
+    } else if flip_y {
+        .Some("vflip")
+    } else {
+        .None
+    }
+}
+
+/// Returns `true` when `libmpv` must downgrade from `d3d11va` zero-copy to `d3d11va-copy` for flip.
+pub fn VideoToneUniform.needs_hwdec_copy_for_flip(u: VideoToneUniform) -> bool {
+    u.flip_x != 0u32 || u.flip_y != 0u32
+}
+
+/// Maps normalized `frame-blood` tone controls (`0..2`, `-180..180`, `0.25..2.5`) to mpv `-100..=100`.
+pub fn VideoToneUniform.to_mpv_eq(u: VideoToneUniform) -> MpvEqParams {
+    let gamma_eq = if u.gamma >= 1.0 {
+        (u.gamma - 1.0) / 1.5 * 100.0
+    } else {
+        (u.gamma - 1.0) / 0.75 * 100.0
+    }
+    MpvEqParams {
+        brightness: core.clamp_f32((u.brightness - 1.0) * 100.0, -100.0, 100.0),
+        contrast: core.clamp_f32((u.contrast - 1.0) * 100.0, -100.0, 100.0),
+        saturation: core.clamp_f32((u.saturation - 1.0) * 100.0, -100.0, 100.0),
+        hue: core.clamp_f32(u.hue_deg / 1.8, -100.0, 100.0),
+        gamma: core.clamp_f32(gamma_eq, -100.0, 100.0),
+    }
+}
+
+/// Display entry participating in clone-mode single-decode sharing (#85).
+@derive(Eq, Copy)
+pub struct CloneDisplayRef {
+    pub display_id: u64
+    pub hwnd_id: u64
+    pub width: u32
+    pub height: u32
+    pub active: bool = true
+}
+
+/// Exact 1% aspect-ratio sharing predicate matching `clone_show.rs` (#85).
+/// Returns `true` when 2+ displays share one shape (or exact pixels when `unscaled`).
+pub fn can_share_clone_decoder(sizes: [core.SizeU32], unscaled: bool) -> bool {
+    let n = sizes.len()
+    if n < 2u64 { return false }
+    let w0 = sizes[0u64].w
+    let h0 = sizes[0u64].h
+    if w0 == 0u32 || h0 == 0u32 { return false }
+    for i in 1u64..n {
+        let wi = sizes[i].w
+        let hi = sizes[i].h
+        if unscaled {
+            if wi != w0 || hi != h0 { return false }
+        } else {
+            let a = wi.to_u64() * h0.to_u64()
+            let b = hi.to_u64() * w0.to_u64()
+            let diff = if a >= b { a - b } else { b - a }
+            if diff * 100u64 > b { return false }
+        }
+    }
+    true
+}
+
+/// Reference table sharing a single decoded texture/swapchain across multiple cloned displays (#85).
+pub struct CloneShareTable {
+    pub composition_size: core.SizeU32
+    pub swapchain_id: u64 = 0
+    pub refused_swapchain_id: u64 = 0
+    pub displays: Vec<CloneDisplayRef>
+}
+
+pub fn CloneShareTable.new() -> CloneShareTable {
+    CloneShareTable {
+        composition_size: core.SizeU32.new(1920u32, 1080u32),
+        swapchain_id: 0u64,
+        refused_swapchain_id: 0u64,
+        displays: [],
+    }
+}
+
+/// Attaches or updates a display target and recomputes largest-display composition dimensions.
+pub fn CloneShareTable.attach(
+    mut t: CloneShareTable,
+    display_id: u64,
+    hwnd_id: u64,
+    width: u32,
+    height: u32,
+) {
+    let n = t.displays.len()
+    let found = false
+    for i in 0u64..n {
+        if t.displays[i].display_id == display_id {
+            t.displays[i].hwnd_id = hwnd_id
+            t.displays[i].width = width
+            t.displays[i].height = height
+            t.displays[i].active = true
+            found = true
+            break
+        }
+    }
+    if !found {
+        t.displays.push(CloneDisplayRef { display_id, hwnd_id, width, height, active: true })
+    }
+    t.recompute_composition_size()
+}
+
+/// Detaches a display by ID; returns active remaining refcount.
+pub fn CloneShareTable.detach(mut t: CloneShareTable, display_id: u64) -> u64 {
+    let n = t.displays.len()
+    for i in 0u64..n {
+        if t.displays[i].display_id == display_id {
+            t.displays[i].active = false
+        }
+    }
+    t.recompute_composition_size()
+    t.active_count()
+}
+
+/// Number of currently active displays sharing the single decoder.
+pub fn CloneShareTable.active_count(t: CloneShareTable) -> u64 {
+    let count: u64 = 0u64
+    let n = t.displays.len()
+    for i in 0u64..n {
+        if t.displays[i].active { count += 1u64 }
+    }
+    count
+}
+
+priv fn CloneShareTable.recompute_composition_size(mut t: CloneShareTable) {
+    let best_area: u64 = 0u64
+    let best = core.SizeU32.new(1920u32, 1080u32)
+    let n = t.displays.len()
+    for i in 0u64..n {
+        if t.displays[i].active {
+            let area = t.displays[i].width.to_u64() * t.displays[i].height.to_u64()
+            if area > best_area {
+                best_area = area
+                best = core.SizeU32.new(t.displays[i].width, t.displays[i].height)
+            }
+        }
+    }
+    t.composition_size = best
+}
+
+/// Returns `true` when all active displays satisfy the clone-sharing geometry rule (#85).
+pub fn CloneShareTable.can_share_active(t: CloneShareTable, unscaled: bool) -> bool {
+    let sizes: Vec<core.SizeU32> = []
+    let n = t.displays.len()
+    for i in 0u64..n {
+        if t.displays[i].active {
+            sizes.push(core.SizeU32.new(t.displays[i].width, t.displays[i].height))
+        }
+    }
+    can_share_clone_decoder(sizes.view_of(), unscaled)
+}
+
+/// Records that `swapchain_id` has been bound to all active displays.
+pub fn CloneShareTable.bind_swapchain(mut t: CloneShareTable, swapchain_id: u64) -> bool {
+    if swapchain_id == 0u64 || swapchain_id == t.refused_swapchain_id {
+        return false
+    }
+    t.swapchain_id = swapchain_id
+    true
+}
+
+/// Marks a swapchain ID as refused by the compositor so it is not retried continuously.
+pub fn CloneShareTable.mark_refused(mut t: CloneShareTable, swapchain_id: u64) {
+    t.refused_swapchain_id = swapchain_id
+    if t.swapchain_id == swapchain_id {
+        t.swapchain_id = 0u64
+    }
+}
+
+/// Resets swapchain binding after display topology changes.
+pub fn CloneShareTable.reset(mut t: CloneShareTable) {
+    t.swapchain_id = 0u64
+    t.refused_swapchain_id = 0u64
+}
+
+/// Startup state-line trace scheduler (1 s..30 s, then 45 s and 60 s) (#91).
+@derive(Eq, Copy)
+pub struct StallTrace {
+    pub written: u64 = 0
+}
+
+pub fn StallTrace.new() -> StallTrace {
+    StallTrace { written: 0u64 }
+}
+
+/// Returns `true` when the next trace line is due at `since_start_ns`.
+pub fn StallTrace.due(mut tr: StallTrace, since_start_ns: u64) -> bool {
+    let next_sec: u64 = if tr.written < TRACE_EVERY_SECOND_COUNT {
+        tr.written + 1u64
+    } else if tr.written == TRACE_EVERY_SECOND_COUNT {
+        45u64
+    } else if tr.written == TRACE_EVERY_SECOND_COUNT + 1u64 {
+        60u64
+    } else {
+        return false
+    }
+    let due = since_start_ns >= next_sec * 1_000_000_000u64
+    if due {
+        tr.written += 1u64
+    }
+    due
+}
+
+/// Stalled-frame watchdog detecting frozen `time-pos` via exact bit equality (#91).
+@derive(Eq, Copy)
+pub struct StallWatch {
+    pub has_seen: bool = false
+    pub last_pos_bits: u64 = 0
+    pub since_ns: u64 = 0
+    pub rebuilds: u32 = 0
+}
+
+pub fn StallWatch.new() -> StallWatch {
+    StallWatch {
+        has_seen: false,
+        last_pos_bits: 0u64,
+        since_ns: 0u64,
+        rebuilds: 0u32,
+    }
+}
+
+/// Feeds the current playback state and optional `time-pos` (`has_pos`).
+/// Returns `true` when the player has been stuck for `>= STALL_AFTER_NS` and should rebuild.
+pub fn StallWatch.needs_rebuild(
+    mut w: StallWatch,
+    now_ns: u64,
+    playing: bool,
+    has_pos: bool,
+    pos_sec: f64,
+) -> bool {
+    if !playing || !has_pos {
+        w.has_seen = false
+        return false
+    }
+    let bits = std.f64.to_bits(pos_sec)
+    if w.has_seen && w.last_pos_bits == bits {
+        if now_ns < w.since_ns || (now_ns - w.since_ns) < STALL_AFTER_NS || w.rebuilds >= MAX_STALL_REBUILDS {
+            return false
+        }
+        w.rebuilds += 1u32
+        w.has_seen = false
+        true
+    } else {
+        w.has_seen = true
+        w.last_pos_bits = bits
+        w.since_ns = now_ns
+        false
+    }
+}
+
+/// Shared ASCII case-insensitive equality helper for `video`.
+pub fn equals_ascii_ci(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len() != bb.len() { return false }
+    let n = ab.len()
+    for i in 0u64..n {
+        if std.text.ascii_lower(ab[i]) != std.text.ascii_lower(bb[i]) {
+            return false
+        }
+    }
+    true
+}

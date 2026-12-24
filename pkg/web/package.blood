@@ -1,0 +1,10 @@
+Package {
+    name: "web"
+    src: "."
+    caps: []
+    deps: [Dep { name: "core" }]
+    batches: [
+        Batch { name: "web", include: ["pkg/web/*.blood"], exclude: ["pkg/web/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/web/*_tests.blood"] }
+    ]
+}

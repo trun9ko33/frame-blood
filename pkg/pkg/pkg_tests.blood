@@ -1,0 +1,304 @@
+/// Unit, fixture, and zero-allocation budget tests for `pkg`.
+namespace pkg
+
+priv const FIXTURE_BASE: str = "/home/antigravity/frame-blood/bench/fixtures/data"
+
+@budget(max_heap_allocs: 0)
+priv fn pkg_lookup_zero_alloc(idx: PkgIndex, archive: [u8], path: [u8]) -> u64 {
+    match idx.find_entry_bytes(archive, path) {
+        .Some(e) => e.data_offset + e.data_len
+        .None => 0u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lz4_decode_zero_alloc(src: [u8], mut dst: [u8]) -> u64 fails { Error } {
+    lz4_decompress_into(src, mut dst)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dxt1_decode_zero_alloc(src: [u8], w: u32, h: u32, mut dst: [u8]) -> u64 fails { Error } {
+    decode_dxt1_into(src, w, h, mut dst)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dxt3_decode_zero_alloc(src: [u8], w: u32, h: u32, mut dst: [u8]) -> u64 fails { Error } {
+    decode_dxt3_into(src, w, h, mut dst)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dxt5_decode_zero_alloc(src: [u8], w: u32, h: u32, mut dst: [u8]) -> u64 fails { Error } {
+    decode_dxt5_into(src, w, h, mut dst)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mdl_scan_zero_alloc(bytes: [u8]) -> u32 fails { Error } {
+    let s = scan_mdl_header(bytes)?
+    s.first_vertex_count + s.bone_count + s.animation_count
+}
+
+test "pkg parses sample.pkg fixture with zero-alloc lookup and slash normalization" {
+    provide { std.sys.SystemFs } {
+        let data = std.sys.Fs.read("$FIXTURE_BASE/sample.pkg")?
+        let idx = PkgIndex.parse(data.view_of())?
+        assert(idx.version == 2u32)
+        assert(idx.len() == 69u64)
+
+        let e0 = idx.entries[0u64]
+        let slice0 = entry_bytes(data.view_of(), e0)
+        assert(slice0.len() == e0.data_len)
+
+        let q_scene: [u8] = "scene.json"
+        let r_scene = pkg_lookup_zero_alloc(idx, data.view_of(), q_scene)
+        assert(r_scene > 0u64)
+
+        let found_backslash = false
+        let i: u64 = 0u64
+        while i < idx.len() {
+            let e = idx.entries[i]
+            let raw_p = entry_raw_path(data.view_of(), e)
+            let has_bs = false
+            let k: u64 = 0u64
+            while k < raw_p.len() {
+                if raw_p[k] == 92u8 {
+                    has_bs = true
+                }
+                k += 1u64
+            }
+            if has_bs {
+                let norm_q: Vec<u8> = []
+                normalize_virtual_path_into(raw_p, mut norm_q)
+                let got = pkg_lookup_zero_alloc(idx, data.view_of(), norm_q.view_of())
+                assert(got == e.data_offset + e.data_len)
+                found_backslash = true
+            }
+            i += 1u64
+        }
+        assert(found_backslash)
+
+        let q_miss: [u8] = "does/not/exist.tex"
+        assert(pkg_lookup_zero_alloc(idx, data.view_of(), q_miss) == 0u64)
+    }
+}
+
+test "pkg version validation and unsafe extraction path rejection" {
+    let v1: [u8] = "PKGV0001"
+    let v20: [u8] = "PKGV0020"
+    let v0: [u8] = "PKGV0000"
+    let bad: [u8] = "NOTAPKG!"
+    assert(parse_pkg_version(v1)? == 1u32)
+    assert(parse_pkg_version(v20)? == 20u32)
+    let v0_ok = try {
+        let _ = parse_pkg_version(v0)?
+        true
+    } catch {
+        Error.UnsupportedVersion { .. } => false
+        Error.UnsupportedMagic { .. } => true
+        e => fail e
+    }
+    assert(!v0_ok)
+    let bad_ok = try {
+        let _ = parse_pkg_version(bad)?
+        true
+    } catch {
+        Error.UnsupportedMagic { .. } => false
+        e => fail e
+    }
+    assert(!bad_ok)
+
+    assert(!is_safe_relative_path("../escape.txt"))
+    assert(!is_safe_relative_path("..\\escape.txt"))
+    assert(!is_safe_relative_path("C:/windows/win.ini"))
+    assert(!is_safe_relative_path("C:relative.txt"))
+    assert(!is_safe_relative_path("/escape.txt"))
+    assert(!is_safe_relative_path("\\server\\share\\x"))
+    assert(is_safe_relative_path("materials\\Mixed Case.tex"))
+    assert(is_safe_relative_path("models/cat/body.mdl"))
+}
+
+test "lz4 block decoder handles literals, RLE offsets 1..7, long matches, and errors zero-alloc" {
+    // Each LZ4 block terminates after a literals-only final sequence (trailing 0x00 = 0 literals).
+    let s1: Vec<u8> = [0x51u8, 97u8, 98u8, 99u8, 100u8, 101u8, 1u8, 0u8, 0x00u8]
+    let d1: Vec<u8> = std.Vec.zeroed_u8(10u64)
+    let n1 = lz4_decode_zero_alloc(s1.view_of(), mut d1.items.slice_mut(0u64, 10u64))?
+    assert(n1 == 10u64)
+    assert(d1[0u64] == 97u8 && d1[4u64] == 101u8 && d1[9u64] == 101u8)
+
+    let s2: Vec<u8> = [0x26u8, 65u8, 66u8, 2u8, 0u8, 0x00u8]
+    let d2: Vec<u8> = std.Vec.zeroed_u8(12u64)
+    let n2 = lz4_decode_zero_alloc(s2.view_of(), mut d2.items.slice_mut(0u64, 12u64))?
+    assert(n2 == 12u64 && d2[10u64] == 65u8 && d2[11u64] == 66u8)
+
+    let s3: Vec<u8> = [0x36u8, 88u8, 89u8, 90u8, 3u8, 0u8, 0x00u8]
+    let d3: Vec<u8> = std.Vec.zeroed_u8(13u64)
+    let n3 = lz4_decode_zero_alloc(s3.view_of(), mut d3.items.slice_mut(0u64, 13u64))?
+    assert(n3 == 13u64 && d3[3u64] == 88u8 && d3[5u64] == 90u8 && d3[12u64] == 88u8)
+
+    let s4: Vec<u8> = [0x48u8, 87u8, 88u8, 89u8, 90u8, 4u8, 0u8, 0x00u8]
+    let d4: Vec<u8> = std.Vec.zeroed_u8(16u64)
+    let n4 = lz4_decode_zero_alloc(s4.view_of(), mut d4.items.slice_mut(0u64, 16u64))?
+    assert(n4 == 16u64 && d4[12u64] == 87u8 && d4[15u64] == 90u8)
+
+    let s5: Vec<u8> = [0x1Fu8, 81u8, 1u8, 0u8, 255u8, 10u8, 0x00u8]
+    let d5: Vec<u8> = std.Vec.zeroed_u8(285u64)
+    let n5 = lz4_decode_zero_alloc(s5.view_of(), mut d5.items.slice_mut(0u64, 285u64))?
+    assert(n5 == 285u64 && d5[0u64] == 81u8 && d5[284u64] == 81u8)
+
+    let bad: Vec<u8> = [0x10u8, 65u8, 0u8, 0u8]
+    let bd: Vec<u8> = std.Vec.zeroed_u8(16u64)
+    let bad_ok = try {
+        let _ = lz4_decompress_into(bad.view_of(), mut bd.items.slice_mut(0u64, 16u64))?
+        true
+    } catch {
+        Error.Lz4Corrupt { .. } => false
+        e => fail e
+    }
+    assert(!bad_ok)
+}
+
+test "dxt1/dxt3/dxt5 decoders match reference and pass zero-alloc budgets" {
+    let b1: Vec<u8> = [0x00u8, 0xF8u8, 0x1Fu8, 0x00u8, 0u8, 0u8, 0u8, 0u8]
+    let out: Vec<u8> = std.Vec.zeroed_u8(64u64)
+    let n1 = dxt1_decode_zero_alloc(b1.view_of(), 4u32, 4u32, mut out.items.slice_mut(0u64, 64u64))?
+    assert(n1 == 64u64)
+    assert(out[0u64] == 255u8 && out[1u64] == 0u8 && out[2u64] == 0u8 && out[3u64] == 255u8)
+
+    let b1t: Vec<u8> = [0x1Fu8, 0x00u8, 0x00u8, 0xF8u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+    let _ = dxt1_decode_zero_alloc(b1t.view_of(), 4u32, 4u32, mut out.items.slice_mut(0u64, 64u64))?
+    assert(out[0u64] == 0u8 && out[1u64] == 0u8 && out[2u64] == 0u8 && out[3u64] == 0u8)
+
+    let b3: Vec<u8> = [
+        0x88u8, 0x88u8, 0x88u8, 0x88u8, 0x88u8, 0x88u8, 0x88u8, 0x88u8,
+        0xE0u8, 0x07u8, 0x00u8, 0x00u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let _ = dxt3_decode_zero_alloc(b3.view_of(), 4u32, 4u32, mut out.items.slice_mut(0u64, 64u64))?
+    assert(out[0u64] == 0u8 && out[1u64] == 255u8 && out[2u64] == 0u8 && out[3u64] == 0x88u8)
+
+    let b5: Vec<u8> = [
+        200u8, 100u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0xFFu8, 0xFFu8, 0x00u8, 0x00u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let _ = dxt5_decode_zero_alloc(b5.view_of(), 4u32, 4u32, mut out.items.slice_mut(0u64, 64u64))?
+    assert(out[0u64] == 255u8 && out[1u64] == 255u8 && out[2u64] == 255u8 && out[3u64] == 200u8)
+
+    let b1_edge: Vec<u8> = [
+        0x00u8, 0xF8u8, 0x1Fu8, 0x00u8, 0u8, 0u8, 0u8, 0u8,
+        0xE0u8, 0x07u8, 0x00u8, 0x00u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let edge_out: Vec<u8> = std.Vec.zeroed_u8(60u64)
+    let ne = dxt1_decode_zero_alloc(b1_edge.view_of(), 5u32, 3u32, mut edge_out.items.slice_mut(0u64, 60u64))?
+    assert(ne == 60u64)
+    assert(edge_out[16u64] == 0u8 && edge_out[17u64] == 255u8 && edge_out[18u64] == 0u8)
+}
+
+test "tex parses and decodes all 10 real fixtures plus container magic detection" {
+    assert(TEX_FLAG_NO_MIP == 0x10u32)
+    assert(TEX_FLAG_IS_VIDEO_TEXTURE == 0x20u32)
+    assert(TEX_FLAG_SRGB == 0x40u32)
+    assert(TEX_FLAG_IS_3D == 0x80u32)
+
+    let png_m: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+    assert(detect_embedded_kind(png_m.view_of(), -1i32) == .Png)
+    let jpg_m: Vec<u8> = [0xFFu8, 0xD8u8, 0xFFu8, 0xE0u8]
+    assert(detect_embedded_kind(jpg_m.view_of(), -1i32) == .Jpeg)
+    let gif_m: [u8] = "GIF89a"
+    assert(detect_embedded_kind(gif_m, -1i32) == .Gif)
+    let mp4_m: Vec<u8> = [0u8, 0u8, 0u8, 0x18u8, 102u8, 116u8, 121u8, 112u8, 105u8, 115u8, 111u8, 109u8]
+    assert(detect_embedded_kind(mp4_m.view_of(), -1i32) == .Mp4)
+    let empty_m: [u8] = ""
+    assert(detect_embedded_kind(empty_m, 17i32) == .Tga)
+
+    provide { std.sys.SystemFs } {
+        let names: Vec<str> = [
+            "dxt1_256.tex",
+            "dxt3_256.tex",
+            "dxt5_lz4_texb3_256.tex",
+            "dxt5_lz4_texb4_256.tex",
+            "rg88_256.tex",
+            "rgba8888_256.tex",
+            "rgba8888_1024.tex",
+            "rgba8888_lz4_2048.tex",
+            "spritesheet_16f_1024.tex",
+            "spritesheet_16f_2048.tex",
+        ]
+        let scratch: Vec<u8> = []
+        let rgba: Vec<u8> = []
+        let i: u64 = 0u64
+        while i < names.len() {
+            let path = "$FIXTURE_BASE/tex/${names[i]}"
+            let raw = std.sys.Fs.read(path)?
+            let tex = TexFile.parse(raw.view_of())?
+            assert(tex.header.version_num == 5u32)
+            assert(tex.images.len() == 1u64)
+            let .Some(m0) = tex.mipmap_meta(0u32, 0u32) else {
+                assert(false)
+                return
+            }
+            let out_bytes = rgba_bytes_for_dims(m0.width, m0.height)?
+            if rgba.len() < out_bytes {
+                std.Vec.resize_u8(mut rgba, out_bytes, 0u8)
+            }
+            if m0.was_lz4_compressed && scratch.len() < m0.decompressed_bytes {
+                std.Vec.resize_u8(mut scratch, m0.decompressed_bytes, 0u8)
+            }
+            let info = tex.decode_mipmap_rgba_into(
+                raw.view_of(),
+                0u32,
+                0u32,
+                mut scratch.items.slice_mut(0u64, scratch.len()),
+                mut rgba.items.slice_mut(0u64, out_bytes),
+            )?
+            assert(info.width == m0.width && info.height == m0.height)
+            assert(info.bytes_written == out_bytes)
+
+            if i == 2u64 {
+                assert(tex.container_version == .V3 && m0.was_lz4_compressed)
+                let mip_raw = mipmap_raw(raw.view_of(), m0)
+                let w_lz4 = lz4_decode_zero_alloc(mip_raw, mut scratch.items.slice_mut(0u64, m0.decompressed_bytes))?
+                assert(w_lz4 == m0.decompressed_bytes)
+            }
+            if i == 3u64 {
+                assert(tex.container_version == .V4 && !tex.is_video_mp4 && m0.was_lz4_compressed)
+            }
+            if i >= 8u64 {
+                assert(tex.has_spritesheet)
+                assert(tex.spritesheet.version == 3u32)
+                assert(tex.spritesheet.frames.len() == 16u64)
+            }
+            i += 1u64
+        }
+    }
+}
+
+test "mdl parses real sample.mdl fixture and passes zero-alloc header scan budget" {
+    provide { std.sys.SystemFs } {
+        let raw = std.sys.Fs.read("$FIXTURE_BASE/sample.mdl")?
+        let scan = scan_mdl_header(raw.view_of())?
+        assert(scan.mdlv_version == 19u32)
+        assert(scan.first_vertex_count == 4096u32)
+        assert(scan.has_skeleton && scan.bone_count == 21u32)
+        assert(scan.attachment_count == 3u32)
+        assert(scan.animation_count == 2u32)
+
+        let sum = mdl_scan_zero_alloc(raw.view_of())?
+        assert(sum == 4119u32)
+
+        let mdl = MdlFile.parse(raw.view_of())?
+        assert(mdl.submeshes.len() == 2u64)
+        let .Some(prim) = mdl.primary_submesh() else {
+            assert(false)
+            return
+        }
+        assert(prim.is_skinned() && prim.vertex_stride == 80u32 && prim.vertex_count == 4096u32)
+        assert(mdl.submeshes[1u64].is_channelmap() && mdl.submeshes[1u64].vertex_stride == 44u32)
+        let v0 = read_mdl_vertex(raw.view_of(), prim, 0u64)
+        assert(v0.blend_weights.x >= 0.0)
+        let _idx0 = read_mdl_index(raw.view_of(), prim, 0u64)
+        assert(mdl.has_skeleton && mdl.skeleton.has_default_local_poses)
+        let _p0 = read_default_local_pose(raw.view_of(), mdl.skeleton, 0u64)
+        assert(mdl.attachments.len() == 3u64)
+        assert(mdl.animations.len() == 2u64)
+        assert(mdl.animations[0u64].extra_track_count > 0u32)
+        let _kf = read_bone_keyframe(raw.view_of(), mdl.bone_tracks[mdl.animations[0u64].bone_track_start.to_u64()], 0u64)
+    }
+}

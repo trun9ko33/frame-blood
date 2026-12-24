@@ -1,0 +1,296 @@
+/// Unit tests, fixture verification, and `@budget(max_heap_allocs: 0)` checks for `audio`.
+namespace audio
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    core.abs_f32(a - b) <= eps
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_process_frame(mut analyzer: SpectrumAnalyzer, frame: [f32]) -> f32 {
+    let snap = analyzer.process_frame(frame)
+    snap.peak + snap.rms_l + snap.rms_r
+}
+
+priv fn decode_f32_le_chunk(bytes: [u8], byte_offset: u64, num_f32: u64, mut out: Vec<f32>) {
+    out.clear()
+    for i in 0u64..num_f32 {
+        let bits = std.bytes.load_u32_le(bytes, byte_offset + i * 4u64)
+        out.push(std.f32.from_bits(bits))
+    }
+}
+
+priv fn has_peak_near(peaks: [FrequencyPeak], target_hz: f32, tol_hz: f32) -> bool {
+    let n = peaks.len()
+    for i in 0u64..n {
+        if core.abs_f32(peaks[i].freq_hz - target_hz) <= tol_hz {
+            return true
+        }
+    }
+    false
+}
+
+test "fixture sine_peaks_48k_stereo_10s detects exact L 60/440/2000 Hz and R 110/880/4000 Hz peaks" {
+    provide { std.sys.SystemFs } {
+        let raw = std.sys.Fs.read("/home/antigravity/frame-blood/bench/fixtures/data/audio/sine_peaks_48k_stereo_10s.f32")?
+        // 48000 Hz * 10 s * 2 channels * 4 bytes = 3,840,000 bytes
+        assert(raw.len() == 3840000u64)
+
+        let analyzer = SpectrumAnalyzer.new(48000u32)
+        let buf: Vec<f32> = Vec.with_capacity<f32>(FFT_SIZE * 2u64)
+        // Skip first 0.5 s and feed 4 consecutive 2048-frame windows so smoothing & AGC settle.
+        let start_frame: u64 = 24000u64
+        for w in 0u64..4u64 {
+            let byte_off = (start_frame + w * FFT_SIZE) * 8u64
+            decode_f32_le_chunk(raw.view_of(), byte_off, FFT_SIZE * 2u64, mut buf)
+            let _ = analyzer.process_frame(buf.view_of())
+        }
+
+        // Zero-alloc steady-state verification on the next fixture window.
+        let fifth_off = (start_frame + 4u64 * FFT_SIZE) * 8u64
+        decode_f32_le_chunk(raw.view_of(), fifth_off, FFT_SIZE * 2u64, mut buf)
+        let hot_sum = hot_process_frame(mut analyzer, buf.view_of())
+        assert(hot_sum > 0.1)
+
+        let l_peaks = analyzer.detect_peaks(true, 30.0, 8000.0, 0.05, 8u64)
+        let r_peaks = analyzer.detect_peaks(false, 30.0, 8000.0, 0.05, 8u64)
+
+        // Left channel must detect 60 Hz, 440 Hz, and 2000 Hz peaks.
+        assert(has_peak_near(l_peaks.view_of(), 60.0, 3.0))
+        assert(has_peak_near(l_peaks.view_of(), 440.0, 2.5))
+        assert(has_peak_near(l_peaks.view_of(), 2000.0, 2.5))
+        // Right tones must not dominate Left channel.
+        assert(!has_peak_near(l_peaks.view_of(), 880.0, 15.0))
+        assert(!has_peak_near(l_peaks.view_of(), 4000.0, 25.0))
+
+        // Right channel must detect 110 Hz, 880 Hz, and 4000 Hz peaks.
+        assert(has_peak_near(r_peaks.view_of(), 110.0, 3.0))
+        assert(has_peak_near(r_peaks.view_of(), 880.0, 2.5))
+        assert(has_peak_near(r_peaks.view_of(), 4000.0, 2.5))
+        // Left tones must not dominate Right channel.
+        assert(!has_peak_near(r_peaks.view_of(), 440.0, 15.0))
+        assert(!has_peak_near(r_peaks.view_of(), 2000.0, 25.0))
+    }
+}
+
+test "SIMD FFT separates stereo tones, downsamples 32/16, decays silence, and respects AGC/tilt" {
+    let sr: u32 = 48000u32
+    let analyzer = SpectrumAnalyzer.new(sr)
+
+    // Verify treble tilt matches frame-audio curve (bass untouched = 1.0, band 63 = 2.6).
+    for b in 0u64..7u64 {
+        assert(approx_eq(analyzer.tilt_gain(b), 1.0, 1e-3))
+    }
+    for b in 1u64..64u64 {
+        assert(analyzer.tilt_gain(b) >= analyzer.tilt_gain(b - 1u64))
+    }
+    assert(approx_eq(analyzer.tilt_gain(63u64), 2.6, 1e-3))
+
+    let lr: Vec<f32> = Vec.with_capacity<f32>(FFT_SIZE * 2u64)
+    for n in 0u64..FFT_SIZE {
+        let t = n.to_f32() / sr.to_f32()
+        lr.push(std.f32.sin(core.TAU * 300.0 * t) * 0.8)
+        lr.push(std.f32.sin(core.TAU * 4000.0 * t) * 0.8)
+    }
+
+    let snap = analyzer.process_frame(lr.view_of())
+    assert(!snap.is_silent())
+    assert(snap.rms_l > 0.5 && snap.rms_r > 0.5)
+
+    let (li, lv) = snap.peak_band_left()
+    let (ri, rv) = snap.peak_band_right()
+    assert(lv > 0.3 && rv > 0.3)
+    assert(li < 32u64 && ri > 40u64)
+
+    let web128 = snap.to_we_web_128()
+    assert(web128[li] == lv)
+    assert(web128[64u64 + ri] == rv)
+
+    let b32 = snap.downsample_32()
+    assert(b32.left[li / 2u64] > 0.1)
+    assert(b32.right[ri / 2u64] > 0.1)
+
+    let b16 = snap.downsample_16()
+    assert(b16.left[li / 4u64] > 0.05)
+    assert(b16.right[ri / 4u64] > 0.05)
+
+    // Zero-alloc check across repeated process_frame() calls.
+    let _ = hot_process_frame(mut analyzer, lr.view_of())
+
+    // Decay to silence.
+    analyzer.push_silence(FFT_SIZE)
+    let decayed = analyzer.decay_silence()
+    for i in 0u64..44u64 {
+        let _ = i
+        decayed = analyzer.decay_silence()
+    }
+    assert(decayed.is_silent())
+
+    // Soft AGC lifts quiet audio (~3% amplitude) cleanly.
+    let quiet_analyzer = SpectrumAnalyzer.new(sr)
+    let quiet: Vec<f32> = Vec.with_capacity<f32>(FFT_SIZE * 2u64)
+    for n in 0u64..FFT_SIZE {
+        let t = n.to_f32() / sr.to_f32()
+        let v = std.f32.sin(core.TAU * 523.25 * t) * 0.03
+        quiet.push(v)
+        quiet.push(v)
+    }
+    let qsnap = quiet_analyzer.process_frame(quiet.view_of())
+    assert(qsnap.peak > 0.25)
+}
+
+test "SoundScheduler handles loop, random interval, startsilent, voices, mute, pause, and fades" {
+    let sched = SoundScheduler.new(0.8, false)
+    let events: Vec<SoundSchedulerEvent> = []
+
+    let day = SoundLayerSpec {
+        name: "day",
+        track_count: 1u64,
+        volume: 1.0,
+        mode: .Loop,
+        start_silent: true,
+        min_time: 0.0,
+        max_time: 0.0,
+        fade_in_sec: 1.0,
+        fade_out_sec: 0.5,
+    }
+    let .Some(day_idx) = sched.add_layer(day, 1u64, mut events) else {
+        assert(false)
+        return
+    }
+    assert(!sched.is_layer_playing(day_idx))
+    assert(events.is_empty())
+
+    // Play twice starts only one looping voice.
+    sched.play("day", mut events)
+    sched.play("day", mut events)
+    assert(sched.is_layer_playing(day_idx))
+    assert(sched.layers[day_idx].active_voices == 1u64)
+    assert(approx_eq(sched.effective_gain(day_idx), 0.0, 1e-5))
+
+    // Advance fade-in halfway then fully.
+    sched.tick(0.5, mut events)
+    assert(approx_eq(sched.effective_gain(day_idx), 0.4, 1e-3))
+    sched.tick(0.6, mut events)
+    assert(approx_eq(sched.effective_gain(day_idx), 0.8, 1e-3))
+
+    // Mute drops gain to 0 without stopping layer.
+    sched.set_muted(true)
+    assert(approx_eq(sched.effective_gain(day_idx), 0.0, 1e-5))
+    sched.set_muted(false)
+    assert(approx_eq(sched.effective_gain(day_idx), 0.8, 1e-3))
+
+    // Fade-out stops cleanly after 0.5 s.
+    sched.stop_layer("day", mut events)
+    sched.tick(0.25, mut events)
+    assert(sched.is_layer_playing(day_idx))
+    sched.tick(0.3, mut events)
+    assert(!sched.is_layer_playing(day_idx))
+
+    // Effect voice cap (MAX_VOICES_PER_LAYER = 4).
+    let sfx = SoundLayerSpec.new("click", 1u64, 1.0, .Single, true, 0.0, 0.0)
+    let .Some(sfx_idx) = sched.add_layer(sfx, 2u64, mut events) else {
+        assert(false)
+        return
+    }
+    for i in 0u64..10u64 {
+        let _ = i
+        sched.play("click", mut events)
+    }
+    assert(sched.layers[sfx_idx].active_voices == MAX_VOICES_PER_LAYER)
+
+    // Random interval stays within [mintime, maxtime] and pauses freeze wait countdown.
+    let rnd = SoundLayerSpec.new("birds", 3u64, 0.5, .Random, false, 13.0, 40.0)
+    let .Some(rnd_idx) = sched.add_layer(rnd, 7u64, mut events) else {
+        assert(false)
+        return
+    }
+    let seen: [bool; 3] = [false; 3]
+    let started: u64 = 0u64
+    let elapsed: f32 = 0.0
+    let last_start: f32 = 0.0
+    while started < 30u64 {
+        sched.notify_track_ended(rnd_idx)
+        events.clear()
+        let fired = false
+        while !fired {
+            elapsed += 0.1
+            sched.tick(0.1, mut events)
+            if events.len() > 0u64 {
+                if events[0u64] is .StartTrack { layer_idx, track_idx, repeat } {
+                    let _ = repeat
+                    assert(layer_idx == rnd_idx)
+                    assert(track_idx < 3u64)
+                    seen[track_idx] = true
+                    let gap = elapsed - last_start
+                    assert(gap >= 12.9 && gap <= 40.3)
+                    last_start = elapsed
+                    started += 1u64
+                    fired = true
+                }
+            }
+        }
+    }
+    assert(seen[0u64] && seen[1u64] && seen[2u64])
+
+    // Verify paused time does not count against random wait.
+    sched.notify_track_ended(rnd_idx)
+    events.clear()
+    sched.set_paused(true, mut events)
+    events.clear()
+    sched.tick(100.0, mut events)
+    assert(events.is_empty())
+    sched.set_paused(false, mut events)
+    assert(sched.is_layer_playing(rnd_idx))
+}
+
+test "MediaStateStore filters sources, interpolates timeline, and binary-searches lyrics" {
+    assert(MediaPlaybackState.Stopped.as_we_u32() == 0u32)
+    assert(MediaPlaybackState.Playing.as_we_u32() == 1u32)
+    assert(MediaPlaybackState.Paused.as_we_u32() == 2u32)
+
+    assert(MediaSourceFilter.parse("spotify") == .Spotify)
+    assert(MediaSourceFilter.parse("apple-music") == .AppleMusic)
+    assert(MediaSourceFilter.Spotify.matches("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"))
+    assert(!MediaSourceFilter.Spotify.matches("AppleInc.AppleMusicWin!App"))
+    assert(is_browser_source_id("chrome.exe"))
+    assert(!MediaSourceFilter.All.matches_with_options("brave.exe", true))
+
+    let store = MediaStateStore.new()
+    store.exclude_browsers = true
+    assert(!store.apply_metadata("Tab", "Site", "", "", "", "msedge.exe", .Playing))
+    assert(store.revision == 0u64)
+
+    assert(store.apply_metadata("Song A", "Artist", "", "Album", "", "Spotify.exe", .Playing))
+    assert(store.revision == 1u64)
+    assert(store.snapshot.friendly_source_name() == "Spotify")
+    assert(store.update_timeline(10.0, 100.0, 1000.0))
+    assert(store.timeline_revision == 1u64)
+
+    // Interpolation advances while playing and clamps to duration.
+    assert(approx_eq(store.snapshot.interpolated_position(1015.0).to_f32(), 25.0, 1e-3))
+    assert(approx_eq(store.snapshot.progress_01(1015.0), 0.25, 1e-3))
+    assert(approx_eq(store.snapshot.interpolated_position(2000.0).to_f32(), 100.0, 1e-3))
+
+    // Lyrics lookup.
+    store.snapshot.lyrics.push(LyricLine.new(5.0, "Line 1"))
+    store.snapshot.lyrics.push(LyricLine.new(20.0, "Line 2"))
+    store.snapshot.lyrics.push(LyricLine.new(50.0, "Line 3"))
+    assert(store.update_timeline(2.0, 100.0, 1000.0))
+    assert(store.snapshot.active_lyric_index(1000.0) is .None)
+    assert(store.update_timeline(10.0, 100.0, 1000.0))
+    assert((store.snapshot.active_lyric_index(1000.0) ?? 99u64) == 0u64)
+    assert((store.snapshot.active_lyric_index(1015.0) ?? 99u64) == 1u64)
+    assert((store.snapshot.active_lyric_index(1050.0) ?? 99u64) == 2u64)
+
+    // Paused freezes interpolation.
+    assert(store.apply_metadata("Song A", "Artist", "", "Album", "", "Spotify.exe", .Paused))
+    assert(approx_eq(store.snapshot.interpolated_position(1050.0).to_f32(), 10.0, 1e-3))
+    assert(store.snapshot.lyrics.len() == 3u64)
+
+    // Changing track resets lyrics and bumps revision.
+    assert(store.apply_metadata("Song B", "Artist", "", "Album", "", "Spotify.exe", .Playing))
+    assert(store.snapshot.lyrics.is_empty())
+    store.mark_thumbnail_updated(4096u64)
+    assert(store.snapshot.thumbnail_rev == 1u64)
+    assert(store.snapshot.thumbnail_len == 4096u64)
+}

@@ -1,0 +1,19 @@
+/// `worker`: `frame-blood-worker` wallpaper host & simulation loop process.
+/// Wires `core`, `pkg`, `scene`, `shader`, `script`, `render`, `audio`, `video`, `web`, and `desktop`.
+Package {
+    name: "worker"
+    entry: "worker.main"
+    caps: [.Fs, .Env, .Stdio, .Clock]
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "pkg" }
+        Dep { name: "scene" }
+        Dep { name: "shader" }
+        Dep { name: "script" }
+        Dep { name: "render" }
+        Dep { name: "audio" }
+        Dep { name: "video" }
+        Dep { name: "web" }
+        Dep { name: "desktop" }
+    ]
+}

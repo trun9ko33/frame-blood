@@ -1,0 +1,291 @@
+{
+  "count": 27,
+  "shaders": [
+    {
+      "index": 0,
+      "name": "genericimage4",
+      "category": "image",
+      "vert": "genericimage4.vert",
+      "frag": "genericimage4.frag",
+      "combos": [
+        "TRANSFORM",
+        "LIGHTING",
+        "MASK"
+      ]
+    },
+    {
+      "index": 1,
+      "name": "generic4",
+      "category": "mesh3d",
+      "vert": "generic4.vert",
+      "frag": "generic4.frag",
+      "combos": [
+        "SKINNING",
+        "BONECOUNT",
+        "NORMALMAP",
+        "SHADOWS"
+      ]
+    },
+    {
+      "index": 2,
+      "name": "puppettexturechannels",
+      "category": "puppet",
+      "vert": "puppettexturechannels.vert",
+      "frag": "puppettexturechannels.frag",
+      "combos": [
+        "SKINNING",
+        "CHANNELMAP",
+        "BLENDMODE"
+      ]
+    },
+    {
+      "index": 3,
+      "name": "waterwaves",
+      "category": "effect",
+      "vert": "waterwaves.vert",
+      "frag": "waterwaves.frag",
+      "combos": [
+        "DIRECTION",
+        "MASK"
+      ]
+    },
+    {
+      "index": 4,
+      "name": "godrays",
+      "category": "effect",
+      "vert": "godrays.vert",
+      "frag": "godrays.frag",
+      "combos": [
+        "SAMPLES",
+        "NOISE"
+      ]
+    },
+    {
+      "index": 5,
+      "name": "blur_precise_gaussian",
+      "category": "post",
+      "vert": "blur_precise_gaussian.vert",
+      "frag": "blur_precise_gaussian.frag",
+      "combos": [
+        "VERTICAL",
+        "KERNEL"
+      ]
+    },
+    {
+      "index": 6,
+      "name": "bloom_downsample",
+      "category": "post",
+      "vert": "bloom_downsample.vert",
+      "frag": "bloom_downsample.frag",
+      "combos": [
+        "THRESHOLD"
+      ]
+    },
+    {
+      "index": 7,
+      "name": "bloom_combine",
+      "category": "post",
+      "vert": "bloom_combine.vert",
+      "frag": "bloom_combine.frag",
+      "combos": [
+        "HDR"
+      ]
+    },
+    {
+      "index": 8,
+      "name": "ssao_halfres",
+      "category": "post",
+      "vert": "ssao_halfres.vert",
+      "frag": "ssao_halfres.frag",
+      "combos": [
+        "RADIUS",
+        "SAMPLES"
+      ]
+    },
+    {
+      "index": 9,
+      "name": "shadow_depth",
+      "category": "shadow",
+      "vert": "shadow_depth.vert",
+      "frag": "shadow_depth.frag",
+      "combos": [
+        "SKINNING"
+      ]
+    },
+    {
+      "index": 10,
+      "name": "foliagesway",
+      "category": "effect",
+      "vert": "foliagesway.vert",
+      "frag": "foliagesway.frag",
+      "combos": [
+        "PHASE",
+        "WIND"
+      ]
+    },
+    {
+      "index": 11,
+      "name": "clouds",
+      "category": "effect",
+      "vert": "clouds.vert",
+      "frag": "clouds.frag",
+      "combos": [
+        "LAYER",
+        "SPEED"
+      ]
+    },
+    {
+      "index": 12,
+      "name": "shake",
+      "category": "effect",
+      "vert": "shake.vert",
+      "frag": "shake.frag",
+      "combos": [
+        "AMPLITUDE",
+        "NOISE"
+      ]
+    },
+    {
+      "index": 13,
+      "name": "filmgrain",
+      "category": "effect",
+      "vert": "filmgrain.vert",
+      "frag": "filmgrain.frag",
+      "combos": [
+        "COLORED"
+      ]
+    },
+    {
+      "index": 14,
+      "name": "chromaticaberration",
+      "category": "effect",
+      "vert": "chromaticaberration.vert",
+      "frag": "chromaticaberration.frag",
+      "combos": [
+        "RADIAL"
+      ]
+    },
+    {
+      "index": 15,
+      "name": "vignette",
+      "category": "effect",
+      "vert": "vignette.vert",
+      "frag": "vignette.frag",
+      "combos": [
+        "SOFTNESS"
+      ]
+    },
+    {
+      "index": 16,
+      "name": "colorgrading",
+      "category": "post",
+      "vert": "colorgrading.vert",
+      "frag": "colorgrading.frag",
+      "combos": [
+        "LUT",
+        "TONEMAP"
+      ]
+    },
+    {
+      "index": 17,
+      "name": "ripple",
+      "category": "effect",
+      "vert": "ripple.vert",
+      "frag": "ripple.frag",
+      "combos": [
+        "CENTERED"
+      ]
+    },
+    {
+      "index": 18,
+      "name": "scroll",
+      "category": "effect",
+      "vert": "scroll.vert",
+      "frag": "scroll.frag",
+      "combos": [
+        "WRAP"
+      ]
+    },
+    {
+      "index": 19,
+      "name": "tint",
+      "category": "effect",
+      "vert": "tint.vert",
+      "frag": "tint.frag",
+      "combos": [
+        "BLENDMODE"
+      ]
+    },
+    {
+      "index": 20,
+      "name": "opacity",
+      "category": "effect",
+      "vert": "opacity.vert",
+      "frag": "opacity.frag",
+      "combos": [
+        "MASK"
+      ]
+    },
+    {
+      "index": 21,
+      "name": "pulse",
+      "category": "effect",
+      "vert": "pulse.vert",
+      "frag": "pulse.frag",
+      "combos": [
+        "AUDIO"
+      ]
+    },
+    {
+      "index": 22,
+      "name": "fire",
+      "category": "effect",
+      "vert": "fire.vert",
+      "frag": "fire.frag",
+      "combos": [
+        "DISTORT"
+      ]
+    },
+    {
+      "index": 23,
+      "name": "smoke",
+      "category": "effect",
+      "vert": "smoke.vert",
+      "frag": "smoke.frag",
+      "combos": [
+        "SOFT"
+      ]
+    },
+    {
+      "index": 24,
+      "name": "rain",
+      "category": "effect",
+      "vert": "rain.vert",
+      "frag": "rain.frag",
+      "combos": [
+        "STREAKS"
+      ]
+    },
+    {
+      "index": 25,
+      "name": "sparkles",
+      "category": "effect",
+      "vert": "sparkles.vert",
+      "frag": "sparkles.frag",
+      "combos": [
+        "TWINKLE"
+      ]
+    },
+    {
+      "index": 26,
+      "name": "particle_sprite",
+      "category": "particle",
+      "vert": "particle_sprite.vert",
+      "frag": "particle_sprite.frag",
+      "combos": [
+        "TRAIL",
+        "ADDITIVE"
+      ]
+    }
+  ]
+}

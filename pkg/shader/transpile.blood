@@ -1,0 +1,1854 @@
+/// Token-based type-aware GLSL -> HLSL (SM 5.1/6.0) transpiler with zero WGSL intermediate.
+namespace shader
+
+// Token kinds stored in `Token.kind`.
+priv const TK_IDENT: u8 = 1u8
+priv const TK_NUMBER: u8 = 2u8
+priv const TK_LPAREN: u8 = 3u8
+priv const TK_RPAREN: u8 = 4u8
+priv const TK_LBRACE: u8 = 5u8
+priv const TK_RBRACE: u8 = 6u8
+priv const TK_LBRACK: u8 = 7u8
+priv const TK_RBRACK: u8 = 8u8
+priv const TK_SEMI: u8 = 9u8
+priv const TK_COMMA: u8 = 10u8
+priv const TK_DOT: u8 = 11u8
+priv const TK_COLON: u8 = 12u8
+priv const TK_QUEST: u8 = 13u8
+priv const TK_OP: u8 = 14u8
+priv const TK_META: u8 = 15u8
+
+// Symbol roles stored in `TranspileScratch.sym_roles`.
+priv const ROLE_GLOBAL: u8 = 0u8
+priv const ROLE_UNIFORM: u8 = 1u8
+priv const ROLE_ATTR: u8 = 2u8
+priv const ROLE_VARYING: u8 = 3u8
+priv const ROLE_LOCAL: u8 = 4u8
+priv const ROLE_SAMPLER: u8 = 5u8
+
+priv fn tokenize_into(src: [u8], mut tokens: Vec<Token>) {
+    tokens.clear()
+    let n = src.len()
+    let i: u64 = 0u64
+    let line: u32 = 1u32
+    while i < n {
+        let ch = src[i]
+        if ch == '\n' {
+            line += 1u32
+            i += 1u64
+            continue
+        }
+        if is_space(ch) {
+            i += 1u64
+            continue
+        }
+        if ch == '/' && i + 1u64 < n && src[i + 1u64] == '/' {
+            let start = i + 2u64
+            while start < n && is_space(src[start]) { start += 1u64 }
+            let end = start
+            while end < n && src[end] != '\n' { end += 1u64 }
+            if end > start && src[start] == '{' {
+                tokens.push(Token { kind: TK_META, start: start.to_u32(), len: (end - start).to_u32(), line })
+            }
+            i = end
+            continue
+        }
+        if is_ident_start(ch) {
+            let start = i
+            i += 1u64
+            while i < n && is_ident_cont(src[i]) { i += 1u64 }
+            tokens.push(Token { kind: TK_IDENT, start: start.to_u32(), len: (i - start).to_u32(), line })
+            continue
+        }
+        if is_digit(ch) || (ch == '.' && i + 1u64 < n && is_digit(src[i + 1u64])) {
+            let start = i
+            if ch == '0' && i + 1u64 < n && (src[i + 1u64] == 'x' || src[i + 1u64] == 'X') {
+                i += 2u64
+                while i < n && hex_val(src[i]) >= 0i64 { i += 1u64 }
+            } else {
+                while i < n && is_digit(src[i]) { i += 1u64 }
+                if i < n && src[i] == '.' {
+                    i += 1u64
+                    while i < n && is_digit(src[i]) { i += 1u64 }
+                }
+                if i < n && (src[i] == 'e' || src[i] == 'E') {
+                    i += 1u64
+                    if i < n && (src[i] == '+' || src[i] == '-') { i += 1u64 }
+                    while i < n && is_digit(src[i]) { i += 1u64 }
+                }
+            }
+            if i < n && (src[i] == 'f' || src[i] == 'F' || src[i] == 'u' || src[i] == 'U') {
+                i += 1u64
+            }
+            tokens.push(Token { kind: TK_NUMBER, start: start.to_u32(), len: (i - start).to_u32(), line })
+            continue
+        }
+        if ch == '(' { tokens.push(Token { kind: TK_LPAREN, start: i.to_u32(), len: 1u32, line }); i += 1u64; continue }
+        if ch == ')' { tokens.push(Token { kind: TK_RPAREN, start: i.to_u32(), len: 1u32, line }); i += 1u64; continue }
+        if ch == '{' { tokens.push(Token { kind: TK_LBRACE, start: i.to_u32(), len: 1u32, line }); i += 1u64; continue }
+        if ch == '}' { tokens.push(Token { kind: TK_RBRACE, start: i.to_u32(), len: 1u32, line }); i += 1u64; continue }
+        if ch == '[' { tokens.push(Token { kind: TK_LBRACK, start: i.to_u32(), len: 1u32, line }); i += 1u64; continue }
+        if ch == ']' { tokens.push(Token { kind: TK_RBRACK, start: i.to_u32(), len: 1u32, line }); i += 1u64; continue }
+        if ch == ';' { tokens.push(Token { kind: TK_SEMI, start: i.to_u32(), len: 1u32, line }); i += 1u64; continue }
+        if ch == ',' { tokens.push(Token { kind: TK_COMMA, start: i.to_u32(), len: 1u32, line }); i += 1u64; continue }
+        if ch == '.' { tokens.push(Token { kind: TK_DOT, start: i.to_u32(), len: 1u32, line }); i += 1u64; continue }
+        if ch == ':' { tokens.push(Token { kind: TK_COLON, start: i.to_u32(), len: 1u32, line }); i += 1u64; continue }
+        if ch == '?' { tokens.push(Token { kind: TK_QUEST, start: i.to_u32(), len: 1u32, line }); i += 1u64; continue }
+
+        // Multi-character operators
+        let start = i
+        if i + 2u64 < n && (
+            (ch == '<' && src[i + 1u64] == '<' && src[i + 2u64] == '=')
+            || (ch == '>' && src[i + 1u64] == '>' && src[i + 2u64] == '=')
+        ) {
+            i += 3u64
+        } else if i + 1u64 < n && (
+            (ch == '+' && (src[i + 1u64] == '+' || src[i + 1u64] == '='))
+            || (ch == '-' && (src[i + 1u64] == '-' || src[i + 1u64] == '='))
+            || (ch == '*' && src[i + 1u64] == '=')
+            || (ch == '/' && src[i + 1u64] == '=')
+            || (ch == '%' && src[i + 1u64] == '=')
+            || (ch == '=' && src[i + 1u64] == '=')
+            || (ch == '!' && src[i + 1u64] == '=')
+            || (ch == '<' && (src[i + 1u64] == '=' || src[i + 1u64] == '<'))
+            || (ch == '>' && (src[i + 1u64] == '=' || src[i + 1u64] == '>'))
+            || (ch == '&' && (src[i + 1u64] == '&' || src[i + 1u64] == '='))
+            || (ch == '|' && (src[i + 1u64] == '|' || src[i + 1u64] == '='))
+            || (ch == '^' && src[i + 1u64] == '=')
+        ) {
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+        tokens.push(Token { kind: TK_OP, start: start.to_u32(), len: (i - start).to_u32(), line })
+    }
+}
+
+priv fn tok_text(src: [u8], tok: Token) -> [u8] {
+    let s = tok.start.to_u64()
+    src[s..s + tok.len.to_u64()]
+}
+
+priv fn parse_type_code(name: [u8]) -> u8 {
+    if bytes_eq_str(name, "void") { return TY_VOID }
+    if bytes_eq_str(name, "float") || bytes_eq_str(name, "half") { return TY_FLOAT }
+    if bytes_eq_str(name, "vec2") || bytes_eq_str(name, "float2") || bytes_eq_str(name, "half2") { return TY_VEC2 }
+    if bytes_eq_str(name, "vec3") || bytes_eq_str(name, "float3") || bytes_eq_str(name, "half3") { return TY_VEC3 }
+    if bytes_eq_str(name, "vec4") || bytes_eq_str(name, "float4") || bytes_eq_str(name, "half4") { return TY_VEC4 }
+    if bytes_eq_str(name, "int") { return TY_INT }
+    if bytes_eq_str(name, "ivec2") || bytes_eq_str(name, "int2") { return TY_IVEC2 }
+    if bytes_eq_str(name, "ivec3") || bytes_eq_str(name, "int3") { return TY_IVEC3 }
+    if bytes_eq_str(name, "ivec4") || bytes_eq_str(name, "int4") { return TY_IVEC4 }
+    if bytes_eq_str(name, "uint") { return TY_UINT }
+    if bytes_eq_str(name, "uvec2") || bytes_eq_str(name, "uint2") { return TY_UVEC2 }
+    if bytes_eq_str(name, "uvec3") || bytes_eq_str(name, "uint3") { return TY_UVEC3 }
+    if bytes_eq_str(name, "uvec4") || bytes_eq_str(name, "uint4") { return TY_UVEC4 }
+    if bytes_eq_str(name, "bool") { return TY_BOOL }
+    if bytes_eq_str(name, "bvec2") || bytes_eq_str(name, "bool2") { return TY_BVEC2 }
+    if bytes_eq_str(name, "bvec3") || bytes_eq_str(name, "bool3") { return TY_BVEC3 }
+    if bytes_eq_str(name, "bvec4") || bytes_eq_str(name, "bool4") { return TY_BVEC4 }
+    if bytes_eq_str(name, "mat2") || bytes_eq_str(name, "float2x2") { return TY_MAT2 }
+    if bytes_eq_str(name, "mat3") || bytes_eq_str(name, "float3x3") { return TY_MAT3 }
+    if bytes_eq_str(name, "mat4") || bytes_eq_str(name, "float4x4") { return TY_MAT4 }
+    if bytes_eq_str(name, "mat4x3") || bytes_eq_str(name, "float4x3") { return TY_MAT4X3 }
+    if bytes_eq_str(name, "mat3x4") || bytes_eq_str(name, "float3x4") { return TY_MAT3X4 }
+    if bytes_eq_str(name, "sampler2D") { return TY_SAMPLER2D }
+    if bytes_eq_str(name, "samplerCube") { return TY_SAMPLERCUBE }
+    TY_UNKNOWN
+}
+
+priv fn type_code_hlsl(ty: u8) -> str {
+    match ty {
+        1u8 => "void"
+        2u8 => "float"
+        3u8 => "float2"
+        4u8 => "float3"
+        5u8 => "float4"
+        6u8 => "int"
+        7u8 => "int2"
+        8u8 => "int3"
+        9u8 => "int4"
+        10u8 => "uint"
+        11u8 => "uint2"
+        12u8 => "uint3"
+        13u8 => "uint4"
+        14u8 => "bool"
+        15u8 => "bool2"
+        16u8 => "bool3"
+        17u8 => "bool4"
+        18u8 => "float2x2"
+        19u8 => "float3x3"
+        20u8 => "float4x4"
+        21u8 => "float4x3"
+        22u8 => "float3x4"
+        23u8 => "Texture2D<float4>"
+        24u8 => "TextureCube<float4>"
+        _ => "float"
+    }
+}
+
+priv fn type_code_to_uniform_kind(ty: u8) -> UniformKind {
+    match ty {
+        2u8 => .Float
+        3u8 => .Float2
+        4u8 => .Float3
+        5u8 => .Float4
+        6u8 => .Int
+        7u8 => .Int2
+        8u8 => .Int3
+        9u8 => .Int4
+        10u8 => .Uint
+        14u8 => .Bool
+        18u8 => .Mat2
+        19u8 => .Mat3
+        20u8 => .Mat4
+        21u8 => .Mat4x3
+        22u8 => .Mat3x4
+        _ => .Float
+    }
+}
+
+priv fn type_is_matrix(ty: u8) -> bool {
+    ty >= TY_MAT2 && ty <= TY_MAT3X4
+}
+
+priv fn type_is_bool(ty: u8) -> bool {
+    ty >= TY_BOOL && ty <= TY_BVEC4
+}
+
+priv fn type_is_vec_float(ty: u8) -> u8 {
+    match ty {
+        2u8 => 1u8
+        3u8 => 2u8
+        4u8 => 3u8
+        5u8 => 4u8
+        _ => 0u8
+    }
+}
+
+priv fn type_vec_of_width(w: u8) -> u8 {
+    match w {
+        1u8 => TY_FLOAT
+        2u8 => TY_VEC2
+        3u8 => TY_VEC3
+        4u8 => TY_VEC4
+        _ => TY_UNKNOWN
+    }
+}
+
+priv fn sym_add(mut scratch: TranspileScratch, name: [u8], ty: u8, role: u8) {
+    let h = core.fnv1a_64(name)
+    scratch.sym_hashes.push(h)
+    scratch.sym_types.push(ty)
+    scratch.sym_roles.push(role)
+}
+
+priv fn sym_find(scratch: TranspileScratch, name: [u8]) -> Option<(u8, u8)> {
+    let h = core.fnv1a_64(name)
+    let n = scratch.sym_hashes.len()
+    // Search backwards so inner local scopes shadow globals/uniforms properly.
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if scratch.sym_hashes[i] == h {
+            return .Some((scratch.sym_types[i], scratch.sym_roles[i]))
+        }
+    }
+    .None
+}
+
+priv fn fn_find(scratch: TranspileScratch, name: [u8]) -> Option<u64> {
+    let h = core.fnv1a_64(name)
+    for i in 0u64..scratch.fn_hashes.len() {
+        if scratch.fn_hashes[i] == h {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn choose_sampler_slot(name: [u8], used_mask: u64) -> (u32, u64) {
+    if bytes_eq_str(name, "g_TextureSSAO") {
+        return (8u32, used_mask | (1u64 << 8))
+    }
+    if bytes_eq_str(name, "g_BlendMap") {
+        return (9u32, used_mask | (1u64 << 9))
+    }
+    if bytes_starts_with(name, "g_Texture") {
+        match parse_trailing_u32(name, 9u64) {
+            .Some(slot) => {
+                let next_mask = if slot < 64u32 { used_mask | (1u64 << slot.to_u64()) } else { used_mask }
+                return (slot, next_mask)
+            }
+            .None => {}
+        }
+    }
+    let s: u32 = 0u32
+    while s < 64u32 {
+        let bit = 1u64 << s.to_u64()
+        if (used_mask & bit) == 0u64 {
+            return (s, used_mask | bit)
+        }
+        s += 1u32
+    }
+    (0u32, used_mask)
+}
+
+priv fn infer_attr_semantic(name: [u8], next_tc: u32) -> (u8, u32, u32) {
+    if bytes_eq_str(name, "a_Position") || bytes_eq_str(name, "POSITION") {
+        return (SEM_POSITION, 0u32, next_tc)
+    }
+    if bytes_eq_str(name, "a_Normal") || bytes_eq_str(name, "NORMAL") {
+        return (SEM_NORMAL, 0u32, next_tc)
+    }
+    if bytes_eq_str(name, "a_Tangent") || bytes_eq_str(name, "TANGENT") {
+        return (SEM_TANGENT, 0u32, next_tc)
+    }
+    if bytes_eq_str(name, "a_Color") || bytes_eq_str(name, "COLOR") {
+        return (SEM_COLOR, 0u32, next_tc)
+    }
+    if bytes_eq_str(name, "a_BlendIndices") || bytes_eq_str(name, "BLENDINDICES") {
+        return (SEM_BLENDINDICES, 0u32, next_tc)
+    }
+    if bytes_eq_str(name, "a_BlendWeights") || bytes_eq_str(name, "BLENDWEIGHT") {
+        return (SEM_BLENDWEIGHT, 0u32, next_tc)
+    }
+    if bytes_starts_with(name, "a_TexCoord") {
+        if name.len() == 10u64 {
+            return (SEM_TEXCOORD, 0u32, if next_tc == 0u32 { 1u32 } else { next_tc })
+        }
+        match parse_trailing_u32(name, 10u64) {
+            .Some(idx) => {
+                let nt = if idx + 1u32 > next_tc { idx + 1u32 } else { next_tc }
+                return (SEM_TEXCOORD, idx, nt)
+            }
+            .None => {}
+        }
+    }
+    (SEM_TEXCOORD, next_tc, next_tc + 1u32)
+}
+
+priv fn emit_ident_safe(name: [u8], mut out: std.bytes.Bytes) {
+    // Rename GLSL-120/HLSL identifier `sample` (reserved in HLSL/GLSL450) outside member swizzles.
+    if bytes_eq_str(name, "sample") {
+        out.push_str("_we_sample")
+    } else {
+        out.push_bytes(name)
+    }
+}
+
+priv fn emit_ident_scoped(name: [u8], stage: Stage, scratch: TranspileScratch, mut out: std.bytes.Bytes) {
+    if bytes_eq_str(name, "gl_Position") {
+        out.push_str("_out.position")
+        return
+    }
+    if bytes_eq_str(name, "gl_FragColor") {
+        out.push_str("_outColor")
+        return
+    }
+    if bytes_eq_str(name, "gl_VertexID") {
+        out.push_str("_vertexId")
+        return
+    }
+    if bytes_eq_str(name, "gl_InstanceID") {
+        out.push_str("_instanceId")
+        return
+    }
+    match sym_find(scratch, name) {
+        .Some((_, role)) => {
+            if role == ROLE_ATTR {
+                out.push_str("_in.")
+                emit_ident_safe(name, mut out)
+                return
+            }
+            if role == ROLE_VARYING {
+                match stage {
+                    .Vertex => out.push_str("_out.")
+                    .Fragment => out.push_str("_in.")
+                }
+                emit_ident_safe(name, mut out)
+                return
+            }
+        }
+        .None => {}
+    }
+    emit_ident_safe(name, mut out)
+}
+
+priv fn find_matching(tokens: Vec<Token>, open_idx: u64, open_kind: u8, close_kind: u8) -> u64 {
+    let n = tokens.len()
+    let depth: u64 = 1u64
+    let i = open_idx + 1u64
+    while i < n {
+        let k = tokens[i].kind
+        if k == open_kind {
+            depth += 1u64
+        } else if k == close_kind {
+            depth -= 1u64
+            if depth == 0u64 {
+                return i
+            }
+        }
+        i += 1u64
+    }
+    n
+}
+
+priv fn parse_array_len(src: [u8], tokens: Vec<Token>, lbrack: u64, rbrack: u64) -> u32 {
+    if lbrack + 1u64 >= rbrack { return 1u32 }
+    let t = tok_text(src, tokens[lbrack + 1u64])
+    if t.len() == 0u64 { return 1u32 }
+    let acc: u32 = 0u32
+    for i in 0u64..t.len() {
+        let ch = t[i]
+        if is_digit(ch) {
+            acc = acc * 10u32 + (ch - '0').to_u32()
+        } else {
+            break
+        }
+    }
+    if acc == 0u32 { 1u32 } else { acc }
+}
+
+/// Pass 1: Collect uniforms, samplers, attributes, varyings, consts, and functions.
+priv fn collect_declarations(stage: Stage, mut scratch: TranspileScratch) {
+    let src = scratch.preproc.view_of()
+    let tokens = scratch.tokens
+    let n = tokens.len()
+    let i: u64 = 0u64
+    let cbuffer_cur: u32 = 0u32
+    let sampler_mask: u64 = 0u64
+    let next_attr_tc: u32 = 0u32
+    let next_vary_tc: u32 = 0u32
+    let main_span = Span { off: 0u32, len: 0u32 }
+    let _ = main_span
+
+    while i < n {
+        let tok = tokens[i]
+        if tok.kind != TK_IDENT {
+            i += 1u64
+            continue
+        }
+        let word = tok_text(src, tok)
+
+        if bytes_eq_str(word, "uniform") && i + 2u64 < n {
+            let ty_tok = tokens[i + 1u64]
+            let ty = parse_type_code(tok_text(src, ty_tok))
+            let name_tok = tokens[i + 2u64]
+            let name = tok_text(src, name_tok)
+            let p = i + 3u64
+            let arr_len: u32 = 1u32
+            if p < n && tokens[p].kind == TK_LBRACK {
+                let rb = find_matching(scratch.tokens, p, TK_LBRACK, TK_RBRACK)
+                arr_len = parse_array_len(src, scratch.tokens, p, rb)
+                p = if rb < n { rb + 1u64 } else { rb }
+            }
+            if p < n && tokens[p].kind == TK_SEMI { p += 1u64 }
+            let meta: [u8] = if p < n && tokens[p].kind == TK_META {
+                let m = tok_text(src, tokens[p])
+                p += 1u64
+                m
+            } else {
+                []
+            }
+
+            let name_sp = pool_push(mut scratch.meta_pool, name)
+            if ty == TY_SAMPLER2D || ty == TY_SAMPLERCUBE {
+                let (slot, nm) = choose_sampler_slot(name, sampler_mask)
+                sampler_mask = nm
+                if bytes_eq_str(name, "g_TextureSSAO") {
+                    scratch.uses_ssao = true
+                }
+                let def_tex_sp = if meta.len() > 0u64 {
+                    match json_find_str_span(meta, "default") {
+                        .Some((ds, de)) => pool_push(mut scratch.meta_pool, meta[ds..de])
+                        .None => Span { off: 0u32, len: 0u32 }
+                    }
+                } else {
+                    Span { off: 0u32, len: 0u32 }
+                }
+                let combo_sp = if meta.len() > 0u64 {
+                    match json_find_str_span(meta, "combo") {
+                        .Some((cs, ce)) => pool_push(mut scratch.meta_pool, meta[cs..ce])
+                        .None => Span { off: 0u32, len: 0u32 }
+                    }
+                } else {
+                    Span { off: 0u32, len: 0u32 }
+                }
+                scratch.samplers.push(SamplerRec {
+                    name: name_sp,
+                    slot,
+                    is_cube: ty == TY_SAMPLERCUBE,
+                    default_texture: def_tex_sp,
+                    combo_name: combo_sp,
+                })
+                sym_add(mut scratch, name, ty, ROLE_SAMPLER)
+            } else {
+                if bytes_eq_str(name, "g_Bones") {
+                    scratch.uses_skinning = true
+                }
+                if bytes_starts_with(name, "g_AudioSpectrum") {
+                    scratch.uses_audio = true
+                }
+                let kind = type_code_to_uniform_kind(ty)
+                let (offset, size, next_cur) = pack_cbuffer_member(cbuffer_cur, kind, arr_len)
+                cbuffer_cur = next_cur
+                let mat_sp = Span { off: 0u32, len: 0u32 }
+                let has_mat = false
+                let def_f: f32 = 0.0
+                let has_def = false
+                if meta.len() > 0u64 {
+                    match json_find_str_span(meta, "material") {
+                        .Some((ms, me)) => {
+                            mat_sp = pool_push(mut scratch.meta_pool, meta[ms..me])
+                            has_mat = true
+                        }
+                        .None => {}
+                    }
+                    match json_find_f32(meta, "default") {
+                        .Some(fv) => {
+                            def_f = fv
+                            has_def = true
+                        }
+                        .None => {}
+                    }
+                }
+                scratch.uniforms.push(UniformRec {
+                    name: name_sp,
+                    kind,
+                    array_len: arr_len,
+                    offset,
+                    size,
+                    material_key: mat_sp,
+                    has_material_key: has_mat,
+                    default_f32: def_f,
+                    has_default: has_def,
+                })
+                sym_add(mut scratch, name, ty, ROLE_UNIFORM)
+            }
+            i = p
+            continue
+        }
+
+        if (bytes_eq_str(word, "attribute") || bytes_eq_str(word, "in")) && i + 2u64 < n {
+            let ty_name = tok_text(src, tokens[i + 1u64])
+            let ty = parse_type_code(ty_name)
+            let name = tok_text(src, tokens[i + 2u64])
+            let p = i + 3u64
+            while p < n && tokens[p].kind != TK_SEMI { p += 1u64 }
+            if p < n { p += 1u64 }
+            let name_sp = pool_push(mut scratch.meta_pool, name)
+            let ty_sp = pool_push(mut scratch.meta_pool, ty_name)
+            let (sem_id, sem_idx, nt) = infer_attr_semantic(name, next_attr_tc)
+            next_attr_tc = nt
+            scratch.inputs.push(VaryingRec { name: name_sp, glsl_type: ty_sp, kind: ty, sem_id, sem_index: sem_idx })
+            sym_add(mut scratch, name, ty, ROLE_ATTR)
+            i = p
+            continue
+        }
+
+        if bytes_eq_str(word, "varying") && i + 2u64 < n {
+            let ty_name = tok_text(src, tokens[i + 1u64])
+            let ty = parse_type_code(ty_name)
+            let name = tok_text(src, tokens[i + 2u64])
+            let p = i + 3u64
+            while p < n && tokens[p].kind != TK_SEMI { p += 1u64 }
+            if p < n { p += 1u64 }
+            let name_sp = pool_push(mut scratch.meta_pool, name)
+            let ty_sp = pool_push(mut scratch.meta_pool, ty_name)
+            let rec = VaryingRec { name: name_sp, glsl_type: ty_sp, kind: ty, sem_id: SEM_TEXCOORD, sem_index: next_vary_tc }
+            next_vary_tc += 1u32
+            match stage {
+                .Vertex => scratch.outputs.push(rec)
+                .Fragment => scratch.inputs.push(rec)
+            }
+            sym_add(mut scratch, name, ty, ROLE_VARYING)
+            i = p
+            continue
+        }
+
+        if bytes_eq_str(word, "static") || bytes_eq_str(word, "const") {
+            let start = i
+            let p = i
+            while p < n && tokens[p].kind != TK_SEMI { p += 1u64 }
+            let end = if p < n { p + 1u64 } else { p }
+            // Record type for simple `[static] const <type> <name> = ...;`
+            let ti = if bytes_eq_str(word, "static") { i + 2u64 } else { i + 1u64 }
+            if ti + 1u64 < end && tokens[ti].kind == TK_IDENT && tokens[ti + 1u64].kind == TK_IDENT {
+                let cty = parse_type_code(tok_text(src, tokens[ti]))
+                if cty != TY_UNKNOWN {
+                    sym_add(mut scratch, tok_text(src, tokens[ti + 1u64]), cty, ROLE_GLOBAL)
+                }
+            }
+            scratch.const_spans.push(Span { off: start.to_u32(), len: (end - start).to_u32() })
+            i = end
+            continue
+        }
+
+        // Top-level function definition: `<type> <name>(...) { ... }`
+        let ret_ty = parse_type_code(word)
+        if ret_ty != TY_UNKNOWN && i + 3u64 < n && tokens[i + 1u64].kind == TK_IDENT && tokens[i + 2u64].kind == TK_LPAREN {
+            let fn_name = tok_text(src, tokens[i + 1u64])
+            let lp = i + 2u64
+            let rp = find_matching(scratch.tokens, lp, TK_LPAREN, TK_RPAREN)
+            if rp + 1u64 < n && tokens[rp + 1u64].kind == TK_LBRACE {
+                let lb = rp + 1u64
+                let rb = find_matching(scratch.tokens, lb, TK_LBRACE, TK_RBRACE)
+                let end = if rb < n { rb + 1u64 } else { n }
+                let pstart = scratch.fn_param_types.len().to_u32()
+                let pcount: u32 = 0u32
+                let q = lp + 1u64
+                while q < rp {
+                    if tokens[q].kind == TK_IDENT {
+                        let pw = tok_text(src, tokens[q])
+                        if bytes_eq_str(pw, "in") || bytes_eq_str(pw, "out") || bytes_eq_str(pw, "inout") || bytes_eq_str(pw, "const") {
+                            q += 1u64
+                            continue
+                        }
+                        let pt = parse_type_code(pw)
+                        if pt != TY_UNKNOWN {
+                            scratch.fn_param_types.push(pt)
+                            pcount += 1u32
+                            q += 1u64
+                            while q < rp && tokens[q].kind != TK_COMMA { q += 1u64 }
+                        }
+                    }
+                    q += 1u64
+                }
+                scratch.fn_hashes.push(core.fnv1a_64(fn_name))
+                scratch.fn_ret_types.push(ret_ty)
+                scratch.fn_param_start.push(pstart)
+                scratch.fn_param_count.push(pcount)
+                scratch.fn_spans.push(Span { off: i.to_u32(), len: (end - i).to_u32() })
+                i = end
+                continue
+            }
+        }
+        i += 1u64
+    }
+    scratch.cbuffer_size = round_up_16(cbuffer_cur)
+}
+
+/// Expression rewriter cursor emitting directly into a reusable `std.bytes.Bytes` buffer.
+@derive(Copy)
+priv struct EmitCtx {
+    stage: Stage
+    pos: u64
+    end: u64
+}
+
+priv fn e_cur(ctx: EmitCtx, scratch: TranspileScratch) -> Token {
+    scratch.tokens[ctx.pos]
+}
+
+priv fn e_peek_kind(ctx: EmitCtx, scratch: TranspileScratch) -> u8 {
+    if ctx.pos < ctx.end { scratch.tokens[ctx.pos].kind } else { 0u8 }
+}
+
+priv fn e_peek_text(ctx: EmitCtx, scratch: TranspileScratch) -> [u8] {
+    if ctx.pos < ctx.end {
+        tok_text(scratch.preproc.view_of(), scratch.tokens[ctx.pos])
+    } else {
+        []
+    }
+}
+
+priv fn emit_buf_copy(mut dst: std.bytes.Bytes, src: std.bytes.Bytes, start: u64, len: u64) {
+    dst.push_bytes(src.view_of()[start..start + len])
+}
+
+priv fn narrow_suffix(from_ty: u8, to_ty: u8) -> str {
+    if from_ty == TY_VEC4 && to_ty == TY_VEC3 { return ".rgb" }
+    if from_ty == TY_VEC4 && to_ty == TY_VEC2 { return ".rg" }
+    if from_ty == TY_VEC4 && to_ty == TY_FLOAT { return ".r" }
+    if from_ty == TY_VEC3 && to_ty == TY_VEC2 { return ".rg" }
+    if from_ty == TY_VEC3 && to_ty == TY_FLOAT { return ".r" }
+    if from_ty == TY_VEC2 && to_ty == TY_FLOAT { return ".r" }
+    ""
+}
+
+priv fn emit_expr_into(mut ctx: EmitCtx, mut scratch: TranspileScratch, mut out: std.bytes.Bytes) -> u8 {
+    emit_assign_expr(mut ctx, mut scratch, mut out)
+}
+
+priv fn emit_assign_expr(mut ctx: EmitCtx, mut scratch: TranspileScratch, mut out: std.bytes.Bytes) -> u8 {
+    let lhs_ty = emit_ternary_expr(mut ctx, mut scratch, mut out)
+    if e_peek_kind(ctx, scratch) == TK_OP {
+        let op = e_peek_text(ctx, scratch)
+        if bytes_eq_str(op, "=") || bytes_eq_str(op, "+=") || bytes_eq_str(op, "-=") || bytes_eq_str(op, "*=") || bytes_eq_str(op, "/=") || bytes_eq_str(op, "%=") || bytes_eq_str(op, "&=") || bytes_eq_str(op, "|=") || bytes_eq_str(op, "^=") {
+            ctx.pos += 1u64
+            out.push_byte(' ')
+            out.push_bytes(op)
+            out.push_byte(' ')
+            let rhs_mark = out.len()
+            let rhs_ty = emit_assign_expr(mut ctx, mut scratch, mut out)
+            // Narrow `vec3 = vec4` / `vec3 *= vec4` (e.g. `puppettexturechannels` `col *= g_Color4`)
+            let nar = narrow_suffix(rhs_ty, lhs_ty)
+            if nar.len() > 0u64 && out.len() > rhs_mark {
+                let needs_paren = false
+                let v = out.view_of()
+                for k in rhs_mark..v.len() {
+                    if v[k] == ' ' { needs_paren = true; break }
+                }
+                if needs_paren {
+                    let saved = scratch.expr_tmp.len()
+                    scratch.expr_tmp.push_bytes(out.view_of()[rhs_mark..out.len()])
+                    out.truncate(rhs_mark)
+                    out.push_byte('(')
+                    out.push_bytes(scratch.expr_tmp.view_of()[saved..scratch.expr_tmp.len()])
+                    scratch.expr_tmp.truncate(saved)
+                    out.push_byte(')')
+                }
+                out.push_str(nar)
+            }
+            return lhs_ty
+        }
+    }
+    lhs_ty
+}
+
+priv fn emit_ternary_expr(mut ctx: EmitCtx, mut scratch: TranspileScratch, mut out: std.bytes.Bytes) -> u8 {
+    let cond_ty = emit_logic_or(mut ctx, mut scratch, mut out)
+    if e_peek_kind(ctx, scratch) == TK_QUEST {
+        ctx.pos += 1u64
+        out.push_str(" ? ")
+        let t_ty = emit_assign_expr(mut ctx, mut scratch, mut out)
+        if e_peek_kind(ctx, scratch) == TK_COLON {
+            ctx.pos += 1u64
+            out.push_str(" : ")
+        }
+        let f_ty = emit_ternary_expr(mut ctx, mut scratch, mut out)
+        let _ = cond_ty
+        return if t_ty != TY_UNKNOWN { t_ty } else { f_ty }
+    }
+    cond_ty
+}
+
+priv fn emit_logic_or(mut ctx: EmitCtx, mut scratch: TranspileScratch, mut out: std.bytes.Bytes) -> u8 {
+    let ty = emit_logic_and(mut ctx, mut scratch, mut out)
+    while e_peek_kind(ctx, scratch) == TK_OP && bytes_eq_str(e_peek_text(ctx, scratch), "||") {
+        ctx.pos += 1u64
+        out.push_str(" || ")
+        let _ = emit_logic_and(mut ctx, mut scratch, mut out)
+        ty = TY_BOOL
+    }
+    ty
+}
+
+priv fn emit_logic_and(mut ctx: EmitCtx, mut scratch: TranspileScratch, mut out: std.bytes.Bytes) -> u8 {
+    let ty = emit_bitor(mut ctx, mut scratch, mut out)
+    while e_peek_kind(ctx, scratch) == TK_OP && bytes_eq_str(e_peek_text(ctx, scratch), "&&") {
+        ctx.pos += 1u64
+        out.push_str(" && ")
+        let _ = emit_bitor(mut ctx, mut scratch, mut out)
+        ty = TY_BOOL
+    }
+    ty
+}
+
+priv fn emit_bitor(mut ctx: EmitCtx, mut scratch: TranspileScratch, mut out: std.bytes.Bytes) -> u8 {
+    let ty = emit_bitxor(mut ctx, mut scratch, mut out)
+    while e_peek_kind(ctx, scratch) == TK_OP && bytes_eq_str(e_peek_text(ctx, scratch), "|") {
+        ctx.pos += 1u64
+        out.push_str(" | ")
+        let _ = emit_bitxor(mut ctx, mut scratch, mut out)
+    }
+    ty
+}
+
+priv fn emit_bitxor(mut ctx: EmitCtx, mut scratch: TranspileScratch, mut out: std.bytes.Bytes) -> u8 {
+    let ty = emit_bitand(mut ctx, mut scratch, mut out)
+    while e_peek_kind(ctx, scratch) == TK_OP && bytes_eq_str(e_peek_text(ctx, scratch), "^") {
+        ctx.pos += 1u64
+        out.push_str(" ^ ")
+        let _ = emit_bitand(mut ctx, mut scratch, mut out)
+    }
+    ty
+}
+
+priv fn emit_bitand(mut ctx: EmitCtx, mut scratch: TranspileScratch, mut out: std.bytes.Bytes) -> u8 {
+    let ty = emit_equality(mut ctx, mut scratch, mut out)
+    while e_peek_kind(ctx, scratch) == TK_OP && bytes_eq_str(e_peek_text(ctx, scratch), "&") {
+        ctx.pos += 1u64
+        out.push_str(" & ")
+        let _ = emit_equality(mut ctx, mut scratch, mut out)
+    }
+    ty
+}
+
+priv fn emit_equality(mut ctx: EmitCtx, mut scratch: TranspileScratch, mut out: std.bytes.Bytes) -> u8 {
+    let ty = emit_relational(mut ctx, mut scratch, mut out)
+    while e_peek_kind(ctx, scratch) == TK_OP {
+        let op = e_peek_text(ctx, scratch)
+        if bytes_eq_str(op, "==") || bytes_eq_str(op, "!=") {
+            ctx.pos += 1u64
+            out.push_byte(' ')
+            out.push_bytes(op)
+            out.push_byte(' ')
+            let _ = emit_relational(mut ctx, mut scratch, mut out)
+            ty = TY_BOOL
+        } else {
+            break
+        }
+    }
+    ty
+}
+
+priv fn emit_relational(mut ctx: EmitCtx, mut scratch: TranspileScratch, mut out: std.bytes.Bytes) -> u8 {
+    let ty = emit_shift(mut ctx, mut scratch, mut out)
+    while e_peek_kind(ctx, scratch) == TK_OP {
+        let op = e_peek_text(ctx, scratch)
+        if bytes_eq_str(op, "<") || bytes_eq_str(op, "<=") || bytes_eq_str(op, ">") || bytes_eq_str(op, ">=") {
+            ctx.pos += 1u64
+            out.push_byte(' ')
+            out.push_bytes(op)
+            out.push_byte(' ')
+            let _ = emit_shift(mut ctx, mut scratch, mut out)
+            ty = TY_BOOL
+        } else {
+            break
+        }
+    }
+    ty
+}
+
+priv fn emit_shift(mut ctx: EmitCtx, mut scratch: TranspileScratch, mut out: std.bytes.Bytes) -> u8 {
+    let ty = emit_additive(mut ctx, mut scratch, mut out)
+    while e_peek_kind(ctx, scratch) == TK_OP {
+        let op = e_peek_text(ctx, scratch)
+        if bytes_eq_str(op, "<<") || bytes_eq_str(op, ">>") {
+            ctx.pos += 1u64
+            out.push_byte(' ')
+            out.push_bytes(op)
+            out.push_byte(' ')
+            let _ = emit_additive(mut ctx, mut scratch, mut out)
+        } else {
+            break
+        }
+    }
+    ty
+}
+
+priv fn combine_arith_type(a: u8, b: u8) -> u8 {
+    if type_is_matrix(a) && type_is_matrix(b) { return a }
+    if a == TY_MAT4 && b == TY_VEC4 { return TY_VEC4 }
+    if a == TY_MAT4X3 && b == TY_VEC4 { return TY_VEC3 }
+    if a == TY_MAT3 && b == TY_VEC3 { return TY_VEC3 }
+    if a == TY_MAT2 && b == TY_VEC2 { return TY_VEC2 }
+    if a == TY_VEC4 && b == TY_MAT4 { return TY_VEC4 }
+    if a == TY_VEC3 && b == TY_MAT3 { return TY_VEC3 }
+    let wa = type_is_vec_float(a)
+    let wb = type_is_vec_float(b)
+    if wa > 0u8 || wb > 0u8 {
+        return type_vec_of_width(if wa >= wb { wa } else { wb })
+    }
+    if a != TY_UNKNOWN { a } else { b }
+}
+
+priv fn emit_additive(mut ctx: EmitCtx, mut scratch: TranspileScratch, mut out: std.bytes.Bytes) -> u8 {
+    let ty = emit_multiplicative(mut ctx, mut scratch, mut out)
+    while e_peek_kind(ctx, scratch) == TK_OP {
+        let op = e_peek_text(ctx, scratch)
+        if bytes_eq_str(op, "+") || bytes_eq_str(op, "-") {
+            ctx.pos += 1u64
+            out.push_byte(' ')
+            out.push_bytes(op)
+            out.push_byte(' ')
+            let rty = emit_multiplicative(mut ctx, mut scratch, mut out)
+            ty = combine_arith_type(ty, rty)
+        } else {
+            break
+        }
+    }
+    ty
+}
+
+priv fn emit_multiplicative(mut ctx: EmitCtx, mut scratch: TranspileScratch, mut out: std.bytes.Bytes) -> u8 {
+    let lhs_mark = out.len()
+    let lhs_ty = emit_unary(mut ctx, mut scratch, mut out)
+    while e_peek_kind(ctx, scratch) == TK_OP {
+        let op_tok = scratch.tokens[ctx.pos]
+        let op0 = tok_text(scratch.preproc.view_of(), op_tok)
+        if bytes_eq_str(op0, "*") || bytes_eq_str(op0, "/") || bytes_eq_str(op0, "%") {
+            let is_mul = bytes_eq_str(op0, "*")
+            ctx.pos += 1u64
+            let lhs_end = out.len()
+            let rhs_mark = out.len()
+            let rhs_ty = emit_unary(mut ctx, mut scratch, mut out)
+            let rhs_end = out.len()
+            let op = tok_text(scratch.preproc.view_of(), op_tok)
+            if is_mul && (type_is_matrix(lhs_ty) || type_is_matrix(rhs_ty)) && !(lhs_ty == TY_FLOAT || rhs_ty == TY_FLOAT) {
+                let saved = scratch.expr_lhs.len()
+                scratch.expr_lhs.push_bytes(out.view_of()[lhs_mark..lhs_end])
+                let rhs_saved = scratch.expr_tmp.len()
+                scratch.expr_tmp.push_bytes(out.view_of()[rhs_mark..rhs_end])
+                out.truncate(lhs_mark)
+                out.push_str("mul(")
+                out.push_bytes(scratch.expr_lhs.view_of()[saved..scratch.expr_lhs.len()])
+                out.push_str(", ")
+                out.push_bytes(scratch.expr_tmp.view_of()[rhs_saved..scratch.expr_tmp.len()])
+                out.push_byte(')')
+                scratch.expr_lhs.truncate(saved)
+                scratch.expr_tmp.truncate(rhs_saved)
+            } else {
+                let saved = scratch.expr_lhs.len()
+                scratch.expr_lhs.push_bytes(out.view_of()[lhs_mark..lhs_end])
+                let rhs_saved = scratch.expr_tmp.len()
+                scratch.expr_tmp.push_bytes(out.view_of()[rhs_mark..rhs_end])
+                out.truncate(lhs_mark)
+                if is_mul && type_is_bool(lhs_ty) {
+                    out.push_str("((float)(")
+                    out.push_bytes(scratch.expr_lhs.view_of()[saved..scratch.expr_lhs.len()])
+                    out.push_str("))")
+                } else {
+                    out.push_bytes(scratch.expr_lhs.view_of()[saved..scratch.expr_lhs.len()])
+                }
+                out.push_byte(' ')
+                out.push_bytes(op)
+                out.push_byte(' ')
+                if is_mul && type_is_bool(rhs_ty) {
+                    out.push_str("((float)(")
+                    out.push_bytes(scratch.expr_tmp.view_of()[rhs_saved..scratch.expr_tmp.len()])
+                    out.push_str("))")
+                } else {
+                    out.push_bytes(scratch.expr_tmp.view_of()[rhs_saved..scratch.expr_tmp.len()])
+                }
+                scratch.expr_lhs.truncate(saved)
+                scratch.expr_tmp.truncate(rhs_saved)
+            }
+            lhs_ty = combine_arith_type(lhs_ty, rhs_ty)
+        } else {
+            break
+        }
+    }
+    lhs_ty
+}
+
+priv fn emit_unary(mut ctx: EmitCtx, mut scratch: TranspileScratch, mut out: std.bytes.Bytes) -> u8 {
+    let k = e_peek_kind(ctx, scratch)
+    if k == TK_OP {
+        let op = e_peek_text(ctx, scratch)
+        if bytes_eq_str(op, "-") || bytes_eq_str(op, "+") || bytes_eq_str(op, "!") || bytes_eq_str(op, "~") || bytes_eq_str(op, "++") || bytes_eq_str(op, "--") {
+            ctx.pos += 1u64
+            out.push_bytes(op)
+            return emit_unary(mut ctx, mut scratch, mut out)
+        }
+    }
+    emit_postfix(mut ctx, mut scratch, mut out)
+}
+
+priv fn swizzle_type(base_ty: u8, swiz: [u8]) -> u8 {
+    let l = swiz.len()
+    if l >= 1u64 && l <= 4u64 {
+        let all_swiz = true
+        for k in 0u64..l {
+            let c = swiz[k]
+            if !(c == 'x' || c == 'y' || c == 'z' || c == 'w'
+                || c == 'r' || c == 'g' || c == 'b' || c == 'a'
+                || c == 's' || c == 't' || c == 'p' || c == 'q') {
+                all_swiz = false
+                break
+            }
+        }
+        if all_swiz {
+            if base_ty >= TY_INT && base_ty <= TY_IVEC4 {
+                return (TY_INT - 1u8) + l.to_u8()
+            }
+            if base_ty >= TY_UINT && base_ty <= TY_UVEC4 {
+                return (TY_UINT - 1u8) + l.to_u8()
+            }
+            return type_vec_of_width(l.to_u8())
+        }
+    }
+    TY_UNKNOWN
+}
+
+priv fn emit_call_expr(callee_tok: Token, mut ctx: EmitCtx, mut scratch: TranspileScratch, mut out: std.bytes.Bytes) -> u8 {
+    let callee = tok_text(scratch.preproc.view_of(), callee_tok)
+    // Advance past '('
+    ctx.pos += 1u64
+    let is_tex = bytes_eq_str(callee, "texture2D") || bytes_eq_str(callee, "texture") || bytes_eq_str(callee, "texSample2D") || bytes_eq_str(callee, "texSampleCube") || bytes_eq_str(callee, "texSample2DBackBuffer")
+    let is_tex_lod = bytes_eq_str(callee, "texture2DLod") || bytes_eq_str(callee, "texSample2DLod")
+    let is_tex_grad = bytes_eq_str(callee, "texSample2DGrad")
+    let is_tex_bias = bytes_eq_str(callee, "texSample2DBias")
+
+    if is_tex || is_tex_lod || is_tex_grad || is_tex_bias {
+        // First arg is sampler name; emit `<tex>.Sample(<tex>_sampler, <uv>, ...)`
+        if e_peek_kind(ctx, scratch) == TK_IDENT {
+            let tex_name = e_peek_text(ctx, scratch)
+            ctx.pos += 1u64
+            emit_ident_safe(tex_name, mut out)
+            if is_tex_lod {
+                out.push_str(".SampleLevel(")
+            } else if is_tex_grad {
+                out.push_str(".SampleGrad(")
+            } else if is_tex_bias {
+                out.push_str(".SampleBias(")
+            } else {
+                out.push_str(".Sample(")
+            }
+            emit_ident_safe(tex_name, mut out)
+            out.push_str("_sampler")
+            while e_peek_kind(ctx, scratch) == TK_COMMA {
+                ctx.pos += 1u64
+                out.push_str(", ")
+                let _ = emit_expr_into(mut ctx, mut scratch, mut out)
+            }
+            if e_peek_kind(ctx, scratch) == TK_RPAREN {
+                ctx.pos += 1u64
+            }
+            out.push_byte(')')
+            return TY_VEC4
+        }
+    }
+
+    // CAST2/CAST3/CAST4(x) -> ((floatN)(x))
+    if bytes_eq_str(callee, "CAST2") || bytes_eq_str(callee, "CAST3") || bytes_eq_str(callee, "CAST4") {
+        let cty = if callee[4] == '2' { TY_VEC2 } else if callee[4] == '3' { TY_VEC3 } else { TY_VEC4 }
+        out.push_str("((")
+        out.push_str(type_code_hlsl(cty))
+        out.push_str(")(")
+        if e_peek_kind(ctx, scratch) != TK_RPAREN {
+            let _ = emit_expr_into(mut ctx, mut scratch, mut out)
+        }
+        if e_peek_kind(ctx, scratch) == TK_RPAREN { ctx.pos += 1u64 }
+        out.push_str("))")
+        return cty
+    }
+
+    // Vector/matrix constructor mapping & single-arg scalar broadcast fix
+    let ctor_ty = parse_type_code(callee)
+    if ctor_ty != TY_UNKNOWN && ctor_ty != TY_VOID && ctor_ty != TY_SAMPLER2D && ctor_ty != TY_SAMPLERCUBE {
+        let arg_count: u64 = 0u64
+        if e_peek_kind(ctx, scratch) != TK_RPAREN {
+            arg_count = 1u64
+            let depth: u64 = 0u64
+            let q = ctx.pos
+            while q < ctx.end {
+                let tk = scratch.tokens[q].kind
+                if tk == TK_LPAREN || tk == TK_LBRACK { depth += 1u64 }
+                else if tk == TK_RPAREN || tk == TK_RBRACK {
+                    if depth == 0u64 { break }
+                    depth -= 1u64
+                } else if tk == TK_COMMA && depth == 0u64 {
+                    arg_count += 1u64
+                }
+                q += 1u64
+            }
+        }
+        if arg_count == 1u64 && (ctor_ty == TY_VEC2 || ctor_ty == TY_VEC3 || ctor_ty == TY_VEC4 || ctor_ty == TY_IVEC2 || ctor_ty == TY_IVEC3 || ctor_ty == TY_IVEC4) {
+            out.push_str("((")
+            out.push_str(type_code_hlsl(ctor_ty))
+            out.push_str(")(")
+            let _ = emit_expr_into(mut ctx, mut scratch, mut out)
+            if e_peek_kind(ctx, scratch) == TK_RPAREN { ctx.pos += 1u64 }
+            out.push_str("))")
+            return ctor_ty
+        }
+        if arg_count == 1u64 && ctor_ty == TY_MAT4 {
+            out.push_str("float4x4(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)")
+            while ctx.pos < ctx.end && e_peek_kind(ctx, scratch) != TK_RPAREN {
+                ctx.pos += 1u64
+            }
+            if e_peek_kind(ctx, scratch) == TK_RPAREN { ctx.pos += 1u64 }
+            return TY_MAT4
+        }
+        out.push_str(type_code_hlsl(ctor_ty))
+        out.push_byte('(')
+        let first = true
+        while ctx.pos < ctx.end && e_peek_kind(ctx, scratch) != TK_RPAREN {
+            if !first {
+                if e_peek_kind(ctx, scratch) == TK_COMMA {
+                    ctx.pos += 1u64
+                    out.push_str(", ")
+                }
+            }
+            first = false
+            let _ = emit_expr_into(mut ctx, mut scratch, mut out)
+        }
+        if e_peek_kind(ctx, scratch) == TK_RPAREN { ctx.pos += 1u64 }
+        out.push_byte(')')
+        return ctor_ty
+    }
+
+    // Count args for `atan(x)` vs `atan(y, x)` disambiguation
+    let is_atan = bytes_eq_str(callee, "atan")
+    let atan_args: u64 = 0u64
+    if is_atan && e_peek_kind(ctx, scratch) != TK_RPAREN {
+        atan_args = 1u64
+        let depth: u64 = 0u64
+        let q = ctx.pos
+        while q < ctx.end {
+            let tk = scratch.tokens[q].kind
+            if tk == TK_LPAREN || tk == TK_LBRACK { depth += 1u64 }
+            else if tk == TK_RPAREN || tk == TK_RBRACK {
+                if depth == 0u64 { break }
+                depth -= 1u64
+            } else if tk == TK_COMMA && depth == 0u64 {
+                atan_args += 1u64
+            }
+            q += 1u64
+        }
+    }
+
+    let ret_ty = TY_UNKNOWN
+    if bytes_eq_str(callee, "mix") {
+        out.push_str("lerp")
+    } else if bytes_eq_str(callee, "fract") {
+        out.push_str("frac")
+    } else if bytes_eq_str(callee, "inversesqrt") {
+        out.push_str("rsqrt")
+    } else if bytes_eq_str(callee, "mod") {
+        out.push_str("fmod")
+    } else if is_atan && atan_args == 2u64 {
+        out.push_str("atan2")
+        ret_ty = TY_FLOAT
+    } else if bytes_eq_str(callee, "dFdx") {
+        out.push_str("ddx")
+    } else if bytes_eq_str(callee, "dFdy") {
+        out.push_str("ddy")
+    } else if bytes_eq_str(callee, "dot") || bytes_eq_str(callee, "length") || bytes_eq_str(callee, "distance") {
+        out.push_bytes(callee)
+        ret_ty = TY_FLOAT
+    } else {
+        emit_ident_safe(callee, mut out)
+    }
+
+    let fn_opt = fn_find(scratch, callee)
+    let param_start: u32 = 0u32
+    let param_count: u32 = 0u32
+    match fn_opt {
+        .Some(fi) => {
+            ret_ty = scratch.fn_ret_types[fi]
+            param_start = scratch.fn_param_start[fi]
+            param_count = scratch.fn_param_count[fi]
+        }
+        .None => {}
+    }
+
+    out.push_byte('(')
+    let arg_idx: u32 = 0u32
+    let first_arg = true
+    let first_arg_ty = TY_UNKNOWN
+    while ctx.pos < ctx.end && e_peek_kind(ctx, scratch) != TK_RPAREN {
+        if !first_arg {
+            if e_peek_kind(ctx, scratch) == TK_COMMA {
+                ctx.pos += 1u64
+                out.push_str(", ")
+            }
+        }
+        first_arg = false
+        let arg_ty = emit_expr_into(mut ctx, mut scratch, mut out)
+        if arg_idx == 0u32 { first_arg_ty = arg_ty }
+        if arg_idx < param_count {
+            let expected = scratch.fn_param_types[param_start.to_u64() + arg_idx.to_u64()]
+            let nar = narrow_suffix(arg_ty, expected)
+            if nar.len() > 0u64 {
+                out.push_str(nar)
+            }
+        }
+        arg_idx += 1u32
+    }
+    if e_peek_kind(ctx, scratch) == TK_RPAREN { ctx.pos += 1u64 }
+    out.push_byte(')')
+    if ret_ty != TY_UNKNOWN { ret_ty } else { first_arg_ty }
+}
+
+priv fn emit_postfix(mut ctx: EmitCtx, mut scratch: TranspileScratch, mut out: std.bytes.Bytes) -> u8 {
+    let ty = emit_primary(mut ctx, mut scratch, mut out)
+    loop {
+        let k = e_peek_kind(ctx, scratch)
+        if k == TK_DOT {
+            ctx.pos += 1u64
+            out.push_byte('.')
+            if e_peek_kind(ctx, scratch) == TK_IDENT {
+                let fld = e_peek_text(ctx, scratch)
+                ctx.pos += 1u64
+                out.push_bytes(fld)
+                let st = swizzle_type(ty, fld)
+                if st != TY_UNKNOWN { ty = st }
+            }
+        } else if k == TK_LBRACK {
+            ctx.pos += 1u64
+            out.push_byte('[')
+            let idx_mark = out.len()
+            let idx_ty = emit_expr_into(mut ctx, mut scratch, mut out)
+            // HLSL float array subscript fix (#54)
+            if idx_ty == TY_FLOAT {
+                let saved = scratch.expr_tmp.len()
+                scratch.expr_tmp.push_bytes(out.view_of()[idx_mark..out.len()])
+                out.truncate(idx_mark)
+                out.push_str("(int)(")
+                out.push_bytes(scratch.expr_tmp.view_of()[saved..scratch.expr_tmp.len()])
+                scratch.expr_tmp.truncate(saved)
+                out.push_byte(')')
+            }
+            if e_peek_kind(ctx, scratch) == TK_RBRACK { ctx.pos += 1u64 }
+            out.push_byte(']')
+            if type_is_matrix(ty) { ty = TY_VEC4 }
+        } else if k == TK_OP && (bytes_eq_str(e_peek_text(ctx, scratch), "++") || bytes_eq_str(e_peek_text(ctx, scratch), "--")) {
+            let op = e_peek_text(ctx, scratch)
+            ctx.pos += 1u64
+            out.push_bytes(op)
+        } else {
+            break
+        }
+    }
+    ty
+}
+
+priv fn emit_primary(mut ctx: EmitCtx, mut scratch: TranspileScratch, mut out: std.bytes.Bytes) -> u8 {
+    let k = e_peek_kind(ctx, scratch)
+    if k == TK_NUMBER {
+        let num = e_peek_text(ctx, scratch)
+        ctx.pos += 1u64
+        out.push_bytes(num)
+        for j in 0u64..num.len() {
+            let c = num[j]
+            if c == '.' || c == 'e' || c == 'E' || c == 'f' || c == 'F' {
+                return TY_FLOAT
+            }
+        }
+        return TY_INT
+    }
+    if k == TK_LPAREN {
+        ctx.pos += 1u64
+        out.push_byte('(')
+        let ty = emit_expr_into(mut ctx, mut scratch, mut out)
+        if e_peek_kind(ctx, scratch) == TK_RPAREN {
+            ctx.pos += 1u64
+        }
+        out.push_byte(')')
+        return ty
+    }
+    if k == TK_IDENT {
+        let name_tok = scratch.tokens[ctx.pos]
+        let name = tok_text(scratch.preproc.view_of(), name_tok)
+        ctx.pos += 1u64
+        if bytes_eq_str(name, "true") || bytes_eq_str(name, "false") {
+            out.push_bytes(name)
+            return TY_BOOL
+        }
+        if e_peek_kind(ctx, scratch) == TK_LPAREN {
+            return emit_call_expr(name_tok, mut ctx, mut scratch, mut out)
+        }
+        emit_ident_scoped(name, ctx.stage, scratch, mut out)
+        return match sym_find(scratch, name) {
+            .Some((ty, _)) => ty
+            .None => TY_UNKNOWN
+        }
+    }
+    if ctx.pos < ctx.end {
+        out.push_bytes(e_peek_text(ctx, scratch))
+        ctx.pos += 1u64
+    }
+    TY_UNKNOWN
+}
+
+priv fn emit_indent(depth: u32, mut out: std.bytes.Bytes) {
+    for _i in 0u32..depth {
+        out.push_str("    ")
+    }
+}
+
+priv fn emit_stmt(mut ctx: EmitCtx, mut scratch: TranspileScratch, depth: u32, mut out: std.bytes.Bytes) {
+    if ctx.pos >= ctx.end { return }
+    let k = e_peek_kind(ctx, scratch)
+    if k == TK_LBRACE {
+        emit_block(mut ctx, mut scratch, depth, mut out)
+        return
+    }
+    if k == TK_SEMI {
+        ctx.pos += 1u64
+        return
+    }
+    if k == TK_IDENT {
+        let w = e_peek_text(ctx, scratch)
+        if bytes_eq_str(w, "return") {
+            emit_indent(depth, mut out)
+            ctx.pos += 1u64
+            if e_peek_kind(ctx, scratch) == TK_SEMI {
+                ctx.pos += 1u64
+                out.push_str("return;\n")
+            } else {
+                out.push_str("return ")
+                let _ = emit_expr_into(mut ctx, mut scratch, mut out)
+                if e_peek_kind(ctx, scratch) == TK_SEMI { ctx.pos += 1u64 }
+                out.push_str(";\n")
+            }
+            return
+        }
+        if bytes_eq_str(w, "if") {
+            emit_indent(depth, mut out)
+            ctx.pos += 1u64
+            out.push_str("if ")
+            if e_peek_kind(ctx, scratch) == TK_LPAREN {
+                ctx.pos += 1u64
+                out.push_byte('(')
+                let _ = emit_expr_into(mut ctx, mut scratch, mut out)
+                if e_peek_kind(ctx, scratch) == TK_RPAREN { ctx.pos += 1u64 }
+                out.push_str(") ")
+            }
+            if e_peek_kind(ctx, scratch) == TK_LBRACE {
+                emit_block_inline(mut ctx, mut scratch, depth, mut out)
+            } else {
+                out.push_byte('\n')
+                emit_stmt(mut ctx, mut scratch, depth + 1u32, mut out)
+            }
+            if e_peek_kind(ctx, scratch) == TK_IDENT && bytes_eq_str(e_peek_text(ctx, scratch), "else") {
+                emit_indent(depth, mut out)
+                ctx.pos += 1u64
+                out.push_str("else ")
+                if e_peek_kind(ctx, scratch) == TK_LBRACE {
+                    emit_block_inline(mut ctx, mut scratch, depth, mut out)
+                } else {
+                    emit_stmt(mut ctx, mut scratch, depth, mut out)
+                }
+            }
+            return
+        }
+        if bytes_eq_str(w, "for") {
+            emit_indent(depth, mut out)
+            ctx.pos += 1u64
+            out.push_str("for (")
+            if e_peek_kind(ctx, scratch) == TK_LPAREN {
+                ctx.pos += 1u64
+                // Init clause (declaration or expr)
+                if e_peek_kind(ctx, scratch) != TK_SEMI {
+                    let iw = e_peek_text(ctx, scratch)
+                    let ity = parse_type_code(iw)
+                    if ity != TY_UNKNOWN && ctx.pos + 1u64 < ctx.end && scratch.tokens[ctx.pos + 1u64].kind == TK_IDENT {
+                        let vname = tok_text(scratch.preproc.view_of(), scratch.tokens[ctx.pos + 1u64])
+                        sym_add(mut scratch, vname, ity, ROLE_LOCAL)
+                        out.push_str(type_code_hlsl(ity))
+                        out.push_byte(' ')
+                        emit_ident_safe(vname, mut out)
+                        ctx.pos += 2u64
+                        if e_peek_kind(ctx, scratch) == TK_OP && bytes_eq_str(e_peek_text(ctx, scratch), "=") {
+                            ctx.pos += 1u64
+                            out.push_str(" = ")
+                            let _ = emit_expr_into(mut ctx, mut scratch, mut out)
+                        }
+                    } else {
+                        let _ = emit_expr_into(mut ctx, mut scratch, mut out)
+                    }
+                }
+                if e_peek_kind(ctx, scratch) == TK_SEMI { ctx.pos += 1u64 }
+                out.push_str("; ")
+                // Condition
+                if e_peek_kind(ctx, scratch) != TK_SEMI {
+                    let _ = emit_expr_into(mut ctx, mut scratch, mut out)
+                }
+                if e_peek_kind(ctx, scratch) == TK_SEMI { ctx.pos += 1u64 }
+                out.push_str("; ")
+                // Step
+                if e_peek_kind(ctx, scratch) != TK_RPAREN {
+                    let _ = emit_expr_into(mut ctx, mut scratch, mut out)
+                }
+                if e_peek_kind(ctx, scratch) == TK_RPAREN { ctx.pos += 1u64 }
+            }
+            out.push_str(") ")
+            if e_peek_kind(ctx, scratch) == TK_LBRACE {
+                emit_block_inline(mut ctx, mut scratch, depth, mut out)
+            } else {
+                out.push_byte('\n')
+                emit_stmt(mut ctx, mut scratch, depth + 1u32, mut out)
+            }
+            return
+        }
+        if bytes_eq_str(w, "while") {
+            emit_indent(depth, mut out)
+            ctx.pos += 1u64
+            out.push_str("while (")
+            if e_peek_kind(ctx, scratch) == TK_LPAREN {
+                ctx.pos += 1u64
+                let _ = emit_expr_into(mut ctx, mut scratch, mut out)
+                if e_peek_kind(ctx, scratch) == TK_RPAREN { ctx.pos += 1u64 }
+            }
+            out.push_str(") ")
+            if e_peek_kind(ctx, scratch) == TK_LBRACE {
+                emit_block_inline(mut ctx, mut scratch, depth, mut out)
+            } else {
+                out.push_byte('\n')
+                emit_stmt(mut ctx, mut scratch, depth + 1u32, mut out)
+            }
+            return
+        }
+        if bytes_eq_str(w, "break") || bytes_eq_str(w, "continue") || bytes_eq_str(w, "discard") {
+            emit_indent(depth, mut out)
+            out.push_bytes(w)
+            ctx.pos += 1u64
+            if e_peek_kind(ctx, scratch) == TK_SEMI { ctx.pos += 1u64 }
+            out.push_str(";\n")
+            return
+        }
+
+        // Local variable declaration: `[static] [const] <type> <name>[<arr>] [= <expr>];`
+        let is_static = false
+        let is_const = false
+        let save = ctx.pos
+        if bytes_eq_str(w, "static") {
+            is_static = true
+            ctx.pos += 1u64
+        }
+        if e_peek_kind(ctx, scratch) == TK_IDENT && bytes_eq_str(e_peek_text(ctx, scratch), "const") {
+            is_const = true
+            ctx.pos += 1u64
+        }
+        if e_peek_kind(ctx, scratch) == TK_IDENT {
+            let dty = parse_type_code(e_peek_text(ctx, scratch))
+            if dty != TY_UNKNOWN && ctx.pos + 1u64 < ctx.end && scratch.tokens[ctx.pos + 1u64].kind == TK_IDENT {
+                emit_indent(depth, mut out)
+                if is_static { out.push_str("static ") }
+                if is_const { out.push_str("const ") }
+                out.push_str(type_code_hlsl(dty))
+                out.push_byte(' ')
+                let vname = tok_text(scratch.preproc.view_of(), scratch.tokens[ctx.pos + 1u64])
+                sym_add(mut scratch, vname, dty, ROLE_LOCAL)
+                emit_ident_safe(vname, mut out)
+                ctx.pos += 2u64
+                if e_peek_kind(ctx, scratch) == TK_LBRACK {
+                    ctx.pos += 1u64
+                    out.push_byte('[')
+                    while ctx.pos < ctx.end && e_peek_kind(ctx, scratch) != TK_RBRACK {
+                        out.push_bytes(e_peek_text(ctx, scratch))
+                        ctx.pos += 1u64
+                    }
+                    if e_peek_kind(ctx, scratch) == TK_RBRACK { ctx.pos += 1u64 }
+                    out.push_byte(']')
+                }
+                if e_peek_kind(ctx, scratch) == TK_OP && bytes_eq_str(e_peek_text(ctx, scratch), "=") {
+                    ctx.pos += 1u64
+                    out.push_str(" = ")
+                    let rhs_ty = emit_expr_into(mut ctx, mut scratch, mut out)
+                    let nar = narrow_suffix(rhs_ty, dty)
+                    if nar.len() > 0u64 {
+                        out.push_str(nar)
+                    }
+                }
+                if e_peek_kind(ctx, scratch) == TK_SEMI { ctx.pos += 1u64 }
+                out.push_str(";\n")
+                return
+            }
+        }
+        ctx.pos = save
+    }
+
+    emit_indent(depth, mut out)
+    let _ = emit_expr_into(mut ctx, mut scratch, mut out)
+    if e_peek_kind(ctx, scratch) == TK_SEMI { ctx.pos += 1u64 }
+    out.push_str(";\n")
+}
+
+priv fn emit_block_inline(mut ctx: EmitCtx, mut scratch: TranspileScratch, depth: u32, mut out: std.bytes.Bytes) {
+    let saved_syms = scratch.sym_hashes.len()
+    if e_peek_kind(ctx, scratch) == TK_LBRACE { ctx.pos += 1u64 }
+    out.push_str("{\n")
+    while ctx.pos < ctx.end && e_peek_kind(ctx, scratch) != TK_RBRACE {
+        emit_stmt(mut ctx, mut scratch, depth + 1u32, mut out)
+    }
+    if e_peek_kind(ctx, scratch) == TK_RBRACE { ctx.pos += 1u64 }
+    emit_indent(depth, mut out)
+    out.push_str("}\n")
+    scratch.sym_hashes.truncate(saved_syms)
+    scratch.sym_types.truncate(saved_syms)
+    scratch.sym_roles.truncate(saved_syms)
+}
+
+priv fn emit_block(mut ctx: EmitCtx, mut scratch: TranspileScratch, depth: u32, mut out: std.bytes.Bytes) {
+    emit_indent(depth, mut out)
+    emit_block_inline(mut ctx, mut scratch, depth, mut out)
+}
+
+priv fn emit_function_into(stage: Stage, span: Span, is_main: bool, entry_point: str, force_alpha_opaque: bool, mut scratch: TranspileScratch) {
+    let src = scratch.preproc.view_of()
+    let start = span.off.to_u64()
+    let saved_syms = scratch.sym_hashes.len()
+
+    let ret_ty = parse_type_code(tok_text(src, scratch.tokens[start]))
+    let lp = start + 2u64
+    let rp = find_matching(scratch.tokens, lp, TK_LPAREN, TK_RPAREN)
+    let lb = rp + 1u64
+    let rb = find_matching(scratch.tokens, lb, TK_LBRACE, TK_RBRACE)
+
+    let out = std.mem.replace(mut scratch.body_buf, std.bytes.Bytes.new())
+    if is_main {
+        match stage {
+            .Vertex => {
+                out.push_str("VSOutput ")
+                out.push_str(entry_point)
+                out.push_str("(VSInput _in, uint _vertexId : SV_VertexID, uint _instanceId : SV_InstanceID) {\n")
+                out.push_str("    VSOutput _out = (VSOutput)0;\n")
+            }
+            .Fragment => {
+                out.push_str("float4 ")
+                out.push_str(entry_point)
+                out.push_str("(PSInput _in) : SV_Target0 {\n")
+                out.push_str("    float4 _outColor = float4(0.0, 0.0, 0.0, 1.0);\n")
+            }
+        }
+    } else {
+        out.push_str(type_code_hlsl(ret_ty))
+        out.push_byte(' ')
+        emit_ident_safe(tok_text(src, scratch.tokens[start + 1u64]), mut out)
+        out.push_byte('(')
+        let q = lp + 1u64
+        let first = true
+        while q < rp {
+            if scratch.tokens[q].kind == TK_IDENT {
+                let w = tok_text(src, scratch.tokens[q])
+                if bytes_eq_str(w, "in") || bytes_eq_str(w, "out") || bytes_eq_str(w, "inout") || bytes_eq_str(w, "const") {
+                    if !first { out.push_str(", "); first = true }
+                    out.push_bytes(w)
+                    out.push_byte(' ')
+                    q += 1u64
+                    continue
+                }
+                let pt = parse_type_code(w)
+                if pt != TY_UNKNOWN && q + 1u64 < rp && scratch.tokens[q + 1u64].kind == TK_IDENT {
+                    if !first { out.push_str(", ") }
+                    first = false
+                    out.push_str(type_code_hlsl(pt))
+                    out.push_byte(' ')
+                    let pname = tok_text(src, scratch.tokens[q + 1u64])
+                    sym_add(mut scratch, pname, pt, ROLE_LOCAL)
+                    emit_ident_safe(pname, mut out)
+                    q += 2u64
+                    continue
+                }
+            }
+            q += 1u64
+        }
+        out.push_str(") {\n")
+    }
+
+    let ctx = EmitCtx { stage, pos: lb + 1u64, end: rb }
+    while ctx.pos < ctx.end {
+        emit_stmt(mut ctx, mut scratch, 1u32, mut out)
+    }
+
+    if is_main {
+        match stage {
+            .Vertex => out.push_str("    return _out;\n")
+            .Fragment => {
+                if force_alpha_opaque {
+                    out.push_str("    _outColor.a = 1.0;\n")
+                }
+                out.push_str("    return _outColor;\n")
+            }
+        }
+    }
+    out.push_str("}\n\n")
+    scratch.body_buf = out
+    scratch.sym_hashes.truncate(saved_syms)
+    scratch.sym_types.truncate(saved_syms)
+    scratch.sym_roles.truncate(saved_syms)
+}
+
+priv fn emit_hlsl_module(stage: Stage, name: str, entry_point: str, force_alpha_opaque: bool, mut scratch: TranspileScratch) {
+    let out = std.mem.replace(mut scratch.out, std.bytes.Bytes.new())
+    out.clear()
+    scratch.body_buf.clear()
+
+    // Escaped ASCII-safe module label (#81)
+    scratch.label_buf.clear()
+    let prefix = match stage {
+        .Vertex => "vs"
+        .Fragment => "fs"
+    }
+    escape_module_label_into(prefix, name, mut scratch.label_buf)
+
+    out.push_str("// module: ")
+    out.push_bytes(scratch.label_buf.view_of())
+    out.push_str(" (")
+    out.push_str(SHADER_CACHE_VERSION)
+    out.push_str(")\n\n")
+
+    // Constant buffer with 16-byte aligned HLSL packing annotations
+    if scratch.uniforms.len() > 0u64 {
+        out.push_str("cbuffer WeUniforms : register(b0) {\n")
+        for i in 0u64..scratch.uniforms.len() {
+            let u = scratch.uniforms[i]
+            out.push_str("    ")
+            out.push_str(uniform_kind_hlsl(u.kind))
+            out.push_byte(' ')
+            out.push_bytes(pool_slice(scratch.meta_pool, u.name))
+            if u.array_len > 1u32 {
+                out.push_byte('[')
+                out.push_u64(u.array_len.to_u64())
+                out.push_byte(']')
+            }
+            out.push_str("; // offset=")
+            out.push_u64(u.offset.to_u64())
+            out.push_str(" size=")
+            out.push_u64(u.size.to_u64())
+            out.push_byte('\n')
+        }
+        out.push_str("}; // cbuffer_size=")
+        out.push_u64(scratch.cbuffer_size.to_u64())
+        out.push_str("\n\n")
+    }
+
+    // Texture2D / TextureCube + SamplerState pairs
+    for i in 0u64..scratch.samplers.len() {
+        let s = scratch.samplers[i]
+        let sname = pool_slice(scratch.meta_pool, s.name)
+        out.push_str(if s.is_cube { "TextureCube<float4> " } else { "Texture2D<float4> " })
+        out.push_bytes(sname)
+        out.push_str(" : register(t")
+        out.push_u64(s.slot.to_u64())
+        out.push_str(");\nSamplerState ")
+        out.push_bytes(sname)
+        out.push_str("_sampler : register(s")
+        out.push_u64(s.slot.to_u64())
+        out.push_str(");\n")
+    }
+    if scratch.samplers.len() > 0u64 {
+        out.push_byte('\n')
+    }
+
+    // Stage IO structs
+    match stage {
+        .Vertex => {
+            out.push_str("struct VSInput {\n")
+            if scratch.inputs.len() == 0u64 {
+                out.push_str("    float3 a_Position : POSITION;\n")
+            } else {
+                for i in 0u64..scratch.inputs.len() {
+                    let v = scratch.inputs[i]
+                    out.push_str("    ")
+                    out.push_str(type_code_hlsl(v.kind))
+                    out.push_byte(' ')
+                    out.push_bytes(pool_slice(scratch.meta_pool, v.name))
+                    out.push_str(" : ")
+                    out.push_str(semantic_name(v.sem_id))
+                    if v.sem_id == SEM_TEXCOORD || v.sem_id == SEM_COLOR {
+                        out.push_u64(v.sem_index.to_u64())
+                    }
+                    out.push_str(";\n")
+                }
+            }
+            out.push_str("};\n\nstruct VSOutput {\n    float4 position : SV_Position;\n")
+            for i in 0u64..scratch.outputs.len() {
+                let v = scratch.outputs[i]
+                out.push_str("    ")
+                out.push_str(type_code_hlsl(v.kind))
+                out.push_byte(' ')
+                out.push_bytes(pool_slice(scratch.meta_pool, v.name))
+                out.push_str(" : ")
+                out.push_str(semantic_name(v.sem_id))
+                out.push_u64(v.sem_index.to_u64())
+                out.push_str(";\n")
+            }
+            out.push_str("};\n\n")
+        }
+        .Fragment => {
+            out.push_str("struct PSInput {\n    float4 position : SV_Position;\n")
+            for i in 0u64..scratch.inputs.len() {
+                let v = scratch.inputs[i]
+                out.push_str("    ")
+                out.push_str(type_code_hlsl(v.kind))
+                out.push_byte(' ')
+                out.push_bytes(pool_slice(scratch.meta_pool, v.name))
+                out.push_str(" : ")
+                out.push_str(semantic_name(v.sem_id))
+                out.push_u64(v.sem_index.to_u64())
+                out.push_str(";\n")
+            }
+            out.push_str("};\n\n")
+        }
+    }
+
+    // Emit global const declarations
+    let body_out = std.mem.replace(mut scratch.body_buf, std.bytes.Bytes.new())
+    for i in 0u64..scratch.const_spans.len() {
+        let sp = scratch.const_spans[i]
+        let ctx = EmitCtx { stage, pos: sp.off.to_u64(), end: sp.off.to_u64() + sp.len.to_u64() }
+        emit_stmt(mut ctx, mut scratch, 0u32, mut body_out)
+    }
+    if scratch.const_spans.len() > 0u64 {
+        body_out.push_byte('\n')
+    }
+    scratch.body_buf = body_out
+
+    // Emit helper functions before entry point
+    let main_hash = core.fnv1a_64_str("main")
+    let main_idx: Option<u64> = .None
+    for i in 0u64..scratch.fn_spans.len() {
+        if scratch.fn_hashes[i] == main_hash {
+            main_idx = .Some(i)
+        } else {
+            emit_function_into(stage, scratch.fn_spans[i], false, entry_point, false, mut scratch)
+        }
+    }
+    match main_idx {
+        .Some(mi) => {
+            emit_function_into(stage, scratch.fn_spans[mi], true, entry_point, force_alpha_opaque, mut scratch)
+        }
+        .None => {}
+    }
+
+    out.push_bytes(scratch.body_buf.view_of())
+    scratch.out = out
+}
+
+/// Zero-allocation steady-state GLSL -> HLSL transpiler reusing `scratch`.
+/// Writes generated HLSL into `scratch.out` and populates `scratch.{uniforms,samplers,inputs,outputs,combos}`.
+pub fn transpile_into(
+    source: [u8],
+    stage: Stage,
+    name: str,
+    entry_point: str,
+    includes: [IncludeEntry],
+    combos: [ComboValue],
+    force_alpha_opaque: bool,
+    mut scratch: TranspileScratch,
+) -> TranspileSummary fails { Error } {
+    scratch.reset()
+    let key = compute_cache_key(stage, source, includes, combos)
+    preprocess_into(source, includes, combos, mut scratch)?
+    let pre = scratch.preproc.view_of()
+    tokenize_into(pre, mut scratch.tokens)
+    collect_declarations(stage, mut scratch)
+    let ep = if entry_point.len() == 0u64 { "main" } else { entry_point }
+    emit_hlsl_module(stage, name, ep, force_alpha_opaque, mut scratch)
+    TranspileSummary {
+        cache_key: key,
+        hlsl_len: scratch.out.len(),
+        cbuffer_size: scratch.cbuffer_size,
+        uniform_count: scratch.uniforms.len().to_u32(),
+        sampler_count: scratch.samplers.len().to_u32(),
+        input_count: scratch.inputs.len().to_u32(),
+        output_count: scratch.outputs.len().to_u32(),
+        combo_count: scratch.combos.len().to_u32(),
+        combo_mask: scratch.combo_mask,
+        uses_skinning: scratch.uses_skinning,
+        uses_audio: scratch.uses_audio,
+        uses_ssao: scratch.uses_ssao,
+    }
+}
+
+priv fn span_to_str(pool: std.bytes.Bytes, sp: Span) -> str fails { Error } {
+    if sp.len == 0u32 { return "" }
+    try {
+        std.bytes.to_str(pool_slice(pool, sp))?
+    } catch {
+        std.Malformed { .. } => fail .InvalidUtf8
+    }
+}
+
+/// Convenience API transpiling GLSL -> owned `TranspileResult` (HLSL text + full reflection + cache key).
+pub fn transpile(source: [u8], opts: TranspileOptions) -> TranspileResult fails { Error } {
+    let scratch = TranspileScratch.with_capacity(source.len())
+    transpile_with_scratch(source, opts, mut scratch)?
+}
+
+/// Transpiles using caller-supplied `TranspileScratch` and materializes an owned `TranspileResult`.
+pub fn transpile_with_scratch(source: [u8], opts: TranspileOptions, mut scratch: TranspileScratch) -> TranspileResult fails { Error } {
+    let ep = if opts.entry_point.len() == 0u64 { "main" } else { opts.entry_point }
+    let summary = transpile_into(
+        source,
+        opts.stage,
+        opts.name,
+        ep,
+        opts.includes.view_of(),
+        opts.combos.view_of(),
+        opts.force_alpha_opaque,
+        mut scratch,
+    )?
+    let hlsl = try {
+        scratch.out.to_str()?
+    } catch {
+        std.Malformed { .. } => fail .InvalidUtf8
+    }
+    let module_label = try {
+        scratch.label_buf.to_str()?
+    } catch {
+        std.Malformed { .. } => fail .InvalidUtf8
+    }
+
+    let uniforms: Vec<ReflectedUniform> = Vec.with_capacity<ReflectedUniform>(scratch.uniforms.len())
+    for i in 0u64..scratch.uniforms.len() {
+        let u = scratch.uniforms[i]
+        uniforms.push(ReflectedUniform {
+            name: span_to_str(scratch.meta_pool, u.name)?,
+            hlsl_type: uniform_kind_hlsl(u.kind),
+            kind: u.kind,
+            array_len: u.array_len,
+            offset: u.offset,
+            size: u.size,
+            material_key: span_to_str(scratch.meta_pool, u.material_key)?,
+            has_material_key: u.has_material_key,
+            default_f32: u.default_f32,
+            has_default: u.has_default,
+        })
+    }
+
+    let samplers: Vec<ReflectedSampler> = Vec.with_capacity<ReflectedSampler>(scratch.samplers.len())
+    for i in 0u64..scratch.samplers.len() {
+        let s = scratch.samplers[i]
+        samplers.push(ReflectedSampler {
+            name: span_to_str(scratch.meta_pool, s.name)?,
+            slot: s.slot,
+            texture_reg: s.slot,
+            sampler_reg: s.slot,
+            is_cube: s.is_cube,
+            default_texture: span_to_str(scratch.meta_pool, s.default_texture)?,
+            combo_name: span_to_str(scratch.meta_pool, s.combo_name)?,
+        })
+    }
+
+    let inputs: Vec<ReflectedVarying> = Vec.with_capacity<ReflectedVarying>(scratch.inputs.len())
+    for i in 0u64..scratch.inputs.len() {
+        let v = scratch.inputs[i]
+        inputs.push(ReflectedVarying {
+            name: span_to_str(scratch.meta_pool, v.name)?,
+            glsl_type: span_to_str(scratch.meta_pool, v.glsl_type)?,
+            hlsl_type: type_code_hlsl(v.kind),
+            semantic: semantic_name(v.sem_id),
+            semantic_index: v.sem_index,
+        })
+    }
+
+    let outputs: Vec<ReflectedVarying> = Vec.with_capacity<ReflectedVarying>(scratch.outputs.len())
+    for i in 0u64..scratch.outputs.len() {
+        let v = scratch.outputs[i]
+        outputs.push(ReflectedVarying {
+            name: span_to_str(scratch.meta_pool, v.name)?,
+            glsl_type: span_to_str(scratch.meta_pool, v.glsl_type)?,
+            hlsl_type: type_code_hlsl(v.kind),
+            semantic: semantic_name(v.sem_id),
+            semantic_index: v.sem_index,
+        })
+    }
+
+    let combos: Vec<ComboDecl> = Vec.with_capacity<ComboDecl>(scratch.combos.len())
+    for i in 0u64..scratch.combos.len() {
+        let c = scratch.combos[i]
+        combos.push(ComboDecl {
+            name: span_to_str(scratch.meta_pool, c.name)?,
+            material: span_to_str(scratch.meta_pool, c.material)?,
+            default_value: c.default_value,
+        })
+    }
+
+    TranspileResult {
+        hlsl,
+        reflection: ShaderReflection {
+            stage: opts.stage,
+            entry_point: ep.clone(),
+            module_label,
+            uniforms,
+            cbuffer_size: summary.cbuffer_size,
+            samplers,
+            inputs,
+            outputs,
+            combos,
+            combo_mask: summary.combo_mask,
+            uses_skinning: summary.uses_skinning,
+            uses_audio: summary.uses_audio,
+            uses_ssao: summary.uses_ssao,
+        },
+        cache_key: summary.cache_key,
+    }
+}

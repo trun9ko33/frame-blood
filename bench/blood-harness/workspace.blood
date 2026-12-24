@@ -1,0 +1,18 @@
+/// Standalone Blood benchmark harness workspace (does NOT modify root workspace.blood).
+/// `pkg` is symlinked to `../../pkg` so existing package manifests stay untouched.
+Workspace {
+    members: [
+        "pkg/core",
+        "pkg/pkg",
+        "pkg/scene",
+        "pkg/shader",
+        "pkg/script",
+        "pkg/render",
+        "pkg/audio",
+        "pkg/video",
+        "pkg/web",
+        "pkg/desktop",
+        "pkg/ui",
+        "harness",
+    ]
+}

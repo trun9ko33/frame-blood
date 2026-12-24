@@ -1,0 +1,16 @@
+/// `cli`: standalone `frame-blood-tools` CLI providing parity with `frame-tools`.
+/// Wires `core`, `pkg`, `scene`, `shader`, `script`, `render`, and `ui`.
+Package {
+    name: "cli"
+    entry: "cli.main"
+    caps: [.Fs, .Env, .Stdio, .Clock]
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "pkg" }
+        Dep { name: "scene" }
+        Dep { name: "shader" }
+        Dep { name: "script" }
+        Dep { name: "render" }
+        Dep { name: "ui" }
+    ]
+}

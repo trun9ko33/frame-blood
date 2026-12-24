@@ -1,0 +1,408 @@
+/// Per-display playlist rotation scheduler with Global/Off/All/Custom modes
+/// and cross-display wallpaper deduplication (`#78`).
+namespace desktop
+
+pub const PLAYLIST_OFF: str = "__off__"
+pub const PLAYLIST_ALL: str = "__all__"
+pub const MAX_PLAYLIST_INTERVAL_MINUTES: u32 = 1440u32
+
+/// Effective playlist mode for a monitor or global default.
+@derive(Eq, Copy)
+pub enum PlaylistMode {
+    Global
+    Off
+    All
+    Custom { index: u64 }
+}
+
+/// Lightweight Copy candidate entry representing an installed wallpaper.
+@derive(Eq, Copy)
+pub struct LibraryCandidate {
+    pub item_id: u64 = 0
+    pub is_favorite: bool = false
+    pub is_hidden: bool = false
+}
+
+/// Named playlist of wallpaper IDs (normalized hash/numeric identifiers).
+pub struct NamedPlaylist {
+    pub id: str = ""
+    pub name: str = ""
+    pub items: Vec<u64>
+}
+
+pub fn NamedPlaylist.new(id: str, name: str, move items: Vec<u64>) -> NamedPlaylist {
+    NamedPlaylist { id: id.clone(), name: name.clone(), items }
+}
+
+/// Per-display rotation state and optional overrides.
+@derive(Eq)
+pub struct MonitorPlaylistSlot {
+    pub monitor_id: u64 = 0
+    pub mode: PlaylistMode = .Global
+    pub interval_secs: u64 = 0
+    pub inherit_interval: bool = true
+    pub has_active: bool = false
+    pub current_item_id: u64 = 0
+    pub elapsed_secs: u64 = 0
+    pub cursor: u64 = 0
+    pub rng: core.XorShift64 = core.XorShift64 { state: 0x9e37_79b9_7f4a_7c15u64 }
+}
+
+/// Emitted whenever a monitor should rotate to a new wallpaper.
+@derive(Eq, Copy)
+pub struct RotationEvent {
+    pub monitor_id: u64 = 0
+    pub item_id: u64 = 0
+    pub effective_mode: PlaylistMode = .All
+}
+
+/// Multi-display playlist rotation scheduler.
+pub struct PlaylistScheduler {
+    pub global_mode: PlaylistMode = .Off
+    pub global_interval_secs: u64 = 0
+    pub favorites_only: bool = false
+    pub shuffle: bool = false
+    pub dedup_across_displays: bool = true
+    pub playlists: Vec<NamedPlaylist>
+    pub slots: Vec<MonitorPlaylistSlot>
+}
+
+pub fn PlaylistScheduler.new() -> PlaylistScheduler {
+    PlaylistScheduler {
+        global_mode: .Off,
+        global_interval_secs: 0u64,
+        favorites_only: false,
+        shuffle: false,
+        dedup_across_displays: true,
+        playlists: [],
+        slots: [],
+    }
+}
+
+pub fn PlaylistScheduler.add_playlist(mut s: PlaylistScheduler, move pl: NamedPlaylist) -> u64 {
+    let idx = s.playlists.len()
+    s.playlists.push(move pl)
+    idx
+}
+
+pub fn PlaylistScheduler.register_monitor(mut s: PlaylistScheduler, monitor_id: u64, seed: u64) {
+    for i in 0u64..s.slots.len() {
+        if s.slots[i].monitor_id == monitor_id {
+            return
+        }
+    }
+    s.slots.push(MonitorPlaylistSlot {
+        monitor_id,
+        mode: .Global,
+        interval_secs: 0u64,
+        inherit_interval: true,
+        has_active: false,
+        current_item_id: 0u64,
+        elapsed_secs: 0u64,
+        cursor: 0u64,
+        rng: core.XorShift64.new(seed ^ monitor_id),
+    })
+}
+
+priv fn find_playlist_index(s: PlaylistScheduler, id: str) -> Option<u64> {
+    for i in 0u64..s.playlists.len() {
+        if s.playlists[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_slot_index(s: PlaylistScheduler, monitor_id: u64) -> Option<u64> {
+    for i in 0u64..s.slots.len() {
+        if s.slots[i].monitor_id == monitor_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Parses a `settings.json` `playlistId` string (`""`/global, `"__off__"`, `"__all__"`, or custom ID).
+pub fn parse_playlist_mode(s: PlaylistScheduler, playlist_id: str) -> PlaylistMode {
+    if playlist_id.is_empty() { return .Global }
+    if playlist_id == PLAYLIST_OFF { return .Off }
+    if playlist_id == PLAYLIST_ALL { return .All }
+    match find_playlist_index(s, playlist_id) {
+        .Some(idx) => .Custom { index: idx }
+        .None => .Global
+    }
+}
+
+/// Updates a monitor's playlist and interval override (`interval_minutes = None` inherits global).
+pub fn PlaylistScheduler.set_monitor_override(
+    mut s: PlaylistScheduler,
+    monitor_id: u64,
+    playlist_id: str,
+    interval_minutes: Option<u32>,
+) -> bool {
+    let .Some(idx) = find_slot_index(s, monitor_id) else { return false }
+    let mode = parse_playlist_mode(s, playlist_id)
+    let slot = s.slots[idx]
+    slot.mode = mode
+    match interval_minutes {
+        .None => {
+            slot.inherit_interval = true
+            slot.interval_secs = 0u64
+        }
+        .Some(mins) => {
+            let clamped = if mins > MAX_PLAYLIST_INTERVAL_MINUTES { MAX_PLAYLIST_INTERVAL_MINUTES } else { mins }
+            slot.inherit_interval = false
+            slot.interval_secs = clamped.to_u64() * 60u64
+        }
+    }
+    slot.elapsed_secs = 0u64
+    slot.cursor = 0u64
+    s.slots[idx] = slot
+    true
+}
+
+pub fn PlaylistScheduler.set_monitor_current(mut s: PlaylistScheduler, monitor_id: u64, item_id: u64) {
+    if find_slot_index(s, monitor_id) is .Some(idx) {
+        let slot = s.slots[idx]
+        slot.has_active = true
+        slot.current_item_id = item_id
+        s.slots[idx] = slot
+    }
+}
+
+pub fn PlaylistScheduler.resolve_mode(s: PlaylistScheduler, slot_idx: u64) -> PlaylistMode {
+    let m = s.slots[slot_idx].mode
+    match m {
+        .Global => s.global_mode
+        other => other
+    }
+}
+
+pub fn PlaylistScheduler.resolve_interval_secs(s: PlaylistScheduler, slot_idx: u64) -> u64 {
+    if s.slots[slot_idx].inherit_interval {
+        s.global_interval_secs
+    } else {
+        s.slots[slot_idx].interval_secs
+    }
+}
+
+priv fn is_used_by_other_monitor(s: PlaylistScheduler, self_idx: u64, item_id: u64) -> bool {
+    if !s.dedup_across_displays {
+        return false
+    }
+    for i in 0u64..s.slots.len() {
+        if i != self_idx && s.slots[i].has_active && s.slots[i].current_item_id == item_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn library_contains_visible(library: [LibraryCandidate], item_id: u64, fav_only: bool) -> bool {
+    for i in 0u64..library.len() {
+        if library[i].item_id == item_id && !library[i].is_hidden {
+            return !fav_only || library[i].is_favorite
+        }
+    }
+    false
+}
+
+priv fn count_eligible(s: PlaylistScheduler, mode: PlaylistMode, library: [LibraryCandidate]) -> u64 {
+    match mode {
+        .Off => 0u64
+        .Global => 0u64
+        .All => {
+            let count: u64 = 0u64
+            for i in 0u64..library.len() {
+                if !library[i].is_hidden && (!s.favorites_only || library[i].is_favorite) {
+                    count += 1u64
+                }
+            }
+            count
+        }
+        .Custom { index } => {
+            if index >= s.playlists.len() { return 0u64 }
+            let pl = s.playlists[index].items.view_of()
+            let count: u64 = 0u64
+            for i in 0u64..pl.len() {
+                if library_contains_visible(library, pl[i], false) {
+                    count += 1u64
+                }
+            }
+            count
+        }
+    }
+}
+
+priv fn eligible_at(s: PlaylistScheduler, mode: PlaylistMode, library: [LibraryCandidate], target: u64) -> Option<u64> {
+    let seen: u64 = 0u64
+    match mode {
+        .Off => .None
+        .Global => .None
+        .All => {
+            for i in 0u64..library.len() {
+                if !library[i].is_hidden && (!s.favorites_only || library[i].is_favorite) {
+                    if seen == target {
+                        return .Some(library[i].item_id)
+                    }
+                    seen += 1u64
+                }
+            }
+            .None
+        }
+        .Custom { index } => {
+            if index >= s.playlists.len() { return .None }
+            let pl = s.playlists[index].items.view_of()
+            for i in 0u64..pl.len() {
+                if library_contains_visible(library, pl[i], false) {
+                    if seen == target {
+                        return .Some(pl[i])
+                    }
+                    seen += 1u64
+                }
+            }
+            .None
+        }
+    }
+}
+
+/// Picks the next wallpaper for `slot_idx`, preferring items not active on other displays (`#78`).
+priv fn pick_next_for_slot(
+    mut s: PlaylistScheduler,
+    slot_idx: u64,
+    library: [LibraryCandidate],
+) -> Option<u64> {
+    let mode = s.resolve_mode(slot_idx)
+    let count = count_eligible(s, mode, library)
+    if count == 0u64 {
+        return .None
+    }
+    let slot = s.slots[slot_idx]
+    let start = if s.shuffle {
+        slot.rng.range_u64(0u64, count)
+    } else {
+        slot.cursor % count
+    }
+
+    // Pass 1: avoid current item AND items currently shown on other displays (#78).
+    for step in 0u64..count {
+        let pos = (start + step) % count
+        if eligible_at(s, mode, library, pos) is .Some(cand) {
+            let is_same = slot.has_active && cand == slot.current_item_id
+            if !is_same && !is_used_by_other_monitor(s, slot_idx, cand) {
+                slot.cursor = (pos + 1u64) % count
+                slot.has_active = true
+                slot.current_item_id = cand
+                slot.elapsed_secs = 0u64
+                s.slots[slot_idx] = slot
+                return .Some(cand)
+            }
+        }
+    }
+
+    // Pass 2: if library <= displays, allow cross-display repeat while still avoiding current item.
+    for step in 0u64..count {
+        let pos = (start + step) % count
+        if eligible_at(s, mode, library, pos) is .Some(cand) {
+            if !slot.has_active || cand != slot.current_item_id {
+                slot.cursor = (pos + 1u64) % count
+                slot.has_active = true
+                slot.current_item_id = cand
+                slot.elapsed_secs = 0u64
+                s.slots[slot_idx] = slot
+                return .Some(cand)
+            }
+        }
+    }
+
+    // Pass 3: single-item playlist fallback.
+    if eligible_at(s, mode, library, start) is .Some(cand) {
+        slot.cursor = (start + 1u64) % count
+        slot.has_active = true
+        slot.current_item_id = cand
+        slot.elapsed_secs = 0u64
+        s.slots[slot_idx] = slot
+        return .Some(cand)
+    }
+    .None
+}
+
+/// Immediately advances `monitor_id` to the next wallpaper (used by tray & `Ctrl+Alt+N`).
+pub fn PlaylistScheduler.next_wallpaper(
+    mut s: PlaylistScheduler,
+    monitor_id: u64,
+    library: [LibraryCandidate],
+) -> Option<u64> {
+    let .Some(idx) = find_slot_index(s, monitor_id) else { return .None }
+    pick_next_for_slot(mut s, idx, library)
+}
+
+/// Cycles `monitor_id` to the next playlist (`All` -> `Custom[0]` -> ... -> `Off` -> `All`).
+pub fn PlaylistScheduler.next_playlist(mut s: PlaylistScheduler, monitor_id: u64) -> PlaylistMode {
+    let .Some(idx) = find_slot_index(s, monitor_id) else { return .Off }
+    let pl_count = s.playlists.len()
+    let eff = s.resolve_mode(idx)
+    let next_mode: PlaylistMode = match eff {
+        .All => {
+            if pl_count > 0u64 { .Custom { index: 0u64 } } else { .Off }
+        }
+        .Custom { index } => {
+            if index + 1u64 < pl_count {
+                .Custom { index: index + 1u64 }
+            } else {
+                .All
+            }
+        }
+        .Off => {
+            if pl_count > 0u64 { .Custom { index: 0u64 } } else { .All }
+        }
+        .Global => {
+            if pl_count > 0u64 { .Custom { index: 0u64 } } else { .All }
+        }
+    }
+    let slot = s.slots[idx]
+    slot.mode = next_mode
+    slot.cursor = 0u64
+    slot.elapsed_secs = 0u64
+    s.slots[idx] = slot
+    next_mode
+}
+
+/// Advances rotation timers across all monitors and writes triggered events into `out` (zero-alloc).
+pub fn PlaylistScheduler.tick_into(
+    mut s: PlaylistScheduler,
+    dt_secs: u64,
+    library: [LibraryCandidate],
+    mut out: [RotationEvent],
+) -> u64 {
+    let written: u64 = 0u64
+    let out_cap = out.len()
+    for i in 0u64..s.slots.len() {
+        let mode = s.resolve_mode(i)
+        let interval = s.resolve_interval_secs(i)
+        if mode == .Off || interval == 0u64 {
+            continue
+        }
+        let slot = s.slots[i]
+        slot.elapsed_secs += dt_secs
+        let due = slot.elapsed_secs >= interval
+        s.slots[i] = slot
+        if due {
+            if pick_next_for_slot(mut s, i, library) is .Some(item_id) {
+                if written < out_cap {
+                    out[written] = RotationEvent {
+                        monitor_id: s.slots[i].monitor_id,
+                        item_id,
+                        effective_mode: mode,
+                    }
+                    written += 1u64
+                }
+            } else {
+                let s2 = s.slots[i]
+                s2.elapsed_secs = 0u64
+                s.slots[i] = s2
+            }
+        }
+    }
+    written
+}

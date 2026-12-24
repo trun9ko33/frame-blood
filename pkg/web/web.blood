@@ -1,0 +1,838 @@
+/// Pure-Blood Wallpaper Engine Web API bridge: zero-alloc property diff JSON encoder,
+/// throttled 64-band (128-element) audio spectrum serializer, media bridge serializer,
+/// 30 FPS cap scheduler, same-origin vs cross-origin click router (#38), first-paint gate,
+/// and strict local custom-protocol path guard.
+namespace web
+
+/// Custom URI scheme registered with WebView2 (`https://frame.localhost/...`).
+pub const WALLPAPER_PROTOCOL_SCHEME: str = "frame"
+
+/// Compact, memory-hardened WebView2 browser args (must stay < 520 chars for WebView2 159+
+/// and stay 100% constant across instances to avoid `HRESULT 0x8007139F`).
+pub const WEB_WALLPAPER_BROWSER_ARGS: str = "--disable-background-networking --disable-sync --disable-extensions --disable-speech-api --js-flags=--max-old-space-size=64,--optimize-for-size --autoplay-policy=no-user-gesture-required --renderer-process-limit=1 --num-raster-threads=2 --force-gpu-mem-available-mb=96 --disk-cache-size=8388608 --disable-features=msWebOOUI,BackForwardCache,Prerender2,PaintHolding,SpareRendererForSitePerProcess,msEdgeSidebarV2"
+
+/// Minimum interval between `wallpaperRegisterAudioListener` pushes (30 Hz ~= 33.3 ms).
+pub const DEFAULT_AUDIO_PUSH_INTERVAL_NS: u64 = 33_333_333u64
+/// Default Web wallpaper FPS cap (`30 FPS` saves ~70% GPU vs uncapped).
+pub const DEFAULT_WEB_TARGET_FPS: u32 = 30u32
+
+/// Media playback state matching `window.wallpaperMediaIntegration`.
+@derive(Eq, Copy)
+pub enum WebMediaPlaybackState {
+    Stopped
+    Playing
+    Paused
+}
+
+@inline
+pub fn WebMediaPlaybackState.as_we_u32(s: WebMediaPlaybackState) -> u32 {
+    match s {
+        .Stopped => 0u32
+        .Playing => 1u32
+        .Paused => 2u32
+    }
+}
+
+/// Low-level zero-allocation ASCII/JSON helpers writing into `core.ScratchBuf`.
+priv fn push_str_bytes(mut buf: core.ScratchBuf, s: str) {
+    let b: [u8] = s
+    buf.push_bytes(b)
+}
+
+priv fn push_hex4(mut buf: core.ScratchBuf, v: u8) {
+    push_str_bytes(mut buf, "\\u00")
+    buf.push_byte(std.enc.hex_digit_lower((v >> 4).to_u64()))
+    buf.push_byte(std.enc.hex_digit_lower((v & 0xFu8).to_u64()))
+}
+
+/// Writes a JSON-escaped quoted string directly into `buf` with zero heap allocations.
+pub fn push_json_str(mut buf: core.ScratchBuf, s: str) {
+    buf.push_byte(34u8)
+    let b: [u8] = s
+    let n = b.len()
+    for i in 0u64..n {
+        let c = b[i]
+        if c == 34u8 {
+            push_str_bytes(mut buf, "\\\"")
+        } else if c == 92u8 {
+            push_str_bytes(mut buf, "\\\\")
+        } else if c == 8u8 {
+            push_str_bytes(mut buf, "\\b")
+        } else if c == 12u8 {
+            push_str_bytes(mut buf, "\\f")
+        } else if c == 10u8 {
+            push_str_bytes(mut buf, "\\n")
+        } else if c == 13u8 {
+            push_str_bytes(mut buf, "\\r")
+        } else if c == 9u8 {
+            push_str_bytes(mut buf, "\\t")
+        } else if c < 0x20u8 {
+            push_hex4(mut buf, c)
+        } else {
+            buf.push_byte(c)
+        }
+    }
+    buf.push_byte(34u8)
+}
+
+/// Writes an unsigned 64-bit decimal integer into `buf` with zero heap allocations.
+pub fn push_u64_dec(mut buf: core.ScratchBuf, v: u64) {
+    if v == 0u64 {
+        buf.push_byte(48u8)
+        return
+    }
+    let tmp: [u8; 20] = [0u8; 20]
+    let len: u64 = 0u64
+    let cur = v
+    while cur > 0u64 {
+        tmp[len] = (48u64 + (cur % 10u64)).to_u8()
+        len += 1u64
+        cur = cur / 10u64
+    }
+    while len > 0u64 {
+        len -= 1u64
+        buf.push_byte(tmp[len])
+    }
+}
+
+/// Writes a signed 64-bit decimal integer into `buf` with zero heap allocations.
+@overflow(wrap)
+pub fn push_i64_dec(mut buf: core.ScratchBuf, v: i64) {
+    if v < 0i64 {
+        buf.push_byte(45u8)
+        // Safe for i64::MIN via unsigned wrap.
+        let mag = 0u64 - v.to_u64()
+        push_u64_dec(mut buf, mag)
+    } else {
+        push_u64_dec(mut buf, v.to_u64())
+    }
+}
+
+/// Writes a fixed-precision 3-decimal `f32` (e.g. `0.742`) into `buf` with zero heap allocations.
+pub fn push_f32_3dp(mut buf: core.ScratchBuf, raw: f32) {
+    let x = if std.f32.is_finite(raw) { raw } else { 0.0 }
+    if x < 0.0 {
+        buf.push_byte(45u8)
+        x = -x
+    }
+    let scaled_f = x * 1000.0 + 0.5
+    let scaled: u64 = if scaled_f > 9_000_000_000.0 { 9_000_000_000u64 } else { scaled_f.to_u64() }
+    let whole = scaled / 1000u64
+    let frac = scaled % 1000u64
+    push_u64_dec(mut buf, whole)
+    if frac == 0u64 { return }
+    buf.push_byte(46u8)
+    let d1 = frac / 100u64
+    let d2 = (frac / 10u64) % 10u64
+    let d3 = frac % 10u64
+    buf.push_byte((48u64 + d1).to_u8())
+    if d2 != 0u64 || d3 != 0u64 {
+        buf.push_byte((48u64 + d2).to_u8())
+        if d3 != 0u64 {
+            buf.push_byte((48u64 + d3).to_u8())
+        }
+    }
+}
+
+/// Writes a fixed-precision 3-decimal `f64` into `buf` with zero heap allocations.
+pub fn push_f64_3dp(mut buf: core.ScratchBuf, raw: f64) {
+    let x = if std.f64.is_finite(raw) { raw } else { 0.0 }
+    if x < 0.0 {
+        buf.push_byte(45u8)
+        x = -x
+    }
+    let scaled_f = x * 1000.0 + 0.5
+    let scaled: u64 = if scaled_f > 9_000_000_000_000.0 { 9_000_000_000_000u64 } else { scaled_f.to_u64() }
+    let whole = scaled / 1000u64
+    let frac = scaled % 1000u64
+    push_u64_dec(mut buf, whole)
+    if frac == 0u64 { return }
+    buf.push_byte(46u8)
+    buf.push_byte((48u64 + frac / 100u64).to_u8())
+    let d2 = (frac / 10u64) % 10u64
+    let d3 = frac % 10u64
+    if d2 != 0u64 || d3 != 0u64 {
+        buf.push_byte((48u64 + d2).to_u8())
+        if d3 != 0u64 {
+            buf.push_byte((48u64 + d3).to_u8())
+        }
+    }
+}
+
+// --- User property diff encoder ---
+
+/// Typed Wallpaper Engine web user property value.
+pub enum WebPropertyValue {
+    Bool { v: bool }
+    Int { v: i64 }
+    Float { v: f32 }
+    Text { v: str }
+    Color { r: f32, g: f32, b: f32 }
+    Null
+}
+
+/// Computes a deterministic 64-bit content hash for fast diffing.
+pub fn WebPropertyValue.hash(val: WebPropertyValue) -> u64 {
+    match val {
+        .Bool { v } => core.mix_u64(1u64, if v { 1u64 } else { 0u64 })
+        .Int { v } => core.mix_u64(2u64, v.to_u64())
+        .Float { v } => core.mix_u64(3u64, std.f32.to_bits(v).to_u64())
+        .Text { v } => core.mix_u64(4u64, core.fnv1a_64_str(v))
+        .Color { r, g, b } => {
+            let h1 = core.mix_u64(5u64, std.f32.to_bits(r).to_u64())
+            let h2 = core.mix_u64(h1, std.f32.to_bits(g).to_u64())
+            core.mix_u64(h2, std.f32.to_bits(b).to_u64())
+        }
+        .Null => 0x55AA_55AA_55AA_55AAu64
+    }
+}
+
+priv fn write_we_prop_value(mut buf: core.ScratchBuf, val: WebPropertyValue) {
+    push_str_bytes(mut buf, "{\"value\":")
+    match val {
+        .Bool { v } => push_str_bytes(mut buf, if v { "true" } else { "false" })
+        .Int { v } => push_i64_dec(mut buf, v)
+        .Float { v } => push_f32_3dp(mut buf, v)
+        .Text { v } => push_json_str(mut buf, v)
+        .Color { r, g, b } => {
+            buf.push_byte(34u8)
+            push_f32_3dp(mut buf, r)
+            buf.push_byte(32u8)
+            push_f32_3dp(mut buf, g)
+            buf.push_byte(32u8)
+            push_f32_3dp(mut buf, b)
+            buf.push_byte(34u8)
+        }
+        .Null => push_str_bytes(mut buf, "null")
+    }
+    buf.push_byte(125u8)
+}
+
+/// Slot tracking one Wallpaper Engine user property's previous hash and dirty state.
+pub struct PropertySlot {
+    pub key: str
+    pub last_hash: u64
+    pub dirty: bool
+    pub value: WebPropertyValue
+}
+
+/// Tracks previous property hashes and encodes minimal JSON diffs directly into a `core.ScratchBuf`.
+pub struct WebPropertyDiffEncoder {
+    pub slots: Vec<PropertySlot>
+}
+
+pub fn WebPropertyDiffEncoder.new() -> WebPropertyDiffEncoder {
+    WebPropertyDiffEncoder { slots: [] }
+}
+
+priv fn WebPropertyDiffEncoder.find_slot(enc: WebPropertyDiffEncoder, key: str) -> Option<u64> {
+    let n = enc.slots.len()
+    for i in 0u64..n {
+        if enc.slots[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Sets or updates a numeric/boolean/color/text property; marks dirty only if content changed.
+pub fn WebPropertyDiffEncoder.set_value(
+    mut enc: WebPropertyDiffEncoder,
+    key: str,
+    move val: WebPropertyValue,
+) -> bool {
+    let h = val.hash()
+    match enc.find_slot(key) {
+        .Some(idx) => {
+            if enc.slots[idx].last_hash == h {
+                return false
+            }
+            enc.slots[idx].last_hash = h
+            enc.slots[idx].value = move val
+            enc.slots[idx].dirty = true
+            true
+        }
+        .None => {
+            enc.slots.push(PropertySlot {
+                key: key.clone(),
+                last_hash: h,
+                dirty: true,
+                value: move val,
+            })
+            true
+        }
+    }
+}
+
+/// Zero-alloc steady-state updater for an already-registered `Float` property slot.
+pub fn WebPropertyDiffEncoder.update_float_at(
+    mut enc: WebPropertyDiffEncoder,
+    slot_idx: u64,
+    v: f32,
+) -> bool {
+    if slot_idx >= enc.slots.len() { return false }
+    let h = core.mix_u64(3u64, std.f32.to_bits(v).to_u64())
+    if enc.slots[slot_idx].last_hash == h {
+        return false
+    }
+    enc.slots[slot_idx].last_hash = h
+    enc.slots[slot_idx].value = .Float { v }
+    enc.slots[slot_idx].dirty = true
+    true
+}
+
+/// Encodes only dirty properties as a Wallpaper Engine JSON object into `out_buf` and clears dirty flags.
+/// Returns the number of changed properties written (`0` = caller can skip JS eval entirely).
+pub fn WebPropertyDiffEncoder.encode_diff_into(
+    mut enc: WebPropertyDiffEncoder,
+    mut out_buf: core.ScratchBuf,
+) -> u64 {
+    out_buf.clear()
+    let written: u64 = 0u64
+    let n = enc.slots.len()
+    for i in 0u64..n {
+        if enc.slots[i].dirty {
+            if written == 0u64 {
+                out_buf.push_byte(123u8)
+            } else {
+                out_buf.push_byte(44u8)
+            }
+            push_json_str(mut out_buf, enc.slots[i].key)
+            out_buf.push_byte(58u8)
+            write_we_prop_value(mut out_buf, enc.slots[i].value)
+            enc.slots[i].dirty = false
+            written += 1u64
+        }
+    }
+    if written > 0u64 {
+        out_buf.push_byte(125u8)
+    }
+    written
+}
+
+// --- Throttled 64-band (128-element L/R) audio spectrum serializer ---
+
+/// Throttled serializer emitting Wallpaper Engine 128-element audio arrays with silence dedup.
+@derive(Eq, Copy)
+pub struct AudioSpectrumSerializer {
+    pub min_interval_ns: u64 = 33_333_333
+    pub last_push_ns: u64 = 0
+    pub has_pushed: bool = false
+    pub last_was_silent: bool = false
+    pub push_count: u64 = 0
+}
+
+pub fn AudioSpectrumSerializer.new(min_interval_ns: u64) -> AudioSpectrumSerializer {
+    AudioSpectrumSerializer {
+        min_interval_ns,
+        last_push_ns: 0u64,
+        has_pushed: false,
+        last_was_silent: false,
+        push_count: 0u64,
+    }
+}
+
+/// Serializes 128 interleaved L/R spectrum bands (`[0..64]` L, `[64..128]` R) directly into `out_buf`
+/// as `window.__frameDispatchAudio([...])` when throttle and silence-dedup allow.
+/// Returns `true` if `out_buf` was populated and should be dispatched. Zero heap allocations.
+pub fn AudioSpectrumSerializer.encode_if_due(
+    mut ser: AudioSpectrumSerializer,
+    now_ns: u64,
+    bands_128: [f32],
+    peak: f32,
+    mut out_buf: core.ScratchBuf,
+) -> bool {
+    if bands_128.len() < 128u64 {
+        return false
+    }
+    let is_silent = peak < 1e-4
+    if ser.has_pushed && is_silent && ser.last_was_silent {
+        return false
+    }
+    if ser.has_pushed && !is_silent && now_ns >= ser.last_push_ns && (now_ns - ser.last_push_ns) < ser.min_interval_ns {
+        return false
+    }
+
+    out_buf.clear()
+    push_str_bytes(mut out_buf, "window.__frameDispatchAudio([")
+    for i in 0u64..128u64 {
+        if i > 0u64 { out_buf.push_byte(44u8) }
+        if is_silent {
+            out_buf.push_byte(48u8)
+        } else {
+            let v = core.clamp_f32(bands_128[i], 0.0, 2.0)
+            push_f32_3dp(mut out_buf, v)
+        }
+    }
+    push_str_bytes(mut out_buf, "]);")
+
+    ser.has_pushed = true
+    ser.last_push_ns = now_ns
+    ser.last_was_silent = is_silent
+    ser.push_count += 1u64
+    true
+}
+
+// --- Media metadata / timeline / thumbnail push serializer ---
+
+/// Tracks last-pushed media hashes so duplicate metadata/timeline/thumbnail events are skipped.
+@derive(Eq, Copy)
+pub struct MediaBridgeSerializer {
+    pub last_status_state: u32 = 99
+    pub last_props_hash: u64 = 0
+    pub last_pos_ms: u64 = 0
+    pub last_dur_ms: u64 = 0
+    pub has_timeline: bool = false
+    pub last_thumb_rev: u64 = 0
+}
+
+pub fn MediaBridgeSerializer.new() -> MediaBridgeSerializer {
+    MediaBridgeSerializer {
+        last_status_state: 99u32,
+        last_props_hash: 0u64,
+        last_pos_ms: 0u64,
+        last_dur_ms: 0u64,
+        has_timeline: false,
+        last_thumb_rev: 0u64,
+    }
+}
+
+/// Encodes media playback status event into `out_buf` if state changed. Zero heap allocations.
+pub fn MediaBridgeSerializer.encode_playback_if_changed(
+    mut ser: MediaBridgeSerializer,
+    state: WebMediaPlaybackState,
+    mut out_buf: core.ScratchBuf,
+) -> bool {
+    let code = state.as_we_u32()
+    if ser.last_status_state == code { return false }
+    ser.last_status_state = code
+    out_buf.clear()
+    push_str_bytes(mut out_buf, "window.__frameDispatchMediaPlayback({\"state\":")
+    push_u64_dec(mut out_buf, code.to_u64())
+    push_str_bytes(mut out_buf, "});")
+    true
+}
+
+/// Encodes media properties (`title`, `artist`, `subTitle`, `albumTitle`, `albumArtist`, `genres`, `contentType`).
+pub fn MediaBridgeSerializer.encode_properties_if_changed(
+    mut ser: MediaBridgeSerializer,
+    title: str,
+    artist: str,
+    sub_title: str,
+    album_title: str,
+    album_artist: str,
+    genres: str,
+    content_type: str,
+    mut out_buf: core.ScratchBuf,
+) -> bool {
+    let h = core.fnv1a_64_str(title)
+    h = core.mix_u64(h, core.fnv1a_64_str(artist))
+    h = core.mix_u64(h, core.fnv1a_64_str(sub_title))
+    h = core.mix_u64(h, core.fnv1a_64_str(album_title))
+    h = core.mix_u64(h, core.fnv1a_64_str(album_artist))
+    h = core.mix_u64(h, core.fnv1a_64_str(genres))
+    h = core.mix_u64(h, core.fnv1a_64_str(content_type))
+    if ser.last_props_hash == h { return false }
+    ser.last_props_hash = h
+
+    out_buf.clear()
+    push_str_bytes(mut out_buf, "window.__frameDispatchMediaProperties({\"title\":")
+    push_json_str(mut out_buf, title)
+    push_str_bytes(mut out_buf, ",\"artist\":")
+    push_json_str(mut out_buf, artist)
+    push_str_bytes(mut out_buf, ",\"subTitle\":")
+    push_json_str(mut out_buf, sub_title)
+    push_str_bytes(mut out_buf, ",\"albumTitle\":")
+    push_json_str(mut out_buf, album_title)
+    push_str_bytes(mut out_buf, ",\"albumArtist\":")
+    push_json_str(mut out_buf, album_artist)
+    push_str_bytes(mut out_buf, ",\"genres\":")
+    push_json_str(mut out_buf, genres)
+    push_str_bytes(mut out_buf, ",\"contentType\":")
+    push_json_str(mut out_buf, content_type)
+    push_str_bytes(mut out_buf, "});")
+    true
+}
+
+/// Encodes timeline event (`position`, `duration` in seconds) if changed by >= 100 ms. Zero allocs.
+pub fn MediaBridgeSerializer.encode_timeline_if_changed(
+    mut ser: MediaBridgeSerializer,
+    position_sec: f64,
+    duration_sec: f64,
+    mut out_buf: core.ScratchBuf,
+) -> bool {
+    let pos_ms = if position_sec > 0.0 { (position_sec * 1000.0).to_u64() } else { 0u64 }
+    let dur_ms = if duration_sec > 0.0 { (duration_sec * 1000.0).to_u64() } else { 0u64 }
+    let diff = if pos_ms >= ser.last_pos_ms { pos_ms - ser.last_pos_ms } else { ser.last_pos_ms - pos_ms }
+    if ser.has_timeline && diff < 100u64 && dur_ms == ser.last_dur_ms {
+        return false
+    }
+    ser.has_timeline = true
+    ser.last_pos_ms = pos_ms
+    ser.last_dur_ms = dur_ms
+
+    out_buf.clear()
+    push_str_bytes(mut out_buf, "window.__frameDispatchMediaTimeline({\"position\":")
+    push_f64_3dp(mut out_buf, position_sec)
+    push_str_bytes(mut out_buf, ",\"duration\":")
+    push_f64_3dp(mut out_buf, duration_sec)
+    push_str_bytes(mut out_buf, "});")
+    true
+}
+
+/// Encodes album-art thumbnail + extracted accent hex colors when `thumbnail_rev` changes.
+pub fn MediaBridgeSerializer.encode_thumbnail_if_changed(
+    mut ser: MediaBridgeSerializer,
+    thumbnail_rev: u64,
+    data_uri: str,
+    primary_hex: str,
+    secondary_hex: str,
+    tertiary_hex: str,
+    text_hex: str,
+    high_contrast_hex: str,
+    mut out_buf: core.ScratchBuf,
+) -> bool {
+    if ser.last_thumb_rev == thumbnail_rev && thumbnail_rev != 0u64 {
+        return false
+    }
+    ser.last_thumb_rev = thumbnail_rev
+
+    out_buf.clear()
+    push_str_bytes(mut out_buf, "window.__frameDispatchMediaThumbnail({\"thumbnail\":")
+    push_json_str(mut out_buf, data_uri)
+    push_str_bytes(mut out_buf, ",\"primaryColor\":")
+    push_json_str(mut out_buf, primary_hex)
+    push_str_bytes(mut out_buf, ",\"secondaryColor\":")
+    push_json_str(mut out_buf, secondary_hex)
+    push_str_bytes(mut out_buf, ",\"tertiaryColor\":")
+    push_json_str(mut out_buf, tertiary_hex)
+    push_str_bytes(mut out_buf, ",\"textColor\":")
+    push_json_str(mut out_buf, text_hex)
+    push_str_bytes(mut out_buf, ",\"highContrastColor\":")
+    push_json_str(mut out_buf, high_contrast_hex)
+    push_str_bytes(mut out_buf, "});")
+    true
+}
+
+// --- FPS cap scheduler (default 30 FPS saves ~70% GPU) ---
+
+@derive(Eq, Copy)
+pub struct WebFpsCapScheduler {
+    pub target_fps: u32 = 30
+    pub interval_ns: u64 = 33_333_333
+    pub next_due_ns: u64 = 0
+    pub paused: bool = false
+}
+
+pub fn WebFpsCapScheduler.new(target_fps: u32) -> WebFpsCapScheduler {
+    let clamped = if target_fps == 0u32 {
+        0u32
+    } else if target_fps < 10u32 {
+        10u32
+    } else if target_fps > 240u32 {
+        240u32
+    } else {
+        target_fps
+    }
+    let interval = if clamped == 0u32 { 0u64 } else { 1_000_000_000u64 / clamped.to_u64() }
+    WebFpsCapScheduler {
+        target_fps: clamped,
+        interval_ns: interval,
+        next_due_ns: 0u64,
+        paused: false,
+    }
+}
+
+pub fn WebFpsCapScheduler.set_paused(mut s: WebFpsCapScheduler, paused: bool) {
+    s.paused = paused
+    if !paused { s.next_due_ns = 0u64 }
+}
+
+/// Returns `true` when the JS compositor tick should fire at `now_ns`. Zero allocs.
+pub fn WebFpsCapScheduler.should_tick(mut s: WebFpsCapScheduler, now_ns: u64) -> bool {
+    if s.paused { return false }
+    if s.interval_ns == 0u64 { return true }
+    if s.next_due_ns == 0u64 || now_ns >= s.next_due_ns {
+        s.next_due_ns = now_ns + s.interval_ns
+        true
+    } else {
+        false
+    }
+}
+
+// --- Same-origin vs cross-origin iframe click router (#38) ---
+
+@derive(Eq, Copy)
+pub enum PointerEventKind {
+    Move
+    Down
+    Up
+    Click
+}
+
+/// Routing target chosen for a desktop pointer event.
+@derive(Eq, Copy)
+pub enum ClickRoute {
+    /// Suppress completely (paused or no registered listener).
+    Drop
+    /// Route through pure JS DOM bridge (`window.__frameBridge`) so Chromium never calls Win32 `SetCapture`
+    /// and desktop Explorer marquee multi-select drag continues working (#38).
+    JsDomBridge { css_x: f32, css_y: f32, kind: PointerEventKind }
+    /// Cross-origin `<iframe>` (OOPIF): fall back to `PostMessageW` in physical monitor coordinates.
+    NativePostMessage { phys_x: i32, phys_y: i32, kind: PointerEventKind }
+}
+
+@derive(Eq, Copy)
+pub struct ClickOriginRouter {
+    pub has_cross_origin_iframe: bool = false
+    pub has_mouse_move_listener: bool = false
+    pub has_mouse_button_listener: bool = false
+    pub paused: bool = false
+    pub dpi_scale: f32 = 1.0
+}
+
+pub fn ClickOriginRouter.new(dpi_scale: f32) -> ClickOriginRouter {
+    ClickOriginRouter {
+        has_cross_origin_iframe: false,
+        has_mouse_move_listener: false,
+        has_mouse_button_listener: false,
+        paused: false,
+        dpi_scale: if dpi_scale < 0.5 { 1.0 } else { dpi_scale },
+    }
+}
+
+/// Decides whether a pointer event goes to the same-origin JS bridge, OOPIF `PostMessageW`, or is dropped.
+pub fn ClickOriginRouter.route(
+    r: ClickOriginRouter,
+    phys_x: i32,
+    phys_y: i32,
+    kind: PointerEventKind,
+) -> ClickRoute {
+    if r.paused { return .Drop }
+    if r.has_cross_origin_iframe {
+        return .NativePostMessage { phys_x, phys_y, kind }
+    }
+    let wants = match kind {
+        .Move => r.has_mouse_move_listener
+        .Down => r.has_mouse_button_listener
+        .Up => r.has_mouse_button_listener
+        .Click => r.has_mouse_button_listener
+    }
+    if !wants {
+        return .Drop
+    }
+    let inv = 1.0 / r.dpi_scale
+    .JsDomBridge {
+        css_x: phys_x.to_f32() * inv,
+        css_y: phys_y.to_f32() * inv,
+        kind,
+    }
+}
+
+// --- First-paint readiness gate (eliminating white flash) ---
+
+@derive(Eq, Copy)
+pub enum FirstPaintState {
+    Hidden
+    Loading
+    DomReady
+    FirstPaintPending
+    Revealed
+}
+
+/// State machine preventing white flash by keeping the child WebView2 HWND hidden until DOM ready
+/// AND first frame painted (or safety timeout elapses).
+@derive(Eq, Copy)
+pub struct FirstPaintGate {
+    pub state: FirstPaintState = .Hidden
+    pub nav_start_ns: u64 = 0
+    pub max_wait_ns: u64 = 2_000_000_000
+    pub dom_ready: bool = false
+    pub first_frame_painted: bool = false
+}
+
+pub fn FirstPaintGate.new(max_wait_ns: u64) -> FirstPaintGate {
+    FirstPaintGate {
+        state: .Hidden,
+        nav_start_ns: 0u64,
+        max_wait_ns,
+        dom_ready: false,
+        first_frame_painted: false,
+    }
+}
+
+pub fn FirstPaintGate.begin_navigation(mut g: FirstPaintGate, now_ns: u64) {
+    g.state = .Loading
+    g.nav_start_ns = now_ns
+    g.dom_ready = false
+    g.first_frame_painted = false
+}
+
+pub fn FirstPaintGate.on_dom_ready(mut g: FirstPaintGate) -> bool {
+    g.dom_ready = true
+    if g.first_frame_painted {
+        g.state = .Revealed
+        true
+    } else {
+        g.state = .FirstPaintPending
+        false
+    }
+}
+
+pub fn FirstPaintGate.on_first_paint(mut g: FirstPaintGate) -> bool {
+    g.first_frame_painted = true
+    if g.dom_ready {
+        g.state = .Revealed
+        true
+    } else {
+        g.state = .FirstPaintPending
+        false
+    }
+}
+
+/// Returns `true` when the child window should be revealed (ready or safety timeout hit).
+pub fn FirstPaintGate.should_reveal(mut g: FirstPaintGate, now_ns: u64) -> bool {
+    if g.state == .Revealed { return true }
+    if g.dom_ready && g.first_frame_painted {
+        g.state = .Revealed
+        return true
+    }
+    if g.state != .Hidden && now_ns >= g.nav_start_ns && (now_ns - g.nav_start_ns) >= g.max_wait_ns {
+        g.state = .Revealed
+        return true
+    }
+    false
+}
+
+// --- Safe local custom-protocol path guard ---
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some(b - 48u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some(b - 97u8 + 10u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some(b - 65u8 + 10u8)
+    } else {
+        .None
+    }
+}
+
+/// Decodes `%XX` URL escape sequences in a path segment, returning `.None` on invalid UTF-8.
+pub fn percent_decode(input: str) -> Option<str> {
+    let b: [u8] = input
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if b[i] == 37u8 && i + 2u64 < n {
+            if hex_val(b[i + 1u64]) is .Some(hi) {
+                if hex_val(b[i + 2u64]) is .Some(lo) {
+                    out.push_byte((hi << 4) | lo)
+                    i += 3u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(b[i])
+        i += 1u64
+    }
+    try {
+        .Some(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+/// Validates a relative asset path, rejecting empty paths, `..`, leading `/`/`\`, NULs, invalid UTF-8, and drive prefixes.
+pub fn sanitize_relative_asset_path(raw: str) -> Option<str> {
+    let decoded = percent_decode(raw)?
+    if decoded.is_empty() { return .None }
+    let db: [u8] = decoded
+    for i in 0u64..db.len() {
+        if db[i] == 0u8 { return .None }
+    }
+    // Reject leading slash or backslash.
+    if db[0u64] == 47u8 || db[0u64] == 92u8 { return .None }
+    // Reject Windows drive prefix (e.g. `C:...`).
+    if db.len() >= 2u64 && db[1u64] == 58u8 {
+        let c = std.text.ascii_lower(db[0u64])
+        if c >= 97u8 && c <= 122u8 { return .None }
+    }
+    let normalized = decoded.replace("\\", "/")
+    let parts = normalized.split("/")
+    let clean: Vec<str> = []
+    for i in 0u64..parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." { return .None }
+        clean.push(seg.clone())
+    }
+    if clean.is_empty() { return .None }
+    .Some(std.text.join(clean, "/"))
+}
+
+/// Builds the safe custom-protocol entry URL (`https://frame.localhost/<clean>`).
+pub fn build_entry_url(relative_entry: str) -> Option<str> {
+    let norm = relative_entry.replace("\\", "/")
+    let trimmed = norm.trim()
+    let b: [u8] = trimmed
+    let start: u64 = 0u64
+    while start < b.len() && (b[start] == 47u8 || (b[start] == 46u8 && start + 1u64 < b.len() && b[start + 1u64] == 47u8)) {
+        if b[start] == 47u8 { start += 1u64 } else { start += 2u64 }
+    }
+    let clean = sanitize_relative_asset_path(trimmed[start..b.len()])?
+    .Some("https://$WALLPAPER_PROTOCOL_SCHEME.localhost/$clean")
+}
+
+/// Maps common web wallpaper file extensions to MIME types.
+pub fn guess_mime_type(path: str) -> str {
+    let b: [u8] = path
+    let n = b.len()
+    let dot = n
+    for i in 0u64..n {
+        if b[i] == 46u8 { dot = i }
+    }
+    let ext = if dot < n {
+        std.text.ascii_lower_str(path[dot + 1u64..n].clone())
+    } else {
+        ""
+    }
+    if ext == "html" || ext == "htm" {
+        "text/html; charset=utf-8"
+    } else if ext == "js" || ext == "mjs" {
+        "application/javascript; charset=utf-8"
+    } else if ext == "css" {
+        "text/css; charset=utf-8"
+    } else if ext == "json" {
+        "application/json; charset=utf-8"
+    } else if ext == "svg" {
+        "image/svg+xml"
+    } else if ext == "png" {
+        "image/png"
+    } else if ext == "jpg" || ext == "jpeg" {
+        "image/jpeg"
+    } else if ext == "gif" {
+        "image/gif"
+    } else if ext == "webp" {
+        "image/webp"
+    } else if ext == "woff2" {
+        "font/woff2"
+    } else if ext == "woff" {
+        "font/woff"
+    } else if ext == "mp3" {
+        "audio/mpeg"
+    } else if ext == "ogg" {
+        "audio/ogg"
+    } else if ext == "wav" {
+        "audio/wav"
+    } else if ext == "mp4" {
+        "video/mp4"
+    } else if ext == "webm" {
+        "video/webm"
+    } else if ext == "wasm" {
+        "application/wasm"
+    } else {
+        "application/octet-stream"
+    }
+}

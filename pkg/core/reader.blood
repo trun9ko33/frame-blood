@@ -1,0 +1,201 @@
+/// Zero-copy bounds-checked little-endian binary cursor over a borrowed `[u8]` slice.
+namespace core
+
+/// Zero-allocation, `Copy` little-endian binary reader over `[u8]`.
+@derive(Copy)
+pub struct SliceReader {
+    priv r: std.bytes.Reader
+}
+
+/// Creates a reader positioned at byte `0` of `bytes`.
+@inline
+pub fn SliceReader.new(bytes: [u8]) -> SliceReader {
+    SliceReader { r: std.bytes.Reader.new(bytes) }
+}
+
+@inline
+pub fn SliceReader.pos(sr: SliceReader) -> u64 { sr.r.pos() }
+
+@inline
+pub fn SliceReader.len(sr: SliceReader) -> u64 { sr.r.view_of().len() }
+
+@inline
+pub fn SliceReader.remaining(sr: SliceReader) -> u64 { sr.r.remaining() }
+
+@inline
+pub fn SliceReader.is_empty(sr: SliceReader) -> bool { sr.r.is_empty() }
+
+@inline
+pub fn SliceReader.view_of(sr: SliceReader) -> [u8] { sr.r.view_of() }
+
+/// Moves the cursor to `at`, failing with `.OutOfBounds` if `at > len()`.
+@inline
+pub fn SliceReader.seek(mut sr: SliceReader, at: u64) fails { Error } {
+    if sr.r.seek(at) is .None {
+        let len = sr.len()
+        fail .OutOfBounds { offset: sr.pos(), needed: at, remaining: len }
+    }
+}
+
+/// Advances the cursor by `n` bytes without copying.
+@inline
+pub fn SliceReader.skip(mut sr: SliceReader, n: u64) fails { Error } {
+    if sr.r.skip(n) is .None {
+        fail .OutOfBounds { offset: sr.pos(), needed: n, remaining: sr.remaining() }
+    }
+}
+
+/// Peeks the next byte without advancing.
+@inline
+pub fn SliceReader.peek_u8(sr: SliceReader) -> Option<u8> {
+    sr.r.peek_u8()
+}
+
+/// Peeks the next `n` bytes without advancing.
+@inline
+pub fn SliceReader.peek_bytes(sr: SliceReader, n: u64) -> [u8] fails { Error } {
+    let rem = sr.remaining()
+    if n > rem {
+        fail .OutOfBounds { offset: sr.pos(), needed: n, remaining: rem }
+    }
+    let start = sr.pos()
+    sr.r.view_of()[start..start + n]
+}
+
+/// Reads one `u8` and advances by 1 byte.
+@inline
+pub fn SliceReader.read_u8(mut sr: SliceReader) -> u8 fails { Error } {
+    let off = sr.pos()
+    match sr.r.u8() {
+        .Some(v) => v
+        .None => fail .UnexpectedEof { offset: off }
+    }
+}
+
+/// Reads a little-endian `u16` and advances by 2 bytes.
+@inline
+pub fn SliceReader.read_u16_le(mut sr: SliceReader) -> u16 fails { Error } {
+    let off = sr.pos()
+    match sr.r.u16_le() {
+        .Some(v) => v
+        .None => fail .UnexpectedEof { offset: off }
+    }
+}
+
+/// Reads a little-endian `u32` and advances by 4 bytes.
+@inline
+pub fn SliceReader.read_u32_le(mut sr: SliceReader) -> u32 fails { Error } {
+    let off = sr.pos()
+    match sr.r.u32_le() {
+        .Some(v) => v
+        .None => fail .UnexpectedEof { offset: off }
+    }
+}
+
+/// Reads a little-endian `u64` and advances by 8 bytes.
+@inline
+pub fn SliceReader.read_u64_le(mut sr: SliceReader) -> u64 fails { Error } {
+    let off = sr.pos()
+    match sr.r.u64_le() {
+        .Some(v) => v
+        .None => fail .UnexpectedEof { offset: off }
+    }
+}
+
+/// Reads a little-endian two's-complement `i32` and advances by 4 bytes.
+@inline
+pub fn SliceReader.read_i32_le(mut sr: SliceReader) -> i32 fails { Error } {
+    let off = sr.pos()
+    match sr.r.i32_le() {
+        .Some(v) => v
+        .None => fail .UnexpectedEof { offset: off }
+    }
+}
+
+/// Reads a little-endian IEEE-754 `f32` and advances by 4 bytes.
+@inline
+pub fn SliceReader.read_f32_le(mut sr: SliceReader) -> f32 fails { Error } {
+    let bits = sr.read_u32_le()?
+    std.f32.from_bits(bits)
+}
+
+/// Borrows the next `n` bytes zero-copy and advances by `n`.
+@inline
+pub fn SliceReader.read_bytes(mut sr: SliceReader, n: u64) -> [u8] fails { Error } {
+    let off = sr.pos()
+    let rem = sr.remaining()
+    match sr.r.take(n) {
+        .Some(s) => s
+        .None => fail .OutOfBounds { offset: off, needed: n, remaining: rem }
+    }
+}
+
+/// Reads a NUL-terminated UTF-8 byte slice (consuming the NUL terminator), zero-alloc.
+/// Caps scanned payload length at `max_len` bytes before the terminating `0x00`.
+pub fn SliceReader.read_cstr_nul_bytes(mut sr: SliceReader, max_len: u64) -> [u8] fails { Error } {
+    let start = sr.pos()
+    let rem = sr.remaining()
+    let data = sr.r.view_of()
+    let total = data.len()
+    let span_cap = if max_len < std.u64.MAX { max_len + 1u64 } else { std.u64.MAX }
+    let limit = if span_cap < rem { start + span_cap } else { total }
+    let nul_pos = std.bytes.find_byte(data, start, limit, 0u8)
+    if nul_pos == limit {
+        if rem > max_len {
+            fail .LengthLimit { len: max_len + 1u64, limit: max_len }
+        }
+        fail .UnexpectedEof { offset: start }
+    }
+    let slice = data[start..nul_pos]
+    try {
+        std.bytes.validate_utf8(slice)?
+    } catch {
+        std.Malformed { at } => fail .InvalidUtf8 { offset: start + at }
+    }
+    let _ = sr.r.seek(nul_pos + 1u64)
+    sr.r.view_of()[start..nul_pos]
+}
+
+/// Reads a NUL-terminated UTF-8 string (consuming the NUL terminator), capped at `max_len`.
+/// Strings `<= 23` bytes stay inline (zero heap allocation).
+pub fn SliceReader.read_cstr_nul(mut sr: SliceReader, max_len: u64) -> str fails { Error } {
+    let start = sr.pos()
+    let bytes = sr.read_cstr_nul_bytes(max_len)?
+    try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { at } => fail .InvalidUtf8 { offset: start + at }
+    }
+}
+
+/// Reads a `u32_le` length-prefixed UTF-8 byte slice capped at `max_len`, zero-alloc.
+pub fn SliceReader.read_len_prefixed_bytes(mut sr: SliceReader, max_len: u64) -> [u8] fails { Error } {
+    let len = sr.read_u32_le()?.to_u64()
+    if len > max_len {
+        fail .LengthLimit { len, limit: max_len }
+    }
+    let start = sr.pos()
+    let bytes = sr.read_bytes(len)?
+    try {
+        std.bytes.validate_utf8(bytes)?
+    } catch {
+        std.Malformed { at } => fail .InvalidUtf8 { offset: start + at }
+    }
+    bytes
+}
+
+/// Reads a `u32_le` length-prefixed UTF-8 string capped at `max_len`.
+/// Strings `<= 23` bytes stay inline (zero heap allocation).
+pub fn SliceReader.read_len_prefixed_str(mut sr: SliceReader, max_len: u64) -> str fails { Error } {
+    let len = sr.read_u32_le()?.to_u64()
+    if len > max_len {
+        fail .LengthLimit { len, limit: max_len }
+    }
+    let start = sr.pos()
+    let bytes = sr.read_bytes(len)?
+    try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { at } => fail .InvalidUtf8 { offset: start + at }
+    }
+}

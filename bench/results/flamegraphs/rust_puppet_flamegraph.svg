@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" width="100%" height="300" data-fg="12c209" style="font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background:#0f172a; border-radius:8px;">
+<text x="14" y="24" fill="#f8fafc" font-size="14" font-weight="700">frame-rust: render-puppet (21-bone pose + 4096v LBS4 x 1000)</text>
+<text x="14" y="42" fill="#94a3b8" font-size="11">rustc 1.100.0 release thin-LTO — total Ir: 493,803,014</text>
+<g class="fg-frame" data-name="all" data-val="493803014"><title>all — 493,803,014 Ir (100.00%)</title><rect x="10.0" y="252" width="1179.5" height="17" rx="2" fill="#334155" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="265" fill="#f8fafc" font-size="10.5">all</text>
+</g>
+<g class="fg-frame" data-name="0x000000000001f530" data-val="493803014"><title>0x000000000001f530 — 493,803,014 Ir (100.00%)</title><rect x="10.0" y="234" width="1179.5" height="17" rx="2" fill="hsl(41,78%,57%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="247" fill="#f8fafc" font-size="10.5">0x000000000001f530</text>
+</g>
+<g class="fg-frame" data-name="(below main)" data-val="493803014"><title>(below main) — 493,803,014 Ir (100.00%)</title><rect x="10.0" y="216" width="1179.5" height="17" rx="2" fill="hsl(16,90%,61%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="229" fill="#f8fafc" font-size="10.5">(below main)</text>
+</g>
+<g class="fg-frame" data-name="main" data-val="493803014"><title>main — 493,803,014 Ir (100.00%)</title><rect x="10.0" y="198" width="1179.5" height="17" rx="2" fill="hsl(15,77%,53%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="211" fill="#f8fafc" font-size="10.5">main</text>
+</g>
+<g class="fg-frame" data-name="std::rt::lang_start_internal" data-val="493803014"><title>std::rt::lang_start_internal — 493,803,014 Ir (100.00%)</title><rect x="10.0" y="180" width="1179.5" height="17" rx="2" fill="hsl(21,78%,53%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="193" fill="#f8fafc" font-size="10.5">std::rt::lang_start_internal</text>
+</g>
+<g class="fg-frame" data-name="std::rt::lang_start::&lt;()&gt;::{closure#0}" data-val="493803014"><title>std::rt::lang_start::&lt;()&gt;::{closure#0} — 493,803,014 Ir (100.00%)</title><rect x="10.0" y="162" width="1179.5" height="17" rx="2" fill="hsl(20,82%,48%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="175" fill="#f8fafc" font-size="10.5">std::rt::lang_start::&lt;()&gt;::{closure#0}</text>
+</g>
+<g class="fg-frame" data-name="std::sys::backtrace::__rust_begin_short_backtrace::&lt;fn(), ()&gt;" data-val="493803014"><title>std::sys::backtrace::__rust_begin_short_backtrace::&lt;fn(), ()&gt; — 493,803,014 Ir (100.00%)</title><rect x="10.0" y="144" width="1179.5" height="17" rx="2" fill="hsl(27,86%,63%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="157" fill="#f8fafc" font-size="10.5">std::sys::backtrace::__rust_begin_short_backtrace::&lt;fn(), ()&gt;</text>
+</g>
+<g class="fg-frame" data-name="rust_harness::main" data-val="493803014"><title>rust_harness::main — 493,803,014 Ir (100.00%)</title><rect x="10.0" y="126" width="1179.5" height="17" rx="2" fill="hsl(35,93%,52%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="139" fill="#f8fafc" font-size="10.5">rust_harness::main</text>
+</g>
+<g class="fg-frame" data-name="rust_harness::run_one" data-val="493803014"><title>rust_harness::run_one — 493,803,014 Ir (100.00%)</title><rect x="10.0" y="108" width="1179.5" height="17" rx="2" fill="hsl(10,79%,48%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="121" fill="#f8fafc" font-size="10.5">rust_harness::run_one</text>
+</g>
+<g class="fg-frame" data-name="&lt;frame_pkg::mdl::MdlFile&gt;::from_bytes" data-val="1834166"><title>&lt;frame_pkg::mdl::MdlFile&gt;::from_bytes — 1,834,166 Ir (0.37%)</title><rect x="10.0" y="90" width="3.9" height="17" rx="2" fill="hsl(24,88%,47%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="frame_pkg::mdl::unpack_vertices" data-val="1834166"><title>frame_pkg::mdl::unpack_vertices — 1,834,166 Ir (0.37%)</title><rect x="10.0" y="72" width="3.9" height="17" rx="2" fill="hsl(37,85%,48%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="core::ptr::drop_glue::&lt;frame_pkg::error::PkgError&gt;" data-val="819640"><title>core::ptr::drop_glue::&lt;frame_pkg::error::PkgError&gt; — 819,640 Ir (0.17%)</title><rect x="10.0" y="54" width="1.5" height="17" rx="2" fill="hsl(31,73%,55%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="rust_harness::bench_puppet::{closure#0}" data-val="491968848"><title>rust_harness::bench_puppet::{closure#0} — 491,968,848 Ir (99.63%)</title><rect x="14.4" y="90" width="1175.1" height="17" rx="2" fill="hsl(29,78%,50%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="17.4" y="103" fill="#f8fafc" font-size="10.5">rust_harness::bench_puppet::{closure#0}</text>
+</g>
+<g class="fg-frame" data-name="&lt;frame_render::puppet::PuppetRig&gt;::ensure_world_pose" data-val="6048781"><title>&lt;frame_render::puppet::PuppetRig&gt;::ensure_world_pose — 6,048,781 Ir (1.22%)</title><rect x="14.4" y="72" width="14.0" height="17" rx="2" fill="hsl(23,81%,51%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="__sincosf_fma" data-val="682061"><title>__sincosf_fma — 682,061 Ir (0.14%)</title><rect x="14.4" y="54" width="1.1" height="17" rx="2" fill="hsl(43,85%,55%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="floorf" data-val="453327"><title>floorf — 453,327 Ir (0.09%)</title><rect x="16.0" y="54" width="0.6" height="17" rx="2" fill="hsl(12,75%,58%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="frame_render::puppet::compute_world_matrices_into::resolve" data-val="1458500"><title>frame_render::puppet::compute_world_matrices_into::resolve — 1,458,500 Ir (0.30%)</title><rect x="17.1" y="54" width="3.0" height="17" rx="2" fill="hsl(38,89%,54%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="__memset_avx2_unaligned_erms" data-val="1544500"><title>__memset_avx2_unaligned_erms — 1,544,500 Ir (0.31%)</title><rect x="28.8" y="72" width="3.2" height="17" rx="2" fill="hsl(29,92%,54%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<text x="14" y="290" fill="#64748b" font-size="10">Hover any bar for exact symbol &amp; instruction count (Valgrind Callgrind Ir).</text>
+</svg>

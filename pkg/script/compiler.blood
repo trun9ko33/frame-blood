@@ -1,0 +1,1091 @@
+/// Single-pass recursive-descent SceneScript parser and flat register bytecode compiler.
+namespace script
+
+priv struct LoopCtx {
+    break_patches: Vec<u32>
+    continue_patches: Vec<u32>
+    continue_target: u32
+}
+
+priv struct Compiler {
+    tokens: Vec<Token>
+    pos: u64
+    prog: Program
+    global_hashes: Vec<u64>
+    local_hashes: Vec<u64>
+    local_regs: Vec<u8>
+    local_scopes: Vec<u64>
+    next_reg: u8
+    max_reg: u8
+    in_global: bool
+    loop_stack: Vec<LoopCtx>
+    init_patches: Vec<u32>
+}
+
+priv fn c_peek(c: Compiler) -> Token {
+    if c.pos < c.tokens.len() {
+        c.tokens[c.pos]
+    } else {
+        Token { kind: TK_EOF, start: 0u32, len: 0u32, line: 1u32 }
+    }
+}
+
+priv fn c_advance(mut c: Compiler) -> Token {
+    let t = c_peek(c)
+    if c.pos < c.tokens.len() {
+        c.pos += 1u64
+    }
+    t
+}
+
+priv fn c_is_kw(src: [u8], c: Compiler, kw: str) -> bool {
+    let t = c_peek(c)
+    t.kind == TK_IDENT && bytes_eq_str(tok_bytes(src, t), kw)
+}
+
+priv fn c_eat_kw(src: [u8], mut c: Compiler, kw: str) -> bool {
+    if c_is_kw(src, c, kw) {
+        c.pos += 1u64
+        true
+    } else {
+        false
+    }
+}
+
+priv fn c_eat(mut c: Compiler, kind: u8) -> bool {
+    if c_peek(c).kind == kind {
+        c.pos += 1u64
+        true
+    } else {
+        false
+    }
+}
+
+priv fn c_expect(mut c: Compiler, kind: u8, code: u32) -> Token fails { Error } {
+    let t = c_peek(c)
+    if t.kind != kind {
+        fail .SyntaxError { line: t.line, code }
+    }
+    c.pos += 1u64
+    t
+}
+
+priv fn intern_str(mut prog: Program, raw: [u8]) -> u32 {
+    let h = core.fnv1a_64(raw)
+    let n = prog.str_spans.len()
+    for i in 0u64..n {
+        let sp = prog.str_spans[i]
+        if sp.hash == h && sp.len.to_u64() == raw.len() {
+            let s = sp.off.to_u64()
+            if bytes_eq(prog.str_pool.view_of()[s..s + sp.len.to_u64()], raw) {
+                return i.to_u32()
+            }
+        }
+    }
+    let off = prog.str_pool.len().to_u32()
+    prog.str_pool.push_bytes(raw)
+    prog.str_spans.push(StrSpan { off, len: raw.len().to_u32(), hash: h })
+    n.to_u32()
+}
+
+priv fn intern_const(mut prog: Program, v: f64) -> u32 {
+    let bits = std.f64.to_bits(v)
+    let n = prog.consts.len()
+    for i in 0u64..n {
+        if std.f64.to_bits(prog.consts[i]) == bits {
+            return i.to_u32()
+        }
+    }
+    prog.consts.push(v)
+    n.to_u32()
+}
+
+priv fn emit(mut c: Compiler, op: u8, dst: u8, a: u8, b: u8) -> u32 {
+    let idx = c.prog.code.len().to_u32()
+    c.prog.code.push(encode_op(op, dst, a, b))
+    idx
+}
+
+priv fn emit_imm(mut c: Compiler, op: u8, dst: u8, a: u8, b: u8, imm: u32) -> u32 {
+    let idx = c.prog.code.len().to_u32()
+    c.prog.code.push(encode_op(op, dst, a, b))
+    c.prog.code.push(imm)
+    idx
+}
+
+priv fn patch_imm(mut c: Compiler, ins_idx: u32, target: u32) {
+    c.prog.code[ins_idx.to_u64() + 1u64] = target
+}
+
+priv fn alloc_reg(mut c: Compiler) -> u8 fails { Error } {
+    if c.next_reg >= 250u8 {
+        fail .RegisterOverflow
+    }
+    let r = c.next_reg
+    c.next_reg += 1u8
+    if c.next_reg > c.max_reg {
+        c.max_reg = c.next_reg
+    }
+    r
+}
+
+priv fn global_find(c: Compiler, h: u64) -> Option<u32> {
+    for i in 0u64..c.global_hashes.len() {
+        if c.global_hashes[i] == h {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+priv fn global_declare(mut c: Compiler, h: u64) -> u32 {
+    match global_find(c, h) {
+        .Some(slot) => slot
+        .None => {
+            let slot = c.global_hashes.len().to_u32()
+            c.global_hashes.push(h)
+            c.prog.global_count = c.global_hashes.len().to_u32()
+            slot
+        }
+    }
+}
+
+priv fn local_find(c: Compiler, h: u64) -> Option<u8> {
+    let i = c.local_hashes.len()
+    while i > 0u64 {
+        i -= 1u64
+        if c.local_hashes[i] == h {
+            return .Some(c.local_regs[i])
+        }
+    }
+    .None
+}
+
+priv fn builtin_id(name: [u8]) -> Option<u32> {
+    if bytes_eq_str(name, "engine") { return .Some(BI_ENGINE) }
+    if bytes_eq_str(name, "Math") { return .Some(BI_MATH) }
+    if bytes_eq_str(name, "thisLayer") { return .Some(BI_THIS_LAYER) }
+    if bytes_eq_str(name, "thisScene") { return .Some(BI_THIS_SCENE) }
+    if bytes_eq_str(name, "thisObject") { return .Some(BI_THIS_OBJECT) }
+    if bytes_eq_str(name, "Intl") { return .Some(BI_INTL) }
+    if bytes_eq_str(name, "Date") { return .Some(BI_DATE_CTOR) }
+    if bytes_eq_str(name, "Vec2") { return .Some(BI_VEC2_CTOR) }
+    if bytes_eq_str(name, "Vec3") { return .Some(BI_VEC3_CTOR) }
+    if bytes_eq_str(name, "Vec4") { return .Some(BI_VEC4_CTOR) }
+    if bytes_eq_str(name, "WEMath") { return .Some(BI_WEMATH) }
+    if bytes_eq_str(name, "WEColor") { return .Some(BI_WECOLOR) }
+    if bytes_eq_str(name, "console") { return .Some(BI_CONSOLE) }
+    .None
+}
+
+priv fn parse_num_bytes(raw: [u8], line: u32) -> f64 fails { Error } {
+    if raw.len() >= 2u64 && raw[0] == '0' && (raw[1] == 'x' || raw[1] == 'X') {
+        let acc: u64 = 0u64
+        for i in 2u64..raw.len() {
+            let b = raw[i]
+            let d: u64 = if b >= '0' && b <= '9' {
+                (b - '0').to_u64()
+            } else if b >= 'a' && b <= 'f' {
+                (b - 'a').to_u64() + 10u64
+            } else {
+                (b - 'A').to_u64() + 10u64
+            }
+            acc = acc * 16u64 + d
+        }
+        return acc.to_f64()
+    }
+    try {
+        std.num.parse_f64_bytes(raw)?
+    } catch {
+        std.Malformed { .. } => fail .SyntaxError { line, code: 10u32 }
+    }
+}
+
+priv fn push_scope(mut c: Compiler) {
+    c.local_scopes.push(c.local_hashes.len())
+}
+
+priv fn pop_scope(mut c: Compiler) {
+    let last = c.local_scopes.len()
+    if last > 0u64 {
+        let mark = c.local_scopes[last - 1u64]
+        c.local_scopes.truncate(last - 1u64)
+        c.local_hashes.truncate(mark)
+        c.local_regs.truncate(mark)
+    }
+}
+
+priv fn compile_func_body(src: [u8], mut c: Compiler, params: Vec<u64>, is_expr_body: bool, name_idx: u32) -> u32 fails { Error } {
+    // Jump over function body when inline in enclosing stream
+    let skip_jmp = emit_imm(mut c, OP_JMP, 0u8, 0u8, 0u8, 0u32)
+    let code_start = c.prog.code.len().to_u32()
+
+    let saved_lh = std.mem.replace(mut c.local_hashes, [])
+    let saved_lr = std.mem.replace(mut c.local_regs, [])
+    let saved_ls = std.mem.replace(mut c.local_scopes, [])
+    let saved_nr = c.next_reg
+    let saved_mr = c.max_reg
+    let saved_ig = c.in_global
+
+    c.next_reg = 0u8
+    c.max_reg = 0u8
+    c.in_global = false
+
+    let pcount = params.len().to_u8()
+    for i in 0u64..params.len() {
+        let r = alloc_reg(mut c)?
+        c.local_hashes.push(params[i])
+        c.local_regs.push(r)
+    }
+
+    if is_expr_body {
+        let dst = alloc_reg(mut c)?
+        compile_assign(src, mut c, dst)?
+        let _ = emit(mut c, OP_RET, 0u8, dst, 0u8)
+    } else {
+        let _ = c_expect(mut c, TK_LBRACE, 20u32)?
+        push_scope(mut c)
+        while c_peek(c).kind != TK_RBRACE && c_peek(c).kind != TK_EOF {
+            compile_stmt(src, mut c)?
+        }
+        pop_scope(mut c)
+        let _ = c_expect(mut c, TK_RBRACE, 21u32)?
+        let ureg = alloc_reg(mut c)?
+        let _ = emit(mut c, OP_LOAD_UNDEF, ureg, 0u8, 0u8)
+        let _ = emit(mut c, OP_RET, 0u8, ureg, 0u8)
+    }
+
+    let code_end = c.prog.code.len().to_u32()
+    let fn_id = c.prog.funcs.len().to_u32()
+    c.prog.funcs.push(FuncDef {
+        code_start,
+        code_end,
+        param_count: pcount,
+        max_regs: c.max_reg,
+        name_idx,
+    })
+    patch_imm(mut c, skip_jmp, code_end)
+
+    c.local_hashes = saved_lh
+    c.local_regs = saved_lr
+    c.local_scopes = saved_ls
+    c.next_reg = saved_nr
+    c.max_reg = saved_mr
+    c.in_global = saved_ig
+    fn_id
+}
+
+priv fn is_arrow_ahead(c: Compiler) -> bool {
+    let t = c_peek(c)
+    if t.kind == TK_IDENT && c.pos + 1u64 < c.tokens.len() && c.tokens[c.pos + 1u64].kind == TK_ARROW {
+        return true
+    }
+    if t.kind == TK_LPAREN {
+        let p = c.pos + 1u64
+        let depth: u32 = 1u32
+        while p < c.tokens.len() {
+            let k = c.tokens[p].kind
+            if k == TK_LPAREN { depth += 1u32 }
+            else if k == TK_RPAREN {
+                depth -= 1u32
+                if depth == 0u32 {
+                    return p + 1u64 < c.tokens.len() && c.tokens[p + 1u64].kind == TK_ARROW
+                }
+            }
+            p += 1u64
+        }
+    }
+    false
+}
+
+priv fn compile_primary(src: [u8], mut c: Compiler, dst: u8) fails { Error } {
+    if is_arrow_ahead(c) {
+        let params: Vec<u64> = []
+        if c_peek(c).kind == TK_IDENT {
+            let pt = c_advance(mut c)
+            params.push(core.fnv1a_64(tok_bytes(src, pt)))
+        } else {
+            let _ = c_expect(mut c, TK_LPAREN, 30u32)?
+            while c_peek(c).kind != TK_RPAREN && c_peek(c).kind != TK_EOF {
+                let pt = c_expect(mut c, TK_IDENT, 31u32)?
+                params.push(core.fnv1a_64(tok_bytes(src, pt)))
+                let _ = c_eat(mut c, TK_COMMA)
+            }
+            let _ = c_expect(mut c, TK_RPAREN, 32u32)?
+        }
+        let _ = c_expect(mut c, TK_ARROW, 33u32)?
+        let is_expr = c_peek(c).kind != TK_LBRACE
+        let fn_id = compile_func_body(src, mut c, params, is_expr, 0u32)?
+        let _ = emit_imm(mut c, OP_LOAD_FN, dst, 0u8, 0u8, fn_id)
+        return
+    }
+
+    let t = c_peek(c)
+    if t.kind == TK_NUM {
+        c.pos += 1u64
+        let v = parse_num_bytes(tok_bytes(src, t), t.line)?
+        let ki = intern_const(mut c.prog, v)
+        let _ = emit_imm(mut c, OP_LOAD_K, dst, 0u8, 0u8, ki)
+        return
+    }
+    if t.kind == TK_STR || t.kind == TK_TMPL_FULL {
+        c.pos += 1u64
+        let si = intern_str(mut c.prog, tok_bytes(src, t))
+        let _ = emit_imm(mut c, OP_LOAD_STR, dst, 0u8, 0u8, si)
+        return
+    }
+    if t.kind == TK_TMPL_HEAD {
+        c.pos += 1u64
+        let si = intern_str(mut c.prog, tok_bytes(src, t))
+        let _ = emit_imm(mut c, OP_LOAD_STR, dst, 0u8, 0u8, si)
+        let saved_nr = c.next_reg
+        loop {
+            let expr_r = alloc_reg(mut c)?
+            compile_expr(src, mut c, expr_r)?
+            let _ = emit(mut c, OP_ADD, dst, dst, expr_r)
+            let next = c_peek(c)
+            if next.kind == TK_TMPL_MID {
+                c.pos += 1u64
+                if next.len > 0u32 {
+                    let mi = intern_str(mut c.prog, tok_bytes(src, next))
+                    let _ = emit_imm(mut c, OP_LOAD_STR, expr_r, 0u8, 0u8, mi)
+                    let _ = emit(mut c, OP_ADD, dst, dst, expr_r)
+                }
+            } else if next.kind == TK_TMPL_TAIL {
+                c.pos += 1u64
+                if next.len > 0u32 {
+                    let ti = intern_str(mut c.prog, tok_bytes(src, next))
+                    let _ = emit_imm(mut c, OP_LOAD_STR, expr_r, 0u8, 0u8, ti)
+                    let _ = emit(mut c, OP_ADD, dst, dst, expr_r)
+                }
+                break
+            } else {
+                fail .SyntaxError { line: next.line, code: 34u32 }
+            }
+        }
+        c.next_reg = saved_nr
+        return
+    }
+    if t.kind == TK_LPAREN {
+        c.pos += 1u64
+        compile_expr(src, mut c, dst)?
+        let _ = c_expect(mut c, TK_RPAREN, 35u32)?
+        return
+    }
+    if t.kind == TK_LBRACE {
+        c.pos += 1u64
+        let _ = emit(mut c, OP_NEW_OBJ, dst, 0u8, 0u8)
+        let saved_nr = c.next_reg
+        while c_peek(c).kind != TK_RBRACE && c_peek(c).kind != TK_EOF {
+            let kt = c_advance(mut c)
+            if kt.kind != TK_IDENT && kt.kind != TK_STR && kt.kind != TK_NUM {
+                fail .SyntaxError { line: kt.line, code: 36u32 }
+            }
+            let ki = intern_str(mut c.prog, tok_bytes(src, kt))
+            let _ = c_expect(mut c, TK_COLON, 37u32)?
+            let vr = alloc_reg(mut c)?
+            compile_assign(src, mut c, vr)?
+            let _ = emit_imm(mut c, OP_SET_PROP, dst, vr, 0u8, ki)
+            c.next_reg = saved_nr
+            if !c_eat(mut c, TK_COMMA) { break }
+        }
+        let _ = c_expect(mut c, TK_RBRACE, 38u32)?
+        return
+    }
+    if t.kind == TK_LBRACK {
+        c.pos += 1u64
+        let _ = emit(mut c, OP_NEW_ARR, dst, 0u8, 0u8)
+        let saved_nr = c.next_reg
+        let idx: f64 = 0.0
+        while c_peek(c).kind != TK_RBRACK && c_peek(c).kind != TK_EOF {
+            let ir = alloc_reg(mut c)?
+            let vr = alloc_reg(mut c)?
+            let ki = intern_const(mut c.prog, idx)
+            let _ = emit_imm(mut c, OP_LOAD_K, ir, 0u8, 0u8, ki)
+            compile_assign(src, mut c, vr)?
+            let _ = emit(mut c, OP_SET_INDEX, dst, ir, vr)
+            c.next_reg = saved_nr
+            idx += 1.0
+            if !c_eat(mut c, TK_COMMA) { break }
+        }
+        let _ = c_expect(mut c, TK_RBRACK, 39u32)?
+        return
+    }
+    if t.kind == TK_IDENT {
+        let name = tok_bytes(src, t)
+        if bytes_eq_str(name, "true") {
+            c.pos += 1u64
+            let _ = emit(mut c, OP_LOAD_BOOL, dst, 1u8, 0u8)
+            return
+        }
+        if bytes_eq_str(name, "false") {
+            c.pos += 1u64
+            let _ = emit(mut c, OP_LOAD_BOOL, dst, 0u8, 0u8)
+            return
+        }
+        if bytes_eq_str(name, "null") {
+            c.pos += 1u64
+            let _ = emit(mut c, OP_LOAD_NULL, dst, 0u8, 0u8)
+            return
+        }
+        if bytes_eq_str(name, "undefined") {
+            c.pos += 1u64
+            let _ = emit(mut c, OP_LOAD_UNDEF, dst, 0u8, 0u8)
+            return
+        }
+        if bytes_eq_str(name, "function") {
+            c.pos += 1u64
+            let name_idx: u32 = 0u32
+            if c_peek(c).kind == TK_IDENT {
+                let nt = c_advance(mut c)
+                name_idx = intern_str(mut c.prog, tok_bytes(src, nt))
+            }
+            let params: Vec<u64> = []
+            let _ = c_expect(mut c, TK_LPAREN, 40u32)?
+            while c_peek(c).kind != TK_RPAREN && c_peek(c).kind != TK_EOF {
+                let pt = c_expect(mut c, TK_IDENT, 41u32)?
+                params.push(core.fnv1a_64(tok_bytes(src, pt)))
+                let _ = c_eat(mut c, TK_COMMA)
+            }
+            let _ = c_expect(mut c, TK_RPAREN, 42u32)?
+            let fn_id = compile_func_body(src, mut c, params, false, name_idx)?
+            let _ = emit_imm(mut c, OP_LOAD_FN, dst, 0u8, 0u8, fn_id)
+            return
+        }
+        if bytes_eq_str(name, "new") {
+            c.pos += 1u64
+            let saved_nr = c.next_reg
+            let ctor_r = alloc_reg(mut c)?
+            // Parse dotted constructor path e.g. `Intl.DateTimeFormat` or `Vec3` or `Date`
+            let ct = c_expect(mut c, TK_IDENT, 43u32)?
+            let cname = tok_bytes(src, ct)
+            match builtin_id(cname) {
+                .Some(bid) => { let _ = emit(mut c, OP_GET_BUILTIN, ctor_r, bid.to_u8(), 0u8) }
+                .None => {
+                    let h = core.fnv1a_64(cname)
+                    match local_find(c, h) {
+                        .Some(r) => { let _ = emit(mut c, OP_MOV, ctor_r, r, 0u8) }
+                        .None => {
+                            let gs = global_declare(mut c, h)
+                            let _ = emit_imm(mut c, OP_GET_GLOBAL, ctor_r, 0u8, 0u8, gs)
+                        }
+                    }
+                }
+            }
+            while c_eat(mut c, TK_DOT) {
+                let ft = c_expect(mut c, TK_IDENT, 44u32)?
+                let fi = intern_str(mut c.prog, tok_bytes(src, ft))
+                let _ = emit_imm(mut c, OP_GET_PROP, ctor_r, ctor_r, 0u8, fi)
+            }
+            let arg_base = c.next_reg
+            let argc: u32 = 0u32
+            if c_eat(mut c, TK_LPAREN) {
+                while c_peek(c).kind != TK_RPAREN && c_peek(c).kind != TK_EOF {
+                    let ar = alloc_reg(mut c)?
+                    compile_assign(src, mut c, ar)?
+                    argc += 1u32
+                    if !c_eat(mut c, TK_COMMA) { break }
+                }
+                let _ = c_expect(mut c, TK_RPAREN, 45u32)?
+            }
+            let _ = emit_imm(mut c, OP_NEW, dst, ctor_r, arg_base, argc)
+            c.next_reg = saved_nr
+            return
+        }
+
+        // Ordinary identifier lookup
+        c.pos += 1u64
+        let h = core.fnv1a_64(name)
+        match local_find(c, h) {
+            .Some(lr) => {
+                if lr != dst { let _ = emit(mut c, OP_MOV, dst, lr, 0u8) }
+            }
+            .None => {
+                match global_find(c, h) {
+                    .Some(gs) => {
+                        let _ = emit_imm(mut c, OP_GET_GLOBAL, dst, 0u8, 0u8, gs)
+                    }
+                    .None => {
+                        match builtin_id(name) {
+                            .Some(bid) => { let _ = emit(mut c, OP_GET_BUILTIN, dst, bid.to_u8(), 0u8) }
+                            .None => {
+                                let gs = global_declare(mut c, h)
+                                let _ = emit_imm(mut c, OP_GET_GLOBAL, dst, 0u8, 0u8, gs)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
+    fail .SyntaxError { line: t.line, code: 46u32 }
+}
+
+priv fn compile_postfix(src: [u8], mut c: Compiler, dst: u8) fails { Error } {
+    // Track simple local/global target before postfix `++`/`--`
+    let saved_pos = c.pos
+    let first = c_peek(c)
+    let is_simple_ident = first.kind == TK_IDENT && !is_arrow_ahead(c)
+    let ident_hash: u64 = if is_simple_ident { core.fnv1a_64(tok_bytes(src, first)) } else { 0u64 }
+    let _ = saved_pos
+
+    compile_primary(src, mut c, dst)?
+    loop {
+        let k = c_peek(c).kind
+        if k == TK_DOT {
+            c.pos += 1u64
+            let ft = c_expect(mut c, TK_IDENT, 50u32)?
+            let fi = intern_str(mut c.prog, tok_bytes(src, ft))
+            if c_eat(mut c, TK_LPAREN) {
+                let saved_nr = c.next_reg
+                let obj_r = dst
+                // Save obj_r if dst overlaps arg_base (always keep obj_r below arg_base)
+                let arg_base = c.next_reg
+                let argc: u32 = 0u32
+                while c_peek(c).kind != TK_RPAREN && c_peek(c).kind != TK_EOF {
+                    let ar = alloc_reg(mut c)?
+                    compile_assign(src, mut c, ar)?
+                    argc += 1u32
+                    if !c_eat(mut c, TK_COMMA) { break }
+                }
+                let _ = c_expect(mut c, TK_RPAREN, 51u32)?
+                let packed = (argc << 24) | (fi & 0x00FF_FFFFu32)
+                let _ = emit_imm(mut c, OP_CALL_METHOD, dst, obj_r, arg_base, packed)
+                c.next_reg = saved_nr
+            } else {
+                let _ = emit_imm(mut c, OP_GET_PROP, dst, dst, 0u8, fi)
+            }
+            is_simple_ident = false
+        } else if k == TK_LBRACK {
+            c.pos += 1u64
+            let saved_nr = c.next_reg
+            let ir = alloc_reg(mut c)?
+            compile_expr(src, mut c, ir)?
+            let _ = c_expect(mut c, TK_RBRACK, 52u32)?
+            let _ = emit(mut c, OP_GET_INDEX, dst, dst, ir)
+            c.next_reg = saved_nr
+            is_simple_ident = false
+        } else if k == TK_LPAREN {
+            c.pos += 1u64
+            let saved_nr = c.next_reg
+            let arg_base = c.next_reg
+            let argc: u32 = 0u32
+            while c_peek(c).kind != TK_RPAREN && c_peek(c).kind != TK_EOF {
+                let ar = alloc_reg(mut c)?
+                compile_assign(src, mut c, ar)?
+                argc += 1u32
+                if !c_eat(mut c, TK_COMMA) { break }
+            }
+            let _ = c_expect(mut c, TK_RPAREN, 53u32)?
+            let _ = emit_imm(mut c, OP_CALL, dst, dst, arg_base, argc)
+            c.next_reg = saved_nr
+            is_simple_ident = false
+        } else if (k == TK_PLUSPLUS || k == TK_MINUSMINUS) && is_simple_ident {
+            c.pos += 1u64
+            let op = if k == TK_PLUSPLUS { OP_INC_NUM } else { OP_DEC_NUM }
+            match local_find(c, ident_hash) {
+                .Some(lr) => {
+                    let _ = emit(mut c, OP_MOV, dst, lr, 0u8)
+                    let _ = emit(mut c, op, lr, 0u8, 0u8)
+                }
+                .None => {
+                    let gs = global_declare(mut c, ident_hash)
+                    let saved_nr = c.next_reg
+                    let tr = alloc_reg(mut c)?
+                    let _ = emit_imm(mut c, OP_GET_GLOBAL, dst, 0u8, 0u8, gs)
+                    let _ = emit(mut c, OP_MOV, tr, dst, 0u8)
+                    let _ = emit(mut c, op, tr, 0u8, 0u8)
+                    let _ = emit_imm(mut c, OP_SET_GLOBAL, 0u8, tr, 0u8, gs)
+                    c.next_reg = saved_nr
+                }
+            }
+            is_simple_ident = false
+        } else {
+            break
+        }
+    }
+}
+
+priv fn compile_unary(src: [u8], mut c: Compiler, dst: u8) fails { Error } {
+    let k = c_peek(c).kind
+    if k == TK_MINUS {
+        c.pos += 1u64
+        compile_unary(src, mut c, dst)?
+        let _ = emit(mut c, OP_NEG, dst, dst, 0u8)
+        return
+    }
+    if k == TK_PLUS {
+        c.pos += 1u64
+        compile_unary(src, mut c, dst)?
+        return
+    }
+    if k == TK_BANG {
+        c.pos += 1u64
+        compile_unary(src, mut c, dst)?
+        let _ = emit(mut c, OP_NOT, dst, dst, 0u8)
+        return
+    }
+    if k == TK_BITNOT {
+        c.pos += 1u64
+        compile_unary(src, mut c, dst)?
+        let _ = emit(mut c, OP_BITNOT, dst, dst, 0u8)
+        return
+    }
+    if k == TK_PLUSPLUS || k == TK_MINUSMINUS {
+        c.pos += 1u64
+        let nt = c_expect(mut c, TK_IDENT, 55u32)?
+        let h = core.fnv1a_64(tok_bytes(src, nt))
+        let op = if k == TK_PLUSPLUS { OP_INC_NUM } else { OP_DEC_NUM }
+        match local_find(c, h) {
+            .Some(lr) => {
+                let _ = emit(mut c, op, lr, 0u8, 0u8)
+                let _ = emit(mut c, OP_MOV, dst, lr, 0u8)
+            }
+            .None => {
+                let gs = global_declare(mut c, h)
+                let _ = emit_imm(mut c, OP_GET_GLOBAL, dst, 0u8, 0u8, gs)
+                let _ = emit(mut c, op, dst, 0u8, 0u8)
+                let _ = emit_imm(mut c, OP_SET_GLOBAL, 0u8, dst, 0u8, gs)
+            }
+        }
+        return
+    }
+    compile_postfix(src, mut c, dst)?
+}
+
+priv fn compile_bin_rhs(src: [u8], mut c: Compiler, dst: u8, min_prec: u8) fails { Error } {
+    let saved_nr = c.next_reg
+    loop {
+        let k = c_peek(c).kind
+        let (prec, op): (u8, u8) = match k {
+            40u8 => (1u8, 0u8)       // TK_OR
+            39u8 => (2u8, 0u8)       // TK_AND
+            43u8 => (3u8, OP_BITOR)  // TK_BITOR
+            44u8 => (4u8, OP_BITXOR) // TK_BITXOR
+            42u8 => (5u8, OP_BITAND) // TK_BITAND
+            33u8 => (6u8, OP_EQ)     // TK_EQ
+            34u8 => (6u8, OP_NE)     // TK_NE
+            35u8 => (7u8, OP_LT)     // TK_LT
+            36u8 => (7u8, OP_LE)     // TK_LE
+            37u8 => (7u8, OP_GT)     // TK_GT
+            38u8 => (7u8, OP_GE)     // TK_GE
+            46u8 => (8u8, OP_SHL)    // TK_SHL
+            47u8 => (8u8, OP_SHR)    // TK_SHR
+            48u8 => (8u8, OP_USHR)   // TK_USHR
+            26u8 => (9u8, OP_ADD)    // TK_PLUS
+            27u8 => (9u8, OP_SUB)    // TK_MINUS
+            28u8 => (10u8, OP_MUL)   // TK_STAR
+            29u8 => (10u8, OP_DIV)   // TK_SLASH
+            30u8 => (10u8, OP_MOD)   // TK_PERCENT
+            _ => (0u8, 0u8)
+        }
+        if prec == 0u8 || prec < min_prec {
+            break
+        }
+        c.pos += 1u64
+        if k == TK_OR {
+            let jmp_done = emit_imm(mut c, OP_JMP_IF_TRUE, 0u8, dst, 0u8, 0u32)
+            compile_unary(src, mut c, dst)?
+            compile_bin_rhs(src, mut c, dst, prec + 1u8)?
+            patch_imm(mut c, jmp_done, c.prog.code.len().to_u32())
+        } else if k == TK_AND {
+            let jmp_done = emit_imm(mut c, OP_JMP_IF_FALSE, 0u8, dst, 0u8, 0u32)
+            compile_unary(src, mut c, dst)?
+            compile_bin_rhs(src, mut c, dst, prec + 1u8)?
+            patch_imm(mut c, jmp_done, c.prog.code.len().to_u32())
+        } else {
+            let rhs = alloc_reg(mut c)?
+            compile_unary(src, mut c, rhs)?
+            compile_bin_rhs(src, mut c, rhs, prec + 1u8)?
+            let _ = emit(mut c, op, dst, dst, rhs)
+            c.next_reg = saved_nr
+        }
+    }
+}
+
+priv fn compile_ternary(src: [u8], mut c: Compiler, dst: u8) fails { Error } {
+    compile_unary(src, mut c, dst)?
+    compile_bin_rhs(src, mut c, dst, 1u8)?
+    if c_eat(mut c, TK_QUEST) {
+        let jmp_else = emit_imm(mut c, OP_JMP_IF_FALSE, 0u8, dst, 0u8, 0u32)
+        compile_assign(src, mut c, dst)?
+        let jmp_end = emit_imm(mut c, OP_JMP, 0u8, 0u8, 0u8, 0u32)
+        let _ = c_expect(mut c, TK_COLON, 60u32)?
+        patch_imm(mut c, jmp_else, c.prog.code.len().to_u32())
+        compile_assign(src, mut c, dst)?
+        patch_imm(mut c, jmp_end, c.prog.code.len().to_u32())
+    }
+}
+
+priv fn compound_op(k: u8) -> Option<u8> {
+    match k {
+        21u8 => .Some(OP_ADD)
+        22u8 => .Some(OP_SUB)
+        23u8 => .Some(OP_MUL)
+        24u8 => .Some(OP_DIV)
+        25u8 => .Some(OP_MOD)
+        _ => .None
+    }
+}
+
+priv fn compile_assign(src: [u8], mut c: Compiler, dst: u8) fails { Error } {
+    // Fast pattern: ident (= | += | -= | *= | /= | %=) expr
+    if c_peek(c).kind == TK_IDENT && c.pos + 1u64 < c.tokens.len() && !is_arrow_ahead(c) {
+        let nk = c.tokens[c.pos + 1u64].kind
+        if nk == TK_ASSIGN || nk == TK_ADD_ASSIGN || nk == TK_SUB_ASSIGN || nk == TK_MUL_ASSIGN || nk == TK_DIV_ASSIGN || nk == TK_MOD_ASSIGN {
+            let nt = c_advance(mut c)
+            let _ = c_advance(mut c)
+            let h = core.fnv1a_64(tok_bytes(src, nt))
+            let cop = compound_op(nk)
+            match cop {
+                .None => {
+                    compile_assign(src, mut c, dst)?
+                }
+                .Some(op) => {
+                    let saved_nr = c.next_reg
+                    let rhs = alloc_reg(mut c)?
+                    compile_assign(src, mut c, rhs)?
+                    match local_find(c, h) {
+                        .Some(lr) => {
+                            let _ = emit(mut c, op, dst, lr, rhs)
+                        }
+                        .None => {
+                            let gs = global_declare(mut c, h)
+                            let _ = emit_imm(mut c, OP_GET_GLOBAL, dst, 0u8, 0u8, gs)
+                            let _ = emit(mut c, op, dst, dst, rhs)
+                        }
+                    }
+                    c.next_reg = saved_nr
+                }
+            }
+            match local_find(c, h) {
+                .Some(lr) => { if lr != dst { let _ = emit(mut c, OP_MOV, lr, dst, 0u8) } }
+                .None => {
+                    let gs = global_declare(mut c, h)
+                    let _ = emit_imm(mut c, OP_SET_GLOBAL, 0u8, dst, 0u8, gs)
+                }
+            }
+            return
+        }
+        // Property assignment: `obj.prop = expr` or `obj.prop += expr`
+        if nk == TK_DOT && c.pos + 3u64 < c.tokens.len() && c.tokens[c.pos + 2u64].kind == TK_IDENT {
+            let ak = c.tokens[c.pos + 3u64].kind
+            if ak == TK_ASSIGN || ak == TK_ADD_ASSIGN || ak == TK_SUB_ASSIGN || ak == TK_MUL_ASSIGN || ak == TK_DIV_ASSIGN || ak == TK_MOD_ASSIGN {
+                let obj_t = c_advance(mut c)
+                let _ = c_advance(mut c)
+                let prop_t = c_advance(mut c)
+                let _ = c_advance(mut c)
+                let saved_nr = c.next_reg
+                let obj_r = alloc_reg(mut c)?
+                let h = core.fnv1a_64(tok_bytes(src, obj_t))
+                match local_find(c, h) {
+                    .Some(lr) => { let _ = emit(mut c, OP_MOV, obj_r, lr, 0u8) }
+                    .None => {
+                        match builtin_id(tok_bytes(src, obj_t)) {
+                            .Some(bid) => { let _ = emit(mut c, OP_GET_BUILTIN, obj_r, bid.to_u8(), 0u8) }
+                            .None => {
+                                let gs = global_declare(mut c, h)
+                                let _ = emit_imm(mut c, OP_GET_GLOBAL, obj_r, 0u8, 0u8, gs)
+                            }
+                        }
+                    }
+                }
+                let pi = intern_str(mut c.prog, tok_bytes(src, prop_t))
+                match compound_op(ak) {
+                    .None => compile_assign(src, mut c, dst)?
+                    .Some(op) => {
+                        let rhs = alloc_reg(mut c)?
+                        compile_assign(src, mut c, rhs)?
+                        let _ = emit_imm(mut c, OP_GET_PROP, dst, obj_r, 0u8, pi)
+                        let _ = emit(mut c, op, dst, dst, rhs)
+                    }
+                }
+                let _ = emit_imm(mut c, OP_SET_PROP, obj_r, dst, 0u8, pi)
+                c.next_reg = saved_nr
+                return
+            }
+        }
+    }
+    compile_ternary(src, mut c, dst)?
+}
+
+priv fn compile_expr(src: [u8], mut c: Compiler, dst: u8) fails { Error } {
+    compile_assign(src, mut c, dst)?
+    while c_eat(mut c, TK_COMMA) {
+        compile_assign(src, mut c, dst)?
+    }
+}
+
+priv fn compile_var_decl(src: [u8], mut c: Compiler) fails { Error } {
+    let saved_nr = c.next_reg
+    loop {
+        let nt = c_expect(mut c, TK_IDENT, 70u32)?
+        let h = core.fnv1a_64(tok_bytes(src, nt))
+        if c.in_global {
+            let gs = global_declare(mut c, h)
+            let vr = alloc_reg(mut c)?
+            if c_eat(mut c, TK_ASSIGN) {
+                compile_assign(src, mut c, vr)?
+            } else {
+                let _ = emit(mut c, OP_LOAD_UNDEF, vr, 0u8, 0u8)
+            }
+            let _ = emit_imm(mut c, OP_SET_GLOBAL, 0u8, vr, 0u8, gs)
+            c.next_reg = saved_nr
+        } else {
+            let lr = alloc_reg(mut c)?
+            c.local_hashes.push(h)
+            c.local_regs.push(lr)
+            if c_eat(mut c, TK_ASSIGN) {
+                compile_assign(src, mut c, lr)?
+            } else {
+                let _ = emit(mut c, OP_LOAD_UNDEF, lr, 0u8, 0u8)
+            }
+        }
+        if !c_eat(mut c, TK_COMMA) { break }
+    }
+}
+
+priv fn compile_stmt(src: [u8], mut c: Compiler) fails { Error } {
+    if c_eat(mut c, TK_SEMI) { return }
+    if c_peek(c).kind == TK_LBRACE {
+        let _ = c_advance(mut c)
+        push_scope(mut c)
+        while c_peek(c).kind != TK_RBRACE && c_peek(c).kind != TK_EOF {
+            compile_stmt(src, mut c)?
+        }
+        pop_scope(mut c)
+        let _ = c_expect(mut c, TK_RBRACE, 71u32)?
+        return
+    }
+    if c_eat_kw(src, mut c, "import") {
+        while c_peek(c).kind != TK_SEMI && c_peek(c).kind != TK_EOF {
+            c.pos += 1u64
+        }
+        let _ = c_eat(mut c, TK_SEMI)
+        return
+    }
+    let is_export = c_eat_kw(src, mut c, "export")
+    if is_export {
+        let _ = c_eat_kw(src, mut c, "default")
+    }
+    if c_eat_kw(src, mut c, "let") || c_eat_kw(src, mut c, "const") || c_eat_kw(src, mut c, "var") {
+        compile_var_decl(src, mut c)?
+        let _ = c_eat(mut c, TK_SEMI)
+        return
+    }
+    if c_eat_kw(src, mut c, "function") {
+        let nt = c_expect(mut c, TK_IDENT, 72u32)?
+        let nbytes = tok_bytes(src, nt)
+        let h = core.fnv1a_64(nbytes)
+        let is_update = bytes_eq_str(nbytes, "update")
+        let name_idx = intern_str(mut c.prog, tok_bytes(src, nt))
+        let params: Vec<u64> = []
+        let _ = c_expect(mut c, TK_LPAREN, 73u32)?
+        while c_peek(c).kind != TK_RPAREN && c_peek(c).kind != TK_EOF {
+            let pt = c_expect(mut c, TK_IDENT, 74u32)?
+            params.push(core.fnv1a_64(tok_bytes(src, pt)))
+            let _ = c_eat(mut c, TK_COMMA)
+        }
+        let _ = c_expect(mut c, TK_RPAREN, 75u32)?
+        let fn_id = compile_func_body(src, mut c, params, false, name_idx)?
+        if is_update && (is_export || !c.prog.has_update) {
+            c.prog.update_fn = fn_id
+            c.prog.has_update = true
+        }
+        if c.in_global {
+            let gs = global_declare(mut c, h)
+            let saved_nr = c.next_reg
+            let tr = alloc_reg(mut c)?
+            let _ = emit_imm(mut c, OP_LOAD_FN, tr, 0u8, 0u8, fn_id)
+            let _ = emit_imm(mut c, OP_SET_GLOBAL, 0u8, tr, 0u8, gs)
+            c.next_reg = saved_nr
+        } else {
+            let lr = alloc_reg(mut c)?
+            c.local_hashes.push(h)
+            c.local_regs.push(lr)
+            let _ = emit_imm(mut c, OP_LOAD_FN, lr, 0u8, 0u8, fn_id)
+        }
+        return
+    }
+    if c_eat_kw(src, mut c, "return") {
+        let saved_nr = c.next_reg
+        let rv = alloc_reg(mut c)?
+        if c_peek(c).kind == TK_SEMI || c_peek(c).kind == TK_RBRACE {
+            let _ = emit(mut c, OP_LOAD_UNDEF, rv, 0u8, 0u8)
+        } else {
+            compile_expr(src, mut c, rv)?
+        }
+        let _ = emit(mut c, OP_RET, 0u8, rv, 0u8)
+        let _ = c_eat(mut c, TK_SEMI)
+        c.next_reg = saved_nr
+        return
+    }
+    if c_eat_kw(src, mut c, "if") {
+        let saved_nr = c.next_reg
+        let _ = c_expect(mut c, TK_LPAREN, 76u32)?
+        let cr = alloc_reg(mut c)?
+        compile_expr(src, mut c, cr)?
+        let _ = c_expect(mut c, TK_RPAREN, 77u32)?
+        let jmp_else = emit_imm(mut c, OP_JMP_IF_FALSE, 0u8, cr, 0u8, 0u32)
+        c.next_reg = saved_nr
+        compile_stmt(src, mut c)?
+        if c_eat_kw(src, mut c, "else") {
+            let jmp_end = emit_imm(mut c, OP_JMP, 0u8, 0u8, 0u8, 0u32)
+            patch_imm(mut c, jmp_else, c.prog.code.len().to_u32())
+            compile_stmt(src, mut c)?
+            patch_imm(mut c, jmp_end, c.prog.code.len().to_u32())
+        } else {
+            patch_imm(mut c, jmp_else, c.prog.code.len().to_u32())
+        }
+        return
+    }
+    if c_eat_kw(src, mut c, "while") {
+        let saved_nr = c.next_reg
+        let loop_start = c.prog.code.len().to_u32()
+        let _ = c_expect(mut c, TK_LPAREN, 78u32)?
+        let cr = alloc_reg(mut c)?
+        compile_expr(src, mut c, cr)?
+        let _ = c_expect(mut c, TK_RPAREN, 79u32)?
+        let jmp_exit = emit_imm(mut c, OP_JMP_IF_FALSE, 0u8, cr, 0u8, 0u32)
+        c.next_reg = saved_nr
+        c.loop_stack.push(LoopCtx { break_patches: [], continue_patches: [], continue_target: loop_start })
+        compile_stmt(src, mut c)?
+        let _ = emit_imm(mut c, OP_JMP, 0u8, 0u8, 0u8, loop_start)
+        let exit_pc = c.prog.code.len().to_u32()
+        patch_imm(mut c, jmp_exit, exit_pc)
+        let lctx = try { c.loop_stack.pop()? } catch { std.NotFound { .. } => fail .CompileError { line: 0u32, code: 1u32 } }
+        for bp in lctx.break_patches { patch_imm(mut c, bp, exit_pc) }
+        for cp in lctx.continue_patches { patch_imm(mut c, cp, loop_start) }
+        return
+    }
+    if c_eat_kw(src, mut c, "for") {
+        let saved_nr = c.next_reg
+        push_scope(mut c)
+        let _ = c_expect(mut c, TK_LPAREN, 80u32)?
+        if !c_eat(mut c, TK_SEMI) {
+            if c_eat_kw(src, mut c, "let") || c_eat_kw(src, mut c, "const") || c_eat_kw(src, mut c, "var") {
+                compile_var_decl(src, mut c)?
+            } else {
+                let tr = alloc_reg(mut c)?
+                compile_expr(src, mut c, tr)?
+                c.next_reg = saved_nr
+            }
+            let _ = c_expect(mut c, TK_SEMI, 81u32)?
+        }
+        let cond_pc = c.prog.code.len().to_u32()
+        let jmp_exit: Option<u32> = .None
+        if !c_eat(mut c, TK_SEMI) {
+            let cr = alloc_reg(mut c)?
+            compile_expr(src, mut c, cr)?
+            jmp_exit = .Some(emit_imm(mut c, OP_JMP_IF_FALSE, 0u8, cr, 0u8, 0u32))
+            let _ = c_expect(mut c, TK_SEMI, 82u32)?
+        }
+        // Jump over step expression on first iteration
+        let jmp_body = emit_imm(mut c, OP_JMP, 0u8, 0u8, 0u8, 0u32)
+        let step_pc = c.prog.code.len().to_u32()
+        if !c_eat(mut c, TK_RPAREN) {
+            let sr = alloc_reg(mut c)?
+            compile_expr(src, mut c, sr)?
+            let _ = c_expect(mut c, TK_RPAREN, 83u32)?
+        }
+        let _ = emit_imm(mut c, OP_JMP, 0u8, 0u8, 0u8, cond_pc)
+        let body_pc = c.prog.code.len().to_u32()
+        patch_imm(mut c, jmp_body, body_pc)
+        c.loop_stack.push(LoopCtx { break_patches: [], continue_patches: [], continue_target: step_pc })
+        compile_stmt(src, mut c)?
+        let _ = emit_imm(mut c, OP_JMP, 0u8, 0u8, 0u8, step_pc)
+        let exit_pc = c.prog.code.len().to_u32()
+        match jmp_exit {
+            .Some(je) => patch_imm(mut c, je, exit_pc)
+            .None => {}
+        }
+        let lctx = try { c.loop_stack.pop()? } catch { std.NotFound { .. } => fail .CompileError { line: 0u32, code: 2u32 } }
+        for bp in lctx.break_patches { patch_imm(mut c, bp, exit_pc) }
+        for cp in lctx.continue_patches { patch_imm(mut c, cp, step_pc) }
+        pop_scope(mut c)
+        c.next_reg = saved_nr
+        return
+    }
+    if c_eat_kw(src, mut c, "break") {
+        let _ = c_eat(mut c, TK_SEMI)
+        if c.loop_stack.len() == 0u64 { fail .SyntaxError { line: c_peek(c).line, code: 84u32 } }
+        let jp = emit_imm(mut c, OP_JMP, 0u8, 0u8, 0u8, 0u32)
+        let last = c.loop_stack.len() - 1u64
+        c.loop_stack[last].break_patches.push(jp)
+        return
+    }
+    if c_eat_kw(src, mut c, "continue") {
+        let _ = c_eat(mut c, TK_SEMI)
+        if c.loop_stack.len() == 0u64 { fail .SyntaxError { line: c_peek(c).line, code: 85u32 } }
+        let jp = emit_imm(mut c, OP_JMP, 0u8, 0u8, 0u8, 0u32)
+        let last = c.loop_stack.len() - 1u64
+        c.loop_stack[last].continue_patches.push(jp)
+        return
+    }
+
+    let saved_nr = c.next_reg
+    let dst = alloc_reg(mut c)?
+    compile_expr(src, mut c, dst)?
+    let _ = c_eat(mut c, TK_SEMI)
+    c.next_reg = saved_nr
+}
+
+/// Compiles Wallpaper Engine SceneScript JS source into a compact flat-bytecode `Program`.
+pub fn compile(source: [u8]) -> Program fails { Error } {
+    let tokens = tokenize(source)?
+    let prog = Program {
+        code: Vec.with_capacity<u32>(256u64),
+        consts: Vec.with_capacity<f64>(32u64),
+        str_pool: std.bytes.Bytes.with_capacity(256u64),
+        str_spans: Vec.with_capacity<StrSpan>(32u64),
+        funcs: Vec.with_capacity<FuncDef>(8u64),
+        global_count: 0u32,
+        init_fn: 0u32,
+        update_fn: 0u32,
+        has_update: false,
+        uses_audio: false,
+    }
+    // Reserve func slot 0 for module-level `init_fn`.
+    prog.funcs.push(FuncDef { code_start: 0u32, code_end: 0u32, param_count: 0u8, max_regs: 0u8, name_idx: 0u32 })
+
+    // Quick audio API scan for host optimization hint
+    for i in 0u64..tokens.len() {
+        if tokens[i].kind == TK_IDENT {
+            let w = tok_bytes(source, tokens[i])
+            if bytes_eq_str(w, "registerAudioBuffers") {
+                prog.uses_audio = true
+            }
+        }
+    }
+
+    let c = Compiler {
+        tokens,
+        pos: 0u64,
+        prog,
+        global_hashes: Vec.with_capacity<u64>(16u64),
+        local_hashes: [],
+        local_regs: [],
+        local_scopes: [],
+        next_reg: 0u8,
+        max_reg: 0u8,
+        in_global: true,
+        loop_stack: [],
+        init_patches: [],
+    }
+    while c_peek(c).kind != TK_EOF {
+        compile_stmt(source, mut c)?
+    }
+    let ureg = alloc_reg(mut c)?
+    let _ = emit(mut c, OP_LOAD_UNDEF, ureg, 0u8, 0u8)
+    let _ = emit(mut c, OP_RET, 0u8, ureg, 0u8)
+    let init_end = c.prog.code.len().to_u32()
+    c.prog.funcs[0] = FuncDef {
+        code_start: 0u32,
+        code_end: init_end,
+        param_count: 0u8,
+        max_regs: c.max_reg,
+        name_idx: 0u32,
+    }
+    c.prog
+}

@@ -1,0 +1,34 @@
+/// Windows-only Blood `extern service` FFI bindings for `pkg/render/c/d3d12_renderer.c`.
+/// Excluded from Linux `render` batch so `blood check`, `blood lint`, and `blood test` on Linux
+/// never link Windows Direct3D/DXGI libraries.
+namespace render_win
+
+@repr(C)
+@derive(Copy)
+pub struct FbD3D12Config {
+    pub hwnd: u64 = 0u64
+    pub width: u32 = 1920u32
+    pub height: u32 = 1080u32
+    pub presentation: u32 = 0u32       // 0 = FLIP_DISCARD, 1 = BLT_DISCARD (--presentation blt)
+    pub use_dcomp: u8 = 1u8
+    pub prefer_high_perf: u8 = 0u8     // 0 = MINIMUM_POWER (iGPU), 1 = dGPU override
+    pub prefer_warp: u8 = 0u8
+    pub enable_debug: u8 = 0u8
+    pub ring_slot_bytes: u32 = 0u32
+    pub pso_cache_data: u64 = 0u64
+    pub pso_cache_size: u64 = 0u64
+}
+
+pub extern service WinD3D12 {
+    fn create(@ptr cfg: [u8]) -> u64 = "fb_d3d12_create";
+    fn destroy(handle: u64) = "fb_d3d12_destroy";
+    fn resize(handle: u64, width: u32, height: u32) -> bool = "fb_d3d12_resize";
+    fn configure_shadow_atlas(handle: u64, shadow_light_count: u32) -> bool = "fb_d3d12_configure_shadow_atlas";
+    fn configure_ssao(handle: u64, enabled: bool) -> bool = "fb_d3d12_configure_ssao";
+    fn open_shared_video_texture(handle: u64, slot: u32, nt_handle: u64) -> bool = "fb_d3d12_open_shared_video_texture";
+    fn release_shared_video_texture(handle: u64, slot: u32) = "fb_d3d12_release_shared_video_texture";
+    fn begin_clear_present(handle: u64, r: f32, g: f32, b: f32, a: f32) -> bool = "fb_d3d12_begin_clear_present";
+    fn pause_and_trim(handle: u64) = "fb_d3d12_pause_and_trim";
+    fn resume_rebuild(handle: u64) -> bool = "fb_d3d12_resume_rebuild";
+    fn wait_idle(handle: u64) = "fb_d3d12_wait_idle";
+}

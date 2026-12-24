@@ -1,0 +1,39 @@
+/// Windows-only `extern` declarations mirroring `pkg/audio/c/wasapi_smtc.h`.
+/// Isolated under `pkg/audio/win/` so Linux builds never link Windows libraries.
+namespace audio
+
+/// Raw ABI bridge for Windows WASAPI loopback capture, shared-mode mixer, and SMTC polling.
+/// Implemented in `pkg/audio/c/wasapi_smtc.c` and linked only on `x86_64-pc-windows-msvc`.
+pub enum WinAudioStatus {
+    Ok
+    InvalidArg
+    ComInit
+    NoDevice
+    DeviceInvalidated
+    Format
+    Init
+    Unsupported
+    OutOfMemory
+}
+
+pub fn win_audio_status_from_i32(code: i32) -> WinAudioStatus {
+    if code == 0i32 {
+        .Ok
+    } else if code == -1i32 {
+        .InvalidArg
+    } else if code == -2i32 {
+        .ComInit
+    } else if code == -3i32 {
+        .NoDevice
+    } else if code == -4i32 {
+        .DeviceInvalidated
+    } else if code == -5i32 {
+        .Format
+    } else if code == -6i32 {
+        .Init
+    } else if code == -7i32 {
+        .Unsupported
+    } else {
+        .OutOfMemory
+    }
+}

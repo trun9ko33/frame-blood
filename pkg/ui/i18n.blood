@@ -1,0 +1,563 @@
+/// Compiled zero-allocation 5-language i18n string table (`en`, `tr`, `es`, `ar` RTL, `zh-CN`).
+/// Replaces runtime JSON catalog parsing (`HashMap<String, String>`) with O(1) static dispatch.
+namespace ui
+
+/// Supported UI localization languages.
+@derive(Eq, Copy)
+pub enum Lang {
+    En
+    Tr
+    Es
+    Ar
+    ZhCn
+}
+
+/// Returns the BCP-47 language code for `lang`.
+pub fn Lang.code(lang: Lang) -> str {
+    match lang {
+        .En => "en"
+        .Tr => "tr"
+        .Es => "es"
+        .Ar => "ar"
+        .ZhCn => "zh-CN"
+    }
+}
+
+/// Parses a BCP-47 language code (`en`, `tr`, `es`, `ar`, `zh-CN`), defaulting to English.
+pub fn Lang.from_code(code: str) -> Lang {
+    match code {
+        "tr" => .Tr
+        "es" => .Es
+        "ar" => .Ar
+        "zh-CN" => .ZhCn
+        "zh-cn" => .ZhCn
+        "zh" => .ZhCn
+        _ => .En
+    }
+}
+
+/// Returns `true` for right-to-left languages (Arabic).
+@inline
+pub fn Lang.is_rtl(lang: Lang) -> bool {
+    match lang {
+        .Ar => true
+        _ => false
+    }
+}
+
+/// Strongly typed UI string identifier covering all screens, tray, inspector, and wizard text.
+@derive(Eq, Copy)
+pub enum TextKey {
+    AppTitle
+    NavLibrary
+    NavDiscover
+    NavNowPlaying
+    NavDisplays
+    NavSettings
+    NavInspector
+    NavSetup
+    TabInstalled
+    TabFavorites
+    SearchPlaceholder
+    BtnApply
+    BtnStop
+    BtnPause
+    BtnResume
+    BtnMute
+    BtnUnmute
+    BtnNext
+    BtnNextPlaylist
+    BtnReload
+    BtnHide
+    BtnUnhide
+    BtnRemove
+    BtnDelete
+    BtnTryDesktop
+    BtnKeep
+    BtnCancel
+    BtnSave
+    BtnReset
+    BtnBack
+    BtnContinue
+    BtnFinish
+    TrayOpen
+    TrayExit
+    InspColorTone
+    InspBrightness
+    InspContrast
+    InspSaturation
+    InspHue
+    InspGamma
+    InspFlip
+    InspSpeed
+    InspAlignment
+    InspVolume
+    SetLanguage
+    SetTargetFps
+    SetPauseFullscreen
+    SetPauseMaximized
+    SetPauseBatterySaver
+    SetPauseLockScreen
+    SetMuteOtherAudio
+    SetCloseToTray
+    SetAutostart
+    SetSyncStatic
+    SetSyncLockScreen
+    DispPerDisplay
+    DispClone
+    DispSpan
+    SrcWallhaven
+    SrcNasa
+    SrcWikimedia
+    SrcMotionBgs
+    SrcWallsflow
+    SrcWorkshop
+    WizWelcome
+    WizSteamTitle
+    WizAutostartTitle
+    WizReadyTitle
+    StatusRunning
+    StatusPaused
+    StatusStopped
+}
+
+/// Zero-allocation O(1) localized text lookup across `en`, `tr`, `es`, `ar`, and `zh-CN`.
+pub fn tr(lang: Lang, key: TextKey) -> str {
+    match lang {
+        .En => tr_en(key)
+        .Tr => tr_tr(key)
+        .Es => tr_es(key)
+        .Ar => tr_ar(key)
+        .ZhCn => tr_zh_cn(key)
+    }
+}
+
+/// String-key adapter compatible with legacy `frame-rust` i18n keys, falling back to English.
+pub fn tr_key(lang: Lang, key: str) -> str {
+    let .Some(tk) = parse_text_key(key) else { return key.clone() }
+    tr(lang, tk)
+}
+
+priv fn parse_text_key(key: str) -> Option<TextKey> {
+    match key {
+        "app.title" => .Some(.AppTitle)
+        "nav.library" => .Some(.NavLibrary)
+        "nav.discover" => .Some(.NavDiscover)
+        "nav.music" => .Some(.NavNowPlaying)
+        "nav.displays" => .Some(.NavDisplays)
+        "nav.settings" => .Some(.NavSettings)
+        "nav.inspector" => .Some(.NavInspector)
+        "nav.setup" => .Some(.NavSetup)
+        "library.installed" => .Some(.TabInstalled)
+        "library.favorites" => .Some(.TabFavorites)
+        "library.search" => .Some(.SearchPlaceholder)
+        "tray.open" => .Some(.TrayOpen)
+        "tray.pause" => .Some(.BtnPause)
+        "tray.resume" => .Some(.BtnResume)
+        "tray.mute" => .Some(.BtnMute)
+        "tray.unmute" => .Some(.BtnUnmute)
+        "tray.next" => .Some(.BtnNext)
+        "tray.nextPlaylist" => .Some(.BtnNextPlaylist)
+        "tray.reload" => .Some(.BtnReload)
+        "tray.exit" => .Some(.TrayExit)
+        "action.apply" => .Some(.BtnApply)
+        "action.stop" => .Some(.BtnStop)
+        "action.hide" => .Some(.BtnHide)
+        "action.remove" => .Some(.BtnRemove)
+        "action.delete" => .Some(.BtnDelete)
+        "action.try" => .Some(.BtnTryDesktop)
+        "inspector.brightness" => .Some(.InspBrightness)
+        "inspector.contrast" => .Some(.InspContrast)
+        "inspector.saturation" => .Some(.InspSaturation)
+        "inspector.hue" => .Some(.InspHue)
+        "inspector.gamma" => .Some(.InspGamma)
+        "inspector.flip" => .Some(.InspFlip)
+        "inspector.speed" => .Some(.InspSpeed)
+        "inspector.alignment" => .Some(.InspAlignment)
+        "inspector.volume" => .Some(.InspVolume)
+        "settings.language" => .Some(.SetLanguage)
+        "settings.closeToTray" => .Some(.SetCloseToTray)
+        "settings.autostart" => .Some(.SetAutostart)
+        _ => .None
+    }
+}
+
+priv fn tr_en(key: TextKey) -> str {
+    match key {
+        .AppTitle => "frame-blood"
+        .NavLibrary => "Library"
+        .NavDiscover => "Discover"
+        .NavNowPlaying => "Now Playing"
+        .NavDisplays => "Displays"
+        .NavSettings => "Settings"
+        .NavInspector => "Inspector"
+        .NavSetup => "Setup Wizard"
+        .TabInstalled => "Installed"
+        .TabFavorites => "Favorites"
+        .SearchPlaceholder => "Search or paste Steam Workshop URL..."
+        .BtnApply => "Apply"
+        .BtnStop => "Stop"
+        .BtnPause => "Pause"
+        .BtnResume => "Resume"
+        .BtnMute => "Mute"
+        .BtnUnmute => "Unmute"
+        .BtnNext => "Next Wallpaper"
+        .BtnNextPlaylist => "Next Playlist"
+        .BtnReload => "Reload"
+        .BtnHide => "Hide"
+        .BtnUnhide => "Unhide"
+        .BtnRemove => "Remove"
+        .BtnDelete => "Delete"
+        .BtnTryDesktop => "Try on Desktop"
+        .BtnKeep => "Keep"
+        .BtnCancel => "Cancel"
+        .BtnSave => "Save"
+        .BtnReset => "Reset"
+        .BtnBack => "Back"
+        .BtnContinue => "Continue"
+        .BtnFinish => "Finish"
+        .TrayOpen => "Open frame-blood"
+        .TrayExit => "Exit"
+        .InspColorTone => "Color & Tone"
+        .InspBrightness => "Brightness"
+        .InspContrast => "Contrast"
+        .InspSaturation => "Saturation"
+        .InspHue => "Hue"
+        .InspGamma => "Gamma"
+        .InspFlip => "Flip"
+        .InspSpeed => "Speed"
+        .InspAlignment => "Alignment"
+        .InspVolume => "Volume"
+        .SetLanguage => "Language"
+        .SetTargetFps => "Target FPS"
+        .SetPauseFullscreen => "Pause on Fullscreen"
+        .SetPauseMaximized => "Pause on Maximized"
+        .SetPauseBatterySaver => "Pause on Battery Saver"
+        .SetPauseLockScreen => "Pause on Lock Screen"
+        .SetMuteOtherAudio => "Mute on Other Audio"
+        .SetCloseToTray => "Close to Tray"
+        .SetAutostart => "Start with Windows"
+        .SetSyncStatic => "Sync Static Wallpaper"
+        .SetSyncLockScreen => "Sync Lock Screen"
+        .DispPerDisplay => "Per Display"
+        .DispClone => "Clone"
+        .DispSpan => "Span"
+        .SrcWallhaven => "Wallhaven"
+        .SrcNasa => "NASA Live Loops"
+        .SrcWikimedia => "Wikimedia Commons"
+        .SrcMotionBgs => "MotionBGs"
+        .SrcWallsflow => "Wallsflow"
+        .SrcWorkshop => "Steam Workshop"
+        .WizWelcome => "Welcome to frame-blood"
+        .WizSteamTitle => "Steam Library"
+        .WizAutostartTitle => "Startup & Tray"
+        .WizReadyTitle => "Ready to Launch"
+        .StatusRunning => "Running"
+        .StatusPaused => "Paused"
+        .StatusStopped => "Stopped"
+    }
+}
+
+priv fn tr_tr(key: TextKey) -> str {
+    match key {
+        .AppTitle => "frame-blood"
+        .NavLibrary => "Kütüphane"
+        .NavDiscover => "Keşfet"
+        .NavNowPlaying => "Şimdi Çalıyor"
+        .NavDisplays => "Ekranlar"
+        .NavSettings => "Ayarlar"
+        .NavInspector => "Denetçi"
+        .NavSetup => "Kurulum Sihirbazı"
+        .TabInstalled => "Yüklü"
+        .TabFavorites => "Favoriler"
+        .SearchPlaceholder => "Ara veya Steam Atölye URL yapıştır..."
+        .BtnApply => "Uygula"
+        .BtnStop => "Durdur"
+        .BtnPause => "Duraklat"
+        .BtnResume => "Devam Et"
+        .BtnMute => "Sesi Kapat"
+        .BtnUnmute => "Sesi Aç"
+        .BtnNext => "Sonraki Duvar Kağıdı"
+        .BtnNextPlaylist => "Sonraki Liste"
+        .BtnReload => "Yeniden Yükle"
+        .BtnHide => "Gizle"
+        .BtnUnhide => "Göster"
+        .BtnRemove => "Kaldır"
+        .BtnDelete => "Sil"
+        .BtnTryDesktop => "Masaüstünde Dene"
+        .BtnKeep => "Kalsın"
+        .BtnCancel => "İptal"
+        .BtnSave => "Kaydet"
+        .BtnReset => "Sıfırla"
+        .BtnBack => "Geri"
+        .BtnContinue => "Devam"
+        .BtnFinish => "Bitir"
+        .TrayOpen => "frame-blood'ı Aç"
+        .TrayExit => "Çıkış"
+        .InspColorTone => "Renk ve Ton"
+        .InspBrightness => "Parlaklık"
+        .InspContrast => "Kontrast"
+        .InspSaturation => "Doygunluk"
+        .InspHue => "Ton"
+        .InspGamma => "Gama"
+        .InspFlip => "Çevir"
+        .InspSpeed => "Hız"
+        .InspAlignment => "Hizalama"
+        .InspVolume => "Ses"
+        .SetLanguage => "Dil"
+        .SetTargetFps => "Hedef FPS"
+        .SetPauseFullscreen => "Tam Ekranda Duraklat"
+        .SetPauseMaximized => "Büyütülmüşte Duraklat"
+        .SetPauseBatterySaver => "Pil Tasarrufunda Duraklat"
+        .SetPauseLockScreen => "Kilit Ekranında Duraklat"
+        .SetMuteOtherAudio => "Diğer Seste Sustur"
+        .SetCloseToTray => "Tepsiye Küçült"
+        .SetAutostart => "Windows ile Başlat"
+        .SetSyncStatic => "Sabit Duvar Kağıdını Eşitle"
+        .SetSyncLockScreen => "Kilit Ekranını Eşitle"
+        .DispPerDisplay => "Ekran Başına"
+        .DispClone => "Klonla"
+        .DispSpan => "Genişlet"
+        .SrcWallhaven => "Wallhaven"
+        .SrcNasa => "NASA Canlı Döngü"
+        .SrcWikimedia => "Wikimedia Commons"
+        .SrcMotionBgs => "MotionBGs"
+        .SrcWallsflow => "Wallsflow"
+        .SrcWorkshop => "Steam Atölye"
+        .WizWelcome => "frame-blood'a Hoş Geldiniz"
+        .WizSteamTitle => "Steam Kütüphanesi"
+        .WizAutostartTitle => "Başlangıç ve Tepsi"
+        .WizReadyTitle => "Başlamaya Hazır"
+        .StatusRunning => "Çalışıyor"
+        .StatusPaused => "Duraklatıldı"
+        .StatusStopped => "Durduruldu"
+    }
+}
+
+priv fn tr_es(key: TextKey) -> str {
+    match key {
+        .AppTitle => "frame-blood"
+        .NavLibrary => "Biblioteca"
+        .NavDiscover => "Explorar"
+        .NavNowPlaying => "En reproducción"
+        .NavDisplays => "Pantallas"
+        .NavSettings => "Ajustes"
+        .NavInspector => "Inspector"
+        .NavSetup => "Asistente"
+        .TabInstalled => "Instalados"
+        .TabFavorites => "Favoritos"
+        .SearchPlaceholder => "Buscar o pegar URL de Steam Workshop..."
+        .BtnApply => "Aplicar"
+        .BtnStop => "Detener"
+        .BtnPause => "Pausar"
+        .BtnResume => "Reanudar"
+        .BtnMute => "Silenciar"
+        .BtnUnmute => "Activar sonido"
+        .BtnNext => "Siguiente fondo"
+        .BtnNextPlaylist => "Siguiente lista"
+        .BtnReload => "Recargar"
+        .BtnHide => "Ocultar"
+        .BtnUnhide => "Mostrar"
+        .BtnRemove => "Quitar"
+        .BtnDelete => "Eliminar"
+        .BtnTryDesktop => "Probar en escritorio"
+        .BtnKeep => "Mantener"
+        .BtnCancel => "Cancelar"
+        .BtnSave => "Guardar"
+        .BtnReset => "Restablecer"
+        .BtnBack => "Atrás"
+        .BtnContinue => "Continuar"
+        .BtnFinish => "Finalizar"
+        .TrayOpen => "Abrir frame-blood"
+        .TrayExit => "Salir"
+        .InspColorTone => "Color y tono"
+        .InspBrightness => "Brillo"
+        .InspContrast => "Contraste"
+        .InspSaturation => "Saturación"
+        .InspHue => "Matiz"
+        .InspGamma => "Gamma"
+        .InspFlip => "Voltear"
+        .InspSpeed => "Velocidad"
+        .InspAlignment => "Alineación"
+        .InspVolume => "Volumen"
+        .SetLanguage => "Idioma"
+        .SetTargetFps => "FPS objetivo"
+        .SetPauseFullscreen => "Pausar en pantalla completa"
+        .SetPauseMaximized => "Pausar si hay maximizada"
+        .SetPauseBatterySaver => "Pausar en ahorro de batería"
+        .SetPauseLockScreen => "Pausar en bloqueo"
+        .SetMuteOtherAudio => "Silenciar con otro audio"
+        .SetCloseToTray => "Cerrar a la bandeja"
+        .SetAutostart => "Iniciar con Windows"
+        .SetSyncStatic => "Sincronizar fondo estático"
+        .SetSyncLockScreen => "Sincronizar pantalla de bloqueo"
+        .DispPerDisplay => "Por pantalla"
+        .DispClone => "Clonar"
+        .DispSpan => "Expandir"
+        .SrcWallhaven => "Wallhaven"
+        .SrcNasa => "NASA en vivo"
+        .SrcWikimedia => "Wikimedia Commons"
+        .SrcMotionBgs => "MotionBGs"
+        .SrcWallsflow => "Wallsflow"
+        .SrcWorkshop => "Steam Workshop"
+        .WizWelcome => "Bienvenido a frame-blood"
+        .WizSteamTitle => "Biblioteca de Steam"
+        .WizAutostartTitle => "Inicio y bandeja"
+        .WizReadyTitle => "Listo para empezar"
+        .StatusRunning => "Activo"
+        .StatusPaused => "En pausa"
+        .StatusStopped => "Detenido"
+    }
+}
+
+priv fn tr_ar(key: TextKey) -> str {
+    match key {
+        .AppTitle => "frame-blood"
+        .NavLibrary => "المكتبة"
+        .NavDiscover => "استكشاف"
+        .NavNowPlaying => "قيد التشغيل الآن"
+        .NavDisplays => "الشاشات"
+        .NavSettings => "الإعدادات"
+        .NavInspector => "المفتش"
+        .NavSetup => "معالج الإعداد"
+        .TabInstalled => "المثبتة"
+        .TabFavorites => "المفضلة"
+        .SearchPlaceholder => "ابحث أو الصق رابط Steam Workshop..."
+        .BtnApply => "تطبيق"
+        .BtnStop => "إيقاف"
+        .BtnPause => "إيقاف مؤقت"
+        .BtnResume => "استئناف"
+        .BtnMute => "كتم الصوت"
+        .BtnUnmute => "إلغاء الكتم"
+        .BtnNext => "الخلفية التالية"
+        .BtnNextPlaylist => "القائمة التالية"
+        .BtnReload => "إعادة التحميل"
+        .BtnHide => "إخفاء"
+        .BtnUnhide => "إظهار"
+        .BtnRemove => "إزالة"
+        .BtnDelete => "حذف"
+        .BtnTryDesktop => "تجربة على سطح المكتب"
+        .BtnKeep => "الاحتفاظ"
+        .BtnCancel => "إلغاء"
+        .BtnSave => "حفظ"
+        .BtnReset => "إعادة ضبط"
+        .BtnBack => "رجوع"
+        .BtnContinue => "متابعة"
+        .BtnFinish => "إنهاء"
+        .TrayOpen => "فتح frame-blood"
+        .TrayExit => "خروج"
+        .InspColorTone => "اللون والنغمة"
+        .InspBrightness => "السطوع"
+        .InspContrast => "التباين"
+        .InspSaturation => "التشبع"
+        .InspHue => "تدرج اللون"
+        .InspGamma => "جاما"
+        .InspFlip => "قلب"
+        .InspSpeed => "السرعة"
+        .InspAlignment => "المحاذاة"
+        .InspVolume => "مستوى الصوت"
+        .SetLanguage => "اللغة"
+        .SetTargetFps => "الإطارات المستهدفة"
+        .SetPauseFullscreen => "إيقاف عند ملء الشاشة"
+        .SetPauseMaximized => "إيقاف عند التكبير"
+        .SetPauseBatterySaver => "إيقاف عند توفير الطاقة"
+        .SetPauseLockScreen => "إيقاف عند القفل"
+        .SetMuteOtherAudio => "كتم عند تشغيل صوت آخر"
+        .SetCloseToTray => "إغلاق إلى شريط المهام"
+        .SetAutostart => "تشغيل مع Windows"
+        .SetSyncStatic => "مزامنة الخلفية الثابتة"
+        .SetSyncLockScreen => "مزامنة شاشة القفل"
+        .DispPerDisplay => "لكل شاشة"
+        .DispClone => "نسخ"
+        .DispSpan => "تمديد"
+        .SrcWallhaven => "Wallhaven"
+        .SrcNasa => "NASA"
+        .SrcWikimedia => "ويكيميديا كومنز"
+        .SrcMotionBgs => "MotionBGs"
+        .SrcWallsflow => "Wallsflow"
+        .SrcWorkshop => "Steam Workshop"
+        .WizWelcome => "مرحبا بك في frame-blood"
+        .WizSteamTitle => "مكتبة Steam"
+        .WizAutostartTitle => "بدء التشغيل"
+        .WizReadyTitle => "جاهز للبدء"
+        .StatusRunning => "يعمل"
+        .StatusPaused => "متوقف مؤقتا"
+        .StatusStopped => "متوقف"
+    }
+}
+
+priv fn tr_zh_cn(key: TextKey) -> str {
+    match key {
+        .AppTitle => "frame-blood"
+        .NavLibrary => "壁纸库"
+        .NavDiscover => "发现"
+        .NavNowPlaying => "正在播放"
+        .NavDisplays => "显示器"
+        .NavSettings => "设置"
+        .NavInspector => "检查器"
+        .NavSetup => "设置向导"
+        .TabInstalled => "已安装"
+        .TabFavorites => "收藏"
+        .SearchPlaceholder => "搜索或粘贴 Steam 创意工坊链接..."
+        .BtnApply => "应用"
+        .BtnStop => "停止"
+        .BtnPause => "暂停"
+        .BtnResume => "继续"
+        .BtnMute => "静音"
+        .BtnUnmute => "取消静音"
+        .BtnNext => "下一张壁纸"
+        .BtnNextPlaylist => "下一个列表"
+        .BtnReload => "重新加载"
+        .BtnHide => "隐藏"
+        .BtnUnhide => "取消隐藏"
+        .BtnRemove => "移除"
+        .BtnDelete => "删除"
+        .BtnTryDesktop => "在桌面试用"
+        .BtnKeep => "保留"
+        .BtnCancel => "取消"
+        .BtnSave => "保存"
+        .BtnReset => "重置"
+        .BtnBack => "上一步"
+        .BtnContinue => "下一步"
+        .BtnFinish => "完成"
+        .TrayOpen => "打开 frame-blood"
+        .TrayExit => "退出"
+        .InspColorTone => "色彩与色调"
+        .InspBrightness => "亮度"
+        .InspContrast => "对比度"
+        .InspSaturation => "饱和度"
+        .InspHue => "色相"
+        .InspGamma => "伽马"
+        .InspFlip => "翻转"
+        .InspSpeed => "速度"
+        .InspAlignment => "对齐"
+        .InspVolume => "音量"
+        .SetLanguage => "语言"
+        .SetTargetFps => "目标帧率"
+        .SetPauseFullscreen => "全屏时暂停"
+        .SetPauseMaximized => "最大化时暂停"
+        .SetPauseBatterySaver => "节电模式暂停"
+        .SetPauseLockScreen => "锁屏时暂停"
+        .SetMuteOtherAudio => "其他音频播放时静音"
+        .SetCloseToTray => "关闭到托盘"
+        .SetAutostart => "随 Windows 启动"
+        .SetSyncStatic => "同步静态壁纸"
+        .SetSyncLockScreen => "同步锁屏"
+        .DispPerDisplay => "每屏独立"
+        .DispClone => "克隆"
+        .DispSpan => "跨屏"
+        .SrcWallhaven => "Wallhaven"
+        .SrcNasa => "NASA 动态循环"
+        .SrcWikimedia => "维基共享资源"
+        .SrcMotionBgs => "MotionBGs"
+        .SrcWallsflow => "Wallsflow"
+        .SrcWorkshop => "Steam 创意工坊"
+        .WizWelcome => "欢迎使用 frame-blood"
+        .WizSteamTitle => "Steam 库"
+        .WizAutostartTitle => "启动与托盘"
+        .WizReadyTitle => "准备就绪"
+        .StatusRunning => "运行中"
+        .StatusPaused => "已暂停"
+        .StatusStopped => "已停止"
+    }
+}

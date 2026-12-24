@@ -1,0 +1,648 @@
+/// Zero-allocation 2D/3D/4D math using `simd<f32, 4>` for `Vec4`, `Quat`, and column-major `Mat4`.
+/// Right-handed basis (`+X` right, `+Y` up, `-Z` forward), OpenGL/WGSL/MDL column-major matrices.
+namespace core
+
+pub const PI: f32 = 3.141592653589793
+pub const TAU: f32 = 6.283185307179586
+pub const HALF_PI: f32 = 1.5707963267948966
+pub const INV_TAU: f32 = 0.15915494309189535
+pub const DEG_TO_RAD: f32 = 0.017453292519943295
+pub const RAD_TO_DEG: f32 = 57.29577951308232
+pub const EPSILON: f32 = 1e-6
+
+@inline
+pub fn abs_f32(x: f32) -> f32 { std.f32.abs(x) }
+
+@inline
+pub fn sqrt_f32(x: f32) -> f32 { std.f32.sqrt(x) }
+
+@inline
+pub fn floor_f32(x: f32) -> f32 { std.f32.floor(x) }
+
+@inline
+pub fn ceil_f32(x: f32) -> f32 { std.f32.ceil(x) }
+
+@inline
+pub fn min_f32(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+
+@inline
+pub fn max_f32(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+@inline
+pub fn clamp(x: f32, lo: f32, hi: f32) -> f32 {
+    min_f32(max_f32(x, lo), hi)
+}
+
+@inline
+pub fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    min_f32(max_f32(x, lo), hi)
+}
+
+@inline
+pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+@inline
+pub fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+@inline
+pub fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let denom = edge1 - edge0
+    if abs_f32(denom) < EPSILON { return if x < edge0 { 0.0 } else { 1.0 } }
+    let t = clamp_f32((x - edge0) / denom, 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+@inline
+pub fn rem_euclid_f32(x: f32, m: f32) -> f32 {
+    if m == 0.0 { return 0.0 }
+    let r = x - floor_f32(x / m) * m
+    if r < 0.0 { r + abs_f32(m) } else { r }
+}
+
+/// Range-reduced `sin(x)` using a degree-9 minimax odd polynomial (~1e-7 accuracy on `[-PI, PI]`).
+pub fn sin_f32(x: f32) -> f32 {
+    let k = floor_f32(x * INV_TAU + 0.5)
+    let r = x - k * TAU
+    // Fold into [-HALF_PI, HALF_PI]
+    let y = if r > HALF_PI {
+        PI - r
+    } else if r < -HALF_PI {
+        -PI - r
+    } else {
+        r
+    }
+    let y2 = y * y
+    let p = ((((2.601903e-6 * y2 - 1.9807418e-4) * y2 + 8.3330255e-3) * y2 - 1.6666657e-1) * y2) + 1.0
+    y * p
+}
+
+/// Range-reduced `cos(x)` (`sin(x + HALF_PI)`).
+@inline
+pub fn cos_f32(x: f32) -> f32 {
+    sin_f32(x + HALF_PI)
+}
+
+/// `tan(x)` = `sin(x) / cos(x)` (guarded against exact zero denominator).
+@inline
+pub fn tan_f32(x: f32) -> f32 {
+    let c = cos_f32(x)
+    if abs_f32(c) < 1e-12 { return 0.0 }
+    sin_f32(x) / c
+}
+
+/// Approximate `atan(z)` for `|z| <= 1` (error < 3e-7).
+priv fn atan_unit_f32(z: f32) -> f32 {
+    let z2 = z * z
+    let p = ((((-0.013480470 * z2 + 0.057477314) * z2 - 0.121239071) * z2 + 0.195635925) * z2 - 0.332994597) * z2 + 0.999995630
+    z * p
+}
+
+/// `atan2(y, x)` in radians in `[-PI, PI]`.
+pub fn atan2_f32(y: f32, x: f32) -> f32 {
+    if x == 0.0 {
+        if y > 0.0 { return HALF_PI }
+        if y < 0.0 { return -HALF_PI }
+        return 0.0
+    }
+    let ax = abs_f32(x)
+    let ay = abs_f32(y)
+    let raw = if ay <= ax {
+        atan_unit_f32(y / x)
+    } else if y > 0.0 {
+        HALF_PI - atan_unit_f32(x / y)
+    } else {
+        -HALF_PI - atan_unit_f32(x / y)
+    }
+    if x < 0.0 {
+        if ay <= ax {
+            if y >= 0.0 { raw + PI } else { raw - PI }
+        } else {
+            raw
+        }
+    } else {
+        raw
+    }
+}
+
+/// `acos(x)` in radians in `[0, PI]` (clamps input to `[-1, 1]`).
+pub fn acos_f32(x: f32) -> f32 {
+    let c = clamp_f32(x, -1.0, 1.0)
+    let s = sqrt_f32(max_f32(0.0, 1.0 - c * c))
+    atan2_f32(s, c)
+}
+
+/// `asin(x)` in radians in `[-HALF_PI, HALF_PI]` (clamps input to `[-1, 1]`).
+pub fn asin_f32(x: f32) -> f32 {
+    let c = clamp_f32(x, -1.0, 1.0)
+    let d = sqrt_f32(max_f32(0.0, 1.0 - c * c))
+    atan2_f32(c, d)
+}
+
+// --- Vec2 ---
+
+@repr(C)
+@derive(Eq, Copy)
+pub struct Vec2 {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
+
+pub const Vec2.ZERO: Vec2 = Vec2 { x: 0.0, y: 0.0 }
+pub const Vec2.ONE: Vec2 = Vec2 { x: 1.0, y: 1.0 }
+
+@inline pub fn Vec2.new(x: f32, y: f32) -> Vec2 { Vec2 { x, y } }
+@inline pub fn Vec2.add(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x + b.x, y: a.y + b.y } }
+@inline pub fn Vec2.sub(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x - b.x, y: a.y - b.y } }
+@inline pub fn Vec2.mul_scalar(v: Vec2, s: f32) -> Vec2 { Vec2 { x: v.x * s, y: v.y * s } }
+@inline pub fn Vec2.dot(a: Vec2, b: Vec2) -> f32 { a.x * b.x + a.y * b.y }
+@inline pub fn Vec2.length_sq(v: Vec2) -> f32 { v.x * v.x + v.y * v.y }
+@inline pub fn Vec2.length(v: Vec2) -> f32 { sqrt_f32(v.x * v.x + v.y * v.y) }
+
+@inline
+pub fn Vec2.normalize(v: Vec2) -> Vec2 {
+    let len = v.length()
+    if len <= EPSILON { return Vec2.ZERO }
+    let inv = 1.0 / len
+    Vec2 { x: v.x * inv, y: v.y * inv }
+}
+
+@inline
+pub fn Vec2.lerp(a: Vec2, b: Vec2, t: f32) -> Vec2 {
+    Vec2 { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t }
+}
+
+@inline pub fn dot2(a: Vec2, b: Vec2) -> f32 { a.dot(b) }
+@inline pub fn normalize2(v: Vec2) -> Vec2 { v.normalize() }
+@inline pub fn lerp2(a: Vec2, b: Vec2, t: f32) -> Vec2 { a.lerp(b, t) }
+
+// --- Vec3 ---
+
+@repr(C)
+@derive(Eq, Copy)
+pub struct Vec3 {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub z: f32 = 0.0
+}
+
+pub const Vec3.ZERO: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+pub const Vec3.ONE: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+pub const Vec3.X: Vec3 = Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+pub const Vec3.Y: Vec3 = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+pub const Vec3.Z: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+
+@inline pub fn Vec3.new(x: f32, y: f32, z: f32) -> Vec3 { Vec3 { x, y, z } }
+@inline pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+@inline pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+@inline pub fn Vec3.mul_scalar(v: Vec3, s: f32) -> Vec3 { Vec3 { x: v.x * s, y: v.y * s, z: v.z * s } }
+@inline pub fn Vec3.mul_comp(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z } }
+@inline pub fn Vec3.dot(a: Vec3, b: Vec3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+@inline pub fn Vec3.length_sq(v: Vec3) -> f32 { v.x * v.x + v.y * v.y + v.z * v.z }
+@inline pub fn Vec3.length(v: Vec3) -> f32 { sqrt_f32(v.x * v.x + v.y * v.y + v.z * v.z) }
+
+@inline
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+@inline
+pub fn Vec3.normalize(v: Vec3) -> Vec3 {
+    let len = v.length()
+    if len <= EPSILON { return Vec3.ZERO }
+    let inv = 1.0 / len
+    Vec3 { x: v.x * inv, y: v.y * inv, z: v.z * inv }
+}
+
+@inline
+pub fn Vec3.lerp(a: Vec3, b: Vec3, t: f32) -> Vec3 {
+    Vec3 {
+        x: a.x + (b.x - a.x) * t,
+        y: a.y + (b.y - a.y) * t,
+        z: a.z + (b.z - a.z) * t,
+    }
+}
+
+@inline pub fn dot(a: Vec3, b: Vec3) -> f32 { a.dot(b) }
+@inline pub fn cross(a: Vec3, b: Vec3) -> Vec3 { a.cross(b) }
+@inline pub fn normalize(v: Vec3) -> Vec3 { v.normalize() }
+@inline pub fn lerp3(a: Vec3, b: Vec3, t: f32) -> Vec3 { a.lerp(b, t) }
+
+// --- Vec4 (SIMD f32x4 backed operations) ---
+
+@repr(C)
+@derive(Eq, Copy)
+pub struct Vec4 {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub z: f32 = 0.0
+    pub w: f32 = 0.0
+}
+
+pub const Vec4.ZERO: Vec4 = Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+
+@inline pub fn Vec4.new(x: f32, y: f32, z: f32, w: f32) -> Vec4 { Vec4 { x, y, z, w } }
+
+@inline
+pub fn Vec4.to_simd(v: Vec4) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([v.x, v.y, v.z, v.w])
+}
+
+@inline
+pub fn Vec4.from_simd(s: simd<f32, 4>) -> Vec4 {
+    let a: [f32; 4] = std.simd.f32x4.to_array(s)
+    Vec4 { x: a[0], y: a[1], z: a[2], w: a[3] }
+}
+
+@inline
+pub fn Vec4.add(a: Vec4, b: Vec4) -> Vec4 {
+    Vec4.from_simd(a.to_simd() + b.to_simd())
+}
+
+@inline
+pub fn Vec4.sub(a: Vec4, b: Vec4) -> Vec4 {
+    Vec4.from_simd(a.to_simd() - b.to_simd())
+}
+
+@inline
+pub fn Vec4.mul_scalar(v: Vec4, s: f32) -> Vec4 {
+    Vec4.from_simd(v.to_simd() * std.simd.f32x4.splat(s))
+}
+
+@inline
+pub fn Vec4.dot(a: Vec4, b: Vec4) -> f32 {
+    std.simd.f32x4.reduce_add(a.to_simd() * b.to_simd())
+}
+
+@inline
+pub fn Vec4.length_sq(v: Vec4) -> f32 {
+    v.dot(v)
+}
+
+@inline
+pub fn Vec4.length(v: Vec4) -> f32 {
+    sqrt_f32(v.dot(v))
+}
+
+@inline
+pub fn Vec4.normalize(v: Vec4) -> Vec4 {
+    let len = v.length()
+    if len <= EPSILON { return Vec4.ZERO }
+    Vec4.from_simd(v.to_simd() / std.simd.f32x4.splat(len))
+}
+
+@inline
+pub fn Vec4.lerp(a: Vec4, b: Vec4, t: f32) -> Vec4 {
+    let av = a.to_simd()
+    let bv = b.to_simd()
+    Vec4.from_simd(std.simd.f32x4.fma(bv - av, std.simd.f32x4.splat(t), av))
+}
+
+@inline pub fn dot4(a: Vec4, b: Vec4) -> f32 { a.dot(b) }
+@inline pub fn normalize4(v: Vec4) -> Vec4 { v.normalize() }
+@inline pub fn lerp4(a: Vec4, b: Vec4, t: f32) -> Vec4 { a.lerp(b, t) }
+
+// --- Quat ---
+
+@repr(C)
+@derive(Eq, Copy)
+pub struct Quat {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub z: f32 = 0.0
+    pub w: f32 = 1.0
+}
+
+pub const Quat.IDENTITY: Quat = Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+
+@inline pub fn Quat.new(x: f32, y: f32, z: f32, w: f32) -> Quat { Quat { x, y, z, w } }
+
+@inline
+pub fn Quat.to_simd(q: Quat) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([q.x, q.y, q.z, q.w])
+}
+
+@inline
+pub fn Quat.from_simd(s: simd<f32, 4>) -> Quat {
+    let a: [f32; 4] = std.simd.f32x4.to_array(s)
+    Quat { x: a[0], y: a[1], z: a[2], w: a[3] }
+}
+
+@inline
+pub fn Quat.dot(a: Quat, b: Quat) -> f32 {
+    std.simd.f32x4.reduce_add(a.to_simd() * b.to_simd())
+}
+
+@inline
+pub fn Quat.normalize(q: Quat) -> Quat {
+    let len = sqrt_f32(q.dot(q))
+    if len <= EPSILON { return Quat.IDENTITY }
+    Quat.from_simd(q.to_simd() / std.simd.f32x4.splat(len))
+}
+
+@inline
+pub fn Quat.mul(a: Quat, b: Quat) -> Quat {
+    Quat {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+    }
+}
+
+pub fn Quat.from_axis_angle(axis: Vec3, angle: f32) -> Quat {
+    let n = axis.normalize()
+    if n.length_sq() <= EPSILON { return Quat.IDENTITY }
+    let half = angle * 0.5
+    let s = sin_f32(half)
+    let c = cos_f32(half)
+    Quat { x: n.x * s, y: n.y * s, z: n.z * s, w: c }
+}
+
+/// Spherical linear interpolation along the shortest arc.
+pub fn slerp(a: Quat, b: Quat, t: f32) -> Quat {
+    let qa = a.normalize()
+    let qb0 = b.normalize()
+    let d0 = qa.dot(qb0)
+    let d = if d0 < 0.0 { -d0 } else { d0 }
+    let qb = if d0 < 0.0 {
+        Quat { x: -qb0.x, y: -qb0.y, z: -qb0.z, w: -qb0.w }
+    } else {
+        qb0
+    }
+    if d > 0.9995 {
+        let av = qa.to_simd()
+        let bv = qb.to_simd()
+        return Quat.from_simd(std.simd.f32x4.fma(bv - av, std.simd.f32x4.splat(t), av)).normalize()
+    }
+    let theta = acos_f32(d)
+    let sin_theta = sin_f32(theta)
+    if abs_f32(sin_theta) < EPSILON {
+        return qa
+    }
+    let wa = sin_f32((1.0 - t) * theta) / sin_theta
+    let wb = sin_f32(t * theta) / sin_theta
+    let r = qa.to_simd() * std.simd.f32x4.splat(wa) + qb.to_simd() * std.simd.f32x4.splat(wb)
+    Quat.from_simd(r).normalize()
+}
+
+@inline
+pub fn Quat.slerp(a: Quat, b: Quat, t: f32) -> Quat {
+    slerp(a, b, t)
+}
+
+// --- Mat4 (column-major, 64 bytes, @repr(C)) ---
+
+@repr(C)
+@derive(Eq, Copy)
+pub struct Mat4 {
+    pub c0: Vec4
+    pub c1: Vec4
+    pub c2: Vec4
+    pub c3: Vec4
+}
+
+pub const Mat4.IDENTITY: Mat4 = Mat4 {
+    c0: Vec4 { x: 1.0, y: 0.0, z: 0.0, w: 0.0 },
+    c1: Vec4 { x: 0.0, y: 1.0, z: 0.0, w: 0.0 },
+    c2: Vec4 { x: 0.0, y: 0.0, z: 1.0, w: 0.0 },
+    c3: Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+}
+
+@inline pub fn mat4_identity() -> Mat4 { Mat4.IDENTITY }
+
+@inline
+pub fn Mat4.translation(tx: f32, ty: f32, tz: f32) -> Mat4 {
+    Mat4 {
+        c0: Vec4 { x: 1.0, y: 0.0, z: 0.0, w: 0.0 },
+        c1: Vec4 { x: 0.0, y: 1.0, z: 0.0, w: 0.0 },
+        c2: Vec4 { x: 0.0, y: 0.0, z: 1.0, w: 0.0 },
+        c3: Vec4 { x: tx, y: ty, z: tz, w: 1.0 },
+    }
+}
+
+@inline
+pub fn Mat4.scale(sx: f32, sy: f32, sz: f32) -> Mat4 {
+    Mat4 {
+        c0: Vec4 { x: sx, y: 0.0, z: 0.0, w: 0.0 },
+        c1: Vec4 { x: 0.0, y: sy, z: 0.0, w: 0.0 },
+        c2: Vec4 { x: 0.0, y: 0.0, z: sz, w: 0.0 },
+        c3: Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+    }
+}
+
+pub fn Mat4.rotation_x(angle: f32) -> Mat4 {
+    let s = sin_f32(angle)
+    let c = cos_f32(angle)
+    Mat4 {
+        c0: Vec4 { x: 1.0, y: 0.0, z: 0.0, w: 0.0 },
+        c1: Vec4 { x: 0.0, y: c, z: s, w: 0.0 },
+        c2: Vec4 { x: 0.0, y: -s, z: c, w: 0.0 },
+        c3: Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+    }
+}
+
+pub fn Mat4.rotation_y(angle: f32) -> Mat4 {
+    let s = sin_f32(angle)
+    let c = cos_f32(angle)
+    Mat4 {
+        c0: Vec4 { x: c, y: 0.0, z: -s, w: 0.0 },
+        c1: Vec4 { x: 0.0, y: 1.0, z: 0.0, w: 0.0 },
+        c2: Vec4 { x: s, y: 0.0, z: c, w: 0.0 },
+        c3: Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+    }
+}
+
+pub fn Mat4.rotation_z(angle: f32) -> Mat4 {
+    let s = sin_f32(angle)
+    let c = cos_f32(angle)
+    Mat4 {
+        c0: Vec4 { x: c, y: s, z: 0.0, w: 0.0 },
+        c1: Vec4 { x: -s, y: c, z: 0.0, w: 0.0 },
+        c2: Vec4 { x: 0.0, y: 0.0, z: 1.0, w: 0.0 },
+        c3: Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+    }
+}
+
+/// Multiplies a column-major `Mat4` by a `Vec4` using SIMD `f32x4` FMA.
+@inline
+pub fn mul_mat4_vec4(m: Mat4, v: Vec4) -> Vec4 {
+    let c0 = m.c0.to_simd()
+    let c1 = m.c1.to_simd()
+    let c2 = m.c2.to_simd()
+    let c3 = m.c3.to_simd()
+    let r = c0 * std.simd.f32x4.splat(v.x)
+    let r1 = std.simd.f32x4.fma(c1, std.simd.f32x4.splat(v.y), r)
+    let r2 = std.simd.f32x4.fma(c2, std.simd.f32x4.splat(v.z), r1)
+    let r3 = std.simd.f32x4.fma(c3, std.simd.f32x4.splat(v.w), r2)
+    Vec4.from_simd(r3)
+}
+
+/// Multiplies two column-major `Mat4` matrices (`a * b`) using SIMD `f32x4`.
+@inline
+pub fn mul_mat4_mat4(a: Mat4, b: Mat4) -> Mat4 {
+    Mat4 {
+        c0: mul_mat4_vec4(a, b.c0),
+        c1: mul_mat4_vec4(a, b.c1),
+        c2: mul_mat4_vec4(a, b.c2),
+        c3: mul_mat4_vec4(a, b.c3),
+    }
+}
+
+@inline
+pub fn Mat4.mul_vec4(m: Mat4, v: Vec4) -> Vec4 { mul_mat4_vec4(m, v) }
+
+@inline
+pub fn Mat4.mul_mat4(a: Mat4, b: Mat4) -> Mat4 { mul_mat4_mat4(a, b) }
+
+pub fn Mat4.transpose(m: Mat4) -> Mat4 {
+    Mat4 {
+        c0: Vec4 { x: m.c0.x, y: m.c1.x, z: m.c2.x, w: m.c3.x },
+        c1: Vec4 { x: m.c0.y, y: m.c1.y, z: m.c2.y, w: m.c3.y },
+        c2: Vec4 { x: m.c0.z, y: m.c1.z, z: m.c2.z, w: m.c3.z },
+        c3: Vec4 { x: m.c0.w, y: m.c1.w, z: m.c2.w, w: m.c3.w },
+    }
+}
+
+/// Converts a unit quaternion to a column-major rotation `Mat4`.
+pub fn quat_to_mat4(q: Quat) -> Mat4 {
+    let n = q.normalize()
+    let xx = n.x * n.x
+    let yy = n.y * n.y
+    let zz = n.z * n.z
+    let xy = n.x * n.y
+    let xz = n.x * n.z
+    let yz = n.y * n.z
+    let wx = n.w * n.x
+    let wy = n.w * n.y
+    let wz = n.w * n.z
+    Mat4 {
+        c0: Vec4 { x: 1.0 - 2.0 * (yy + zz), y: 2.0 * (xy + wz), z: 2.0 * (xz - wy), w: 0.0 },
+        c1: Vec4 { x: 2.0 * (xy - wz), y: 1.0 - 2.0 * (xx + zz), z: 2.0 * (yz + wx), w: 0.0 },
+        c2: Vec4 { x: 2.0 * (xz + wy), y: 2.0 * (yz - wx), z: 1.0 - 2.0 * (xx + yy), w: 0.0 },
+        c3: Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+    }
+}
+
+@inline
+pub fn Quat.to_mat4(q: Quat) -> Mat4 { quat_to_mat4(q) }
+
+/// Right-handed perspective projection mapping `[near, far]` to WebGPU/Vulkan/D3D depth `[0, 1]`.
+pub fn perspective(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
+    let f = 1.0 / tan_f32(fov_y_rad * 0.5)
+    let denom = near - far
+    let nf = if abs_f32(denom) < EPSILON { 0.0 } else { 1.0 / denom }
+    Mat4 {
+        c0: Vec4 { x: f / aspect, y: 0.0, z: 0.0, w: 0.0 },
+        c1: Vec4 { x: 0.0, y: f, z: 0.0, w: 0.0 },
+        c2: Vec4 { x: 0.0, y: 0.0, z: far * nf, w: -1.0 },
+        c3: Vec4 { x: 0.0, y: 0.0, z: near * far * nf, w: 0.0 },
+    }
+}
+
+/// Right-handed orthographic projection mapping `[near, far]` to depth `[0, 1]`.
+pub fn ortho(left: f32, right: f32, bottom: f32, top: f32, near: f32, far: f32) -> Mat4 {
+    let rl = 1.0 / (right - left)
+    let tb = 1.0 / (top - bottom)
+    let nf = 1.0 / (near - far)
+    Mat4 {
+        c0: Vec4 { x: 2.0 * rl, y: 0.0, z: 0.0, w: 0.0 },
+        c1: Vec4 { x: 0.0, y: 2.0 * tb, z: 0.0, w: 0.0 },
+        c2: Vec4 { x: 0.0, y: 0.0, z: nf, w: 0.0 },
+        c3: Vec4 {
+            x: -(right + left) * rl,
+            y: -(top + bottom) * tb,
+            z: near * nf,
+            w: 1.0,
+        },
+    }
+}
+
+/// Right-handed `look_at` view matrix.
+pub fn look_at(eye: Vec3, target: Vec3, up: Vec3) -> Mat4 {
+    let f = target.sub(eye).normalize()
+    let s = f.cross(up).normalize()
+    let u = s.cross(f)
+    Mat4 {
+        c0: Vec4 { x: s.x, y: u.x, z: -f.x, w: 0.0 },
+        c1: Vec4 { x: s.y, y: u.y, z: -f.y, w: 0.0 },
+        c2: Vec4 { x: s.z, y: u.z, z: -f.z, w: 0.0 },
+        c3: Vec4 { x: -s.dot(eye), y: -u.dot(eye), z: f.dot(eye), w: 1.0 },
+    }
+}
+
+/// General 4x4 matrix inverse via cofactors; returns `None` if singular.
+pub fn Mat4.inverse(m: Mat4) -> Option<Mat4> {
+    let s0 = m.c0.x * m.c1.y - m.c1.x * m.c0.y
+    let s1 = m.c0.x * m.c1.z - m.c1.x * m.c0.z
+    let s2 = m.c0.x * m.c1.w - m.c1.x * m.c0.w
+    let s3 = m.c0.y * m.c1.z - m.c1.y * m.c0.z
+    let s4 = m.c0.y * m.c1.w - m.c1.y * m.c0.w
+    let s5 = m.c0.z * m.c1.w - m.c1.z * m.c0.w
+
+    let c5 = m.c2.z * m.c3.w - m.c3.z * m.c2.w
+    let c4 = m.c2.y * m.c3.w - m.c3.y * m.c2.w
+    let c3 = m.c2.y * m.c3.z - m.c3.y * m.c2.z
+    let c2 = m.c2.x * m.c3.w - m.c3.x * m.c2.w
+    let c1 = m.c2.x * m.c3.z - m.c3.x * m.c2.z
+    let c0 = m.c2.x * m.c3.y - m.c3.x * m.c2.y
+
+    let det = s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0
+    if abs_f32(det) < 1e-12 {
+        return .None
+    }
+    let inv = 1.0 / det
+    .Some(Mat4 {
+        c0: Vec4 {
+            x: (m.c1.y * c5 - m.c1.z * c4 + m.c1.w * c3) * inv,
+            y: (-m.c0.y * c5 + m.c0.z * c4 - m.c0.w * c3) * inv,
+            z: (m.c3.y * s5 - m.c3.z * s4 + m.c3.w * s3) * inv,
+            w: (-m.c2.y * s5 + m.c2.z * s4 - m.c2.w * s3) * inv,
+        },
+        c1: Vec4 {
+            x: (-m.c1.x * c5 + m.c1.z * c2 - m.c1.w * c1) * inv,
+            y: (m.c0.x * c5 - m.c0.z * c2 + m.c0.w * c1) * inv,
+            z: (-m.c3.x * s5 + m.c3.z * s2 - m.c3.w * s1) * inv,
+            w: (m.c2.x * s5 - m.c2.z * s2 + m.c2.w * s1) * inv,
+        },
+        c2: Vec4 {
+            x: (m.c1.x * c4 - m.c1.y * c2 + m.c1.w * c0) * inv,
+            y: (-m.c0.x * c4 + m.c0.y * c2 - m.c0.w * c0) * inv,
+            z: (m.c3.x * s4 - m.c3.y * s2 + m.c3.w * s0) * inv,
+            w: (-m.c2.x * s4 + m.c2.y * s2 - m.c2.w * s0) * inv,
+        },
+        c3: Vec4 {
+            x: (-m.c1.x * c3 + m.c1.y * c1 - m.c1.z * c0) * inv,
+            y: (m.c0.x * c3 - m.c0.y * c1 + m.c0.z * c0) * inv,
+            z: (-m.c3.x * s3 + m.c3.y * s1 - m.c3.z * s0) * inv,
+            w: (m.c2.x * s3 - m.c2.y * s1 + m.c2.z * s0) * inv,
+        },
+    })
+}
+
+/// Composes `T(pos) * Rz(rot.z) * Ry(rot.y) * Rx(rot.x) * S(scale)` (Wallpaper Engine puppet/scene TRS order).
+pub fn mat4_from_trs(pos: Vec3, rot_rad: Vec3, scale: Vec3) -> Mat4 {
+    let t = Mat4.translation(pos.x, pos.y, pos.z)
+    let rz = Mat4.rotation_z(rot_rad.z)
+    let ry = Mat4.rotation_y(rot_rad.y)
+    let rx = Mat4.rotation_x(rot_rad.x)
+    let s = Mat4.scale(scale.x, scale.y, scale.z)
+    mul_mat4_mat4(t, mul_mat4_mat4(rz, mul_mat4_mat4(ry, mul_mat4_mat4(rx, s))))
+}
+
+/// Reads a column-major `Mat4` from 16 `f32` values.
+pub fn Mat4.from_array(a: [f32; 16]) -> Mat4 {
+    Mat4 {
+        c0: Vec4 { x: a[0], y: a[1], z: a[2], w: a[3] },
+        c1: Vec4 { x: a[4], y: a[5], z: a[6], w: a[7] },
+        c2: Vec4 { x: a[8], y: a[9], z: a[10], w: a[11] },
+        c3: Vec4 { x: a[12], y: a[13], z: a[14], w: a[15] },
+    }
+}

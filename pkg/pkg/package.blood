@@ -1,0 +1,11 @@
+Package {
+    name: "pkg"
+    src: "."
+    caps: []
+    test_caps: [.Fs]
+    deps: [Dep { name: "core" }]
+    batches: [
+        Batch { name: "pkg", include: ["pkg/pkg/*.blood"], exclude: ["pkg/pkg/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/pkg/*_tests.blood"] }
+    ]
+}

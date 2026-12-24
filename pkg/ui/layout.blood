@@ -1,0 +1,411 @@
+/// Retained native UI layout command planner for all 7 manager screens.
+/// Outputs flat `DrawCmd` records driving Blood's D3D12 + DirectComposition + DirectWrite + UIA host directly.
+namespace ui
+
+/// Active manager screen.
+@derive(Eq, Copy)
+pub enum ScreenId {
+    Library
+    Discover
+    NowPlaying
+    Displays
+    Settings
+    Inspector
+    SetupWizard
+}
+
+/// GPU-ready retained draw command primitive.
+@derive(Eq, Copy)
+pub enum DrawCmdKind {
+    RoundedCard
+    Text
+    Image
+    AccentBar
+    ProgressBar
+    Switch
+}
+
+pub const CMD_FLAG_SELECTED: u32 = 1u32
+pub const CMD_FLAG_HOVERED: u32 = 2u32
+pub const CMD_FLAG_RTL: u32 = 4u32
+pub const CMD_FLAG_CHECKED: u32 = 8u32
+pub const CMD_FLAG_ANIMATING: u32 = 16u32
+
+/// Flat `@repr(C)` draw command passed to the native D3D12 + DirectWrite renderer.
+@repr(C)
+@derive(Eq, Copy)
+pub struct DrawCmd {
+    pub kind: DrawCmdKind = .RoundedCard
+    pub rect: core.Rect = core.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    pub color: core.ColorU8 = core.ColorU8 { r: 0, g: 0, b: 0, a: 255 }
+    pub border_color: core.ColorU8 = core.ColorU8 { r: 0, g: 0, b: 0, a: 0 }
+    pub corner_radius: f32 = 0.0
+    pub stroke_width: f32 = 0.0
+    pub progress: f32 = 0.0
+    pub text_offset: u32 = 0
+    pub text_len: u32 = 0
+    pub image_slot: u32 = 0
+    pub flags: u32 = 0
+}
+
+/// Per-wallpaper Inspector adjustment state (`Color/Tone/Flip/Speed/Alignment/Volume`).
+@derive(Eq, Copy)
+pub struct InspectorState {
+    pub tone: core.ToneAdjust = core.ToneAdjust.IDENTITY
+    pub flip: core.FlipMode = .None
+    pub speed: f32 = 1.0
+    pub alignment: core.Alignment = .Fill
+    pub volume: f32 = 1.0
+    pub muted: bool = false
+}
+
+pub fn InspectorState.default() -> InspectorState {
+    InspectorState {
+        tone: core.ToneAdjust.IDENTITY,
+        flip: .None,
+        speed: 1.0,
+        alignment: .Fill,
+        volume: 1.0,
+        muted: false,
+    }
+}
+
+/// Onboarding Setup Wizard state (4 steps: Welcome, Steam Library, Startup & Tray, Ready).
+@derive(Eq, Copy)
+pub struct SetupWizardState {
+    pub step: u32 = 0
+    pub steam_detected: bool = false
+    pub autostart_enabled: bool = false
+    pub sync_static_wallpaper: bool = true
+    pub sync_lockscreen: bool = false
+    pub completed: bool = false
+}
+
+/// Reusable frame buffer holding emitted `DrawCmd`s and packed UTF-8 text bytes.
+pub struct LayoutFrame {
+    pub cmds: Vec<DrawCmd>
+    pub text_buf: Vec<u8>
+    pub viewport: core.SizeU32 = core.SizeU32 { w: 1280, h: 720 }
+    pub is_rtl: bool = false
+}
+
+pub fn LayoutFrame.new(cmd_cap: u64, text_cap: u64) -> LayoutFrame {
+    LayoutFrame {
+        cmds: Vec.with_capacity<DrawCmd>(cmd_cap),
+        text_buf: Vec.with_capacity<u8>(text_cap),
+        viewport: core.SizeU32.new(1280u32, 720u32),
+        is_rtl: false,
+    }
+}
+
+pub fn LayoutFrame.clear(mut frame: LayoutFrame) {
+    frame.cmds.clear()
+    frame.text_buf.clear()
+}
+
+priv fn push_text_span(mut frame: LayoutFrame, text: str) -> (u32, u32) {
+    let off = frame.text_buf.len().to_u32()
+    let bytes: [u8] = text
+    let n = bytes.len()
+    frame.text_buf.reserve(n)
+    for i in 0u64..n {
+        frame.text_buf.push(bytes[i])
+    }
+    (off, n.to_u32())
+}
+
+@inline
+priv fn mirror_rect(r: core.Rect, vw: f32, rtl: bool) -> core.Rect {
+    if rtl {
+        core.Rect.new(vw - r.x - r.w, r.y, r.w, r.h)
+    } else {
+        r
+    }
+}
+
+priv fn emit_card(
+    mut frame: LayoutFrame,
+    rect: core.Rect,
+    color: core.ColorU8,
+    border: core.ColorU8,
+    radius: f32,
+    stroke: f32,
+    flags: u32,
+) {
+    let vw = frame.viewport.w.to_f32()
+    let rtl_flag = if frame.is_rtl { CMD_FLAG_RTL } else { 0u32 }
+    frame.cmds.push(DrawCmd {
+        kind: .RoundedCard,
+        rect: mirror_rect(rect, vw, frame.is_rtl),
+        color,
+        border_color: border,
+        corner_radius: radius,
+        stroke_width: stroke,
+        progress: 0.0,
+        text_offset: 0u32,
+        text_len: 0u32,
+        image_slot: 0u32,
+        flags: flags | rtl_flag,
+    })
+}
+
+priv fn emit_text(mut frame: LayoutFrame, rect: core.Rect, text: str, color: core.ColorU8, flags: u32) {
+    let (off, len) = push_text_span(mut frame, text)
+    let vw = frame.viewport.w.to_f32()
+    let rtl_flag = if frame.is_rtl { CMD_FLAG_RTL } else { 0u32 }
+    frame.cmds.push(DrawCmd {
+        kind: .Text,
+        rect: mirror_rect(rect, vw, frame.is_rtl),
+        color,
+        border_color: core.ColorU8.new(0u8, 0u8, 0u8, 0u8),
+        corner_radius: 0.0,
+        stroke_width: 0.0,
+        progress: 0.0,
+        text_offset: off,
+        text_len: len,
+        image_slot: 0u32,
+        flags: flags | rtl_flag,
+    })
+}
+
+priv fn emit_image(mut frame: LayoutFrame, rect: core.Rect, image_slot: u32, radius: f32, flags: u32) {
+    let vw = frame.viewport.w.to_f32()
+    let rtl_flag = if frame.is_rtl { CMD_FLAG_RTL } else { 0u32 }
+    frame.cmds.push(DrawCmd {
+        kind: .Image,
+        rect: mirror_rect(rect, vw, frame.is_rtl),
+        color: core.ColorU8.new(255u8, 255u8, 255u8, 255u8),
+        border_color: core.ColorU8.new(0u8, 0u8, 0u8, 0u8),
+        corner_radius: radius,
+        stroke_width: 0.0,
+        progress: 0.0,
+        text_offset: 0u32,
+        text_len: 0u32,
+        image_slot,
+        flags: flags | rtl_flag,
+    })
+}
+
+priv fn emit_accent_bar(mut frame: LayoutFrame, rect: core.Rect, color: core.ColorU8, radius: f32) {
+    let vw = frame.viewport.w.to_f32()
+    let rtl_flag = if frame.is_rtl { CMD_FLAG_RTL } else { 0u32 }
+    frame.cmds.push(DrawCmd {
+        kind: .AccentBar,
+        rect: mirror_rect(rect, vw, frame.is_rtl),
+        color,
+        border_color: core.ColorU8.new(0u8, 0u8, 0u8, 0u8),
+        corner_radius: radius,
+        stroke_width: 0.0,
+        progress: 1.0,
+        text_offset: 0u32,
+        text_len: 0u32,
+        image_slot: 0u32,
+        flags: rtl_flag,
+    })
+}
+
+priv fn emit_progress(mut frame: LayoutFrame, rect: core.Rect, value01: f32, theme: ThemeTokens) {
+    let vw = frame.viewport.w.to_f32()
+    let rtl_flag = if frame.is_rtl { CMD_FLAG_RTL } else { 0u32 }
+    frame.cmds.push(DrawCmd {
+        kind: .ProgressBar,
+        rect: mirror_rect(rect, vw, frame.is_rtl),
+        color: theme.accent,
+        border_color: theme.border,
+        corner_radius: rect.h * 0.5,
+        stroke_width: 1.0,
+        progress: core.clamp_f32(value01, 0.0, 1.0),
+        text_offset: 0u32,
+        text_len: 0u32,
+        image_slot: 0u32,
+        flags: rtl_flag,
+    })
+}
+
+priv fn emit_switch(mut frame: LayoutFrame, rect: core.Rect, on: bool, theme: ThemeTokens) {
+    let vw = frame.viewport.w.to_f32()
+    let rtl_flag = if frame.is_rtl { CMD_FLAG_RTL } else { 0u32 }
+    let on_flag = if on { CMD_FLAG_CHECKED } else { 0u32 }
+    frame.cmds.push(DrawCmd {
+        kind: .Switch,
+        rect: mirror_rect(rect, vw, frame.is_rtl),
+        color: if on { theme.accent } else { theme.bg_card },
+        border_color: theme.border,
+        corner_radius: rect.h * 0.5,
+        stroke_width: 1.0,
+        progress: if on { 1.0 } else { 0.0 },
+        text_offset: 0u32,
+        text_len: 0u32,
+        image_slot: 0u32,
+        flags: on_flag | rtl_flag,
+    })
+}
+
+priv fn emit_sidebar(mut frame: LayoutFrame, active: ScreenId, theme: ThemeTokens, lang: Lang) {
+    let vh = frame.viewport.h.to_f32()
+    emit_card(mut frame, core.Rect.new(0.0, 0.0, 220.0, vh), theme.bg_surface, theme.border, 0.0, 1.0, 0u32)
+    emit_text(mut frame, core.Rect.new(20.0, 20.0, 180.0, 28.0), tr(lang, .AppTitle), theme.text_primary, 0u32)
+
+    let nav_ids: [ScreenId; 7] = [.Library, .Discover, .NowPlaying, .Displays, .Settings, .Inspector, .SetupWizard]
+    let nav_keys: [TextKey; 7] = [.NavLibrary, .NavDiscover, .NavNowPlaying, .NavDisplays, .NavSettings, .NavInspector, .NavSetup]
+    for i in 0u64..7u64 {
+        let y = 68.0 + i.to_f32() * 44.0
+        let is_sel = nav_ids[i] == active
+        let bg = if is_sel { theme.bg_card_selected } else { theme.bg_surface }
+        let flags = if is_sel { CMD_FLAG_SELECTED } else { 0u32 }
+        emit_card(mut frame, core.Rect.new(12.0, y, 196.0, 36.0), bg, theme.border, 8.0, 0.0, flags)
+        if is_sel {
+            emit_accent_bar(mut frame, core.Rect.new(12.0, y + 6.0, 4.0, 24.0), theme.accent, 2.0)
+        }
+        emit_text(mut frame, core.Rect.new(28.0, y + 8.0, 168.0, 20.0), tr(lang, nav_keys[i]), theme.text_primary, flags)
+    }
+}
+
+priv fn emit_slider_row(mut frame: LayoutFrame, x: f32, y: f32, w: f32, label: str, norm_val: f32, theme: ThemeTokens) {
+    emit_text(mut frame, core.Rect.new(x, y, 180.0, 22.0), label, theme.text_secondary, 0u32)
+    emit_progress(mut frame, core.Rect.new(x + 190.0, y + 6.0, w - 190.0, 10.0), norm_val, theme)
+}
+
+priv fn emit_toggle_row(mut frame: LayoutFrame, x: f32, y: f32, w: f32, label: str, on: bool, theme: ThemeTokens) {
+    emit_text(mut frame, core.Rect.new(x, y + 4.0, w - 64.0, 22.0), label, theme.text_primary, 0u32)
+    emit_switch(mut frame, core.Rect.new(x + w - 48.0, y + 2.0, 44.0, 24.0), on, theme)
+}
+
+/// Builds the complete retained `DrawCmd` list for `screen` into reusable `frame`.
+/// Performs zero heap allocations once `frame` is warmed to steady-state capacity.
+pub fn build_screen_layout(
+    screen: ScreenId,
+    viewport: core.SizeU32,
+    theme: ThemeTokens,
+    lang: Lang,
+    visible_count: u64,
+    selected_visible_pos: Option<u64>,
+    hovered_visible_pos: Option<u64>,
+    inspector: InspectorState,
+    wizard: SetupWizardState,
+    scroll_y: f32,
+    mut frame: LayoutFrame,
+) {
+    frame.clear()
+    frame.viewport = viewport
+    frame.is_rtl = lang.is_rtl()
+
+    let vw = viewport.w.to_f32()
+    let vh = viewport.h.to_f32()
+    emit_card(mut frame, core.Rect.new(0.0, 0.0, vw, vh), theme.bg_window, theme.bg_window, 0.0, 0.0, 0u32)
+    emit_sidebar(mut frame, screen, theme, lang)
+
+    let cx: f32 = 244.0
+    let cw: f32 = core.max_f32(vw - 268.0, 320.0)
+
+    match screen {
+        .Library => {
+            emit_text(mut frame, core.Rect.new(cx, 20.0, 240.0, 30.0), tr(lang, .NavLibrary), theme.text_primary, 0u32)
+            emit_card(mut frame, core.Rect.new(cx, 58.0, cw, 38.0), theme.bg_surface, theme.border, 8.0, 1.0, 0u32)
+            emit_text(mut frame, core.Rect.new(cx + 12.0, 68.0, cw - 24.0, 20.0), tr(lang, .SearchPlaceholder), theme.text_secondary, 0u32)
+
+            let card_w: f32 = 220.0
+            let card_h: f32 = 160.0
+            let gap: f32 = 16.0
+            let cols_f = core.floor_f32((cw + gap) / (card_w + gap))
+            let cols: u64 = if cols_f < 1.0 { 1u64 } else { cols_f.to_u64() }
+            let max_draw: u64 = if visible_count > 40u64 { 40u64 } else { visible_count }
+
+            for i in 0u64..max_draw {
+                let row = i / cols
+                let col = i % cols
+                let x = cx + col.to_f32() * (card_w + gap)
+                let y = 116.0 + row.to_f32() * (card_h + gap) - scroll_y
+                if y + card_h < 96.0 || y > vh {
+                    continue
+                }
+                let is_sel = match selected_visible_pos { .Some(s) => s == i, .None => false }
+                let is_hov = match hovered_visible_pos { .Some(h) => h == i, .None => false }
+                let flags = (if is_sel { CMD_FLAG_SELECTED } else { 0u32 }) | (if is_hov { CMD_FLAG_HOVERED } else { 0u32 })
+                let bg = if is_sel { theme.bg_card_selected } else { theme.bg_card }
+                let border = if is_sel { theme.accent } else { theme.border }
+                emit_card(mut frame, core.Rect.new(x, y, card_w, card_h), bg, border, 10.0, if is_sel { 2.0 } else { 1.0 }, flags)
+                emit_image(mut frame, core.Rect.new(x + 8.0, y + 8.0, card_w - 16.0, 114.0), i.to_u32(), 6.0, flags)
+                if is_sel {
+                    emit_accent_bar(mut frame, core.Rect.new(x + 8.0, y + 128.0, card_w - 16.0, 4.0), theme.accent, 2.0)
+                }
+            }
+        }
+        .Discover => {
+            emit_text(mut frame, core.Rect.new(cx, 20.0, 260.0, 30.0), tr(lang, .NavDiscover), theme.text_primary, 0u32)
+            let srcs: [TextKey; 6] = [.SrcWallhaven, .SrcNasa, .SrcWikimedia, .SrcMotionBgs, .SrcWallsflow, .SrcWorkshop]
+            let tab_w: f32 = 136.0
+            for i in 0u64..6u64 {
+                let tx = cx + i.to_f32() * (tab_w + 8.0)
+                let sel = i == 0u64
+                emit_card(mut frame, core.Rect.new(tx, 60.0, tab_w, 34.0), if sel { theme.accent_muted } else { theme.bg_card }, theme.border, 8.0, 1.0, if sel { CMD_FLAG_SELECTED } else { 0u32 })
+                emit_text(mut frame, core.Rect.new(tx + 10.0, 68.0, tab_w - 20.0, 18.0), tr(lang, srcs[i]), theme.text_primary, 0u32)
+            }
+            emit_card(mut frame, core.Rect.new(cx, 112.0, cw, 220.0), theme.bg_card, theme.border, 10.0, 1.0, 0u32)
+            emit_text(mut frame, core.Rect.new(cx + 16.0, 128.0, cw - 32.0, 24.0), tr(lang, .BtnTryDesktop), theme.text_primary, 0u32)
+        }
+        .NowPlaying => {
+            emit_text(mut frame, core.Rect.new(cx, 20.0, 280.0, 30.0), tr(lang, .NavNowPlaying), theme.text_primary, 0u32)
+            emit_card(mut frame, core.Rect.new(cx, 68.0, cw, 240.0), theme.bg_card, theme.border, 12.0, 1.0, 0u32)
+            emit_image(mut frame, core.Rect.new(cx + 24.0, 92.0, 192.0, 192.0), 0u32, 10.0, 0u32)
+            emit_accent_bar(mut frame, core.Rect.new(cx + 240.0, 160.0, 260.0, 8.0), theme.accent, 4.0)
+            emit_progress(mut frame, core.Rect.new(cx + 240.0, 210.0, cw - 280.0, 10.0), 0.42, theme)
+        }
+        .Displays => {
+            emit_text(mut frame, core.Rect.new(cx, 20.0, 280.0, 30.0), tr(lang, .NavDisplays), theme.text_primary, 0u32)
+            let modes: [TextKey; 3] = [.DispPerDisplay, .DispClone, .DispSpan]
+            for i in 0u64..3u64 {
+                let x = cx + i.to_f32() * 168.0
+                emit_card(mut frame, core.Rect.new(x, 68.0, 156.0, 44.0), theme.bg_card, theme.border, 8.0, 1.0, 0u32)
+                emit_text(mut frame, core.Rect.new(x + 14.0, 80.0, 128.0, 20.0), tr(lang, modes[i]), theme.text_primary, 0u32)
+            }
+            emit_card(mut frame, core.Rect.new(cx, 132.0, cw, 180.0), theme.bg_surface, theme.border, 10.0, 1.0, 0u32)
+        }
+        .Settings => {
+            emit_text(mut frame, core.Rect.new(cx, 20.0, 280.0, 30.0), tr(lang, .NavSettings), theme.text_primary, 0u32)
+            let row_w = core.min_f32(cw, 560.0)
+            emit_toggle_row(mut frame, cx, 72.0, row_w, tr(lang, .SetPauseFullscreen), true, theme)
+            emit_toggle_row(mut frame, cx, 114.0, row_w, tr(lang, .SetPauseMaximized), true, theme)
+            emit_toggle_row(mut frame, cx, 156.0, row_w, tr(lang, .SetPauseBatterySaver), true, theme)
+            emit_toggle_row(mut frame, cx, 198.0, row_w, tr(lang, .SetPauseLockScreen), true, theme)
+            emit_toggle_row(mut frame, cx, 240.0, row_w, tr(lang, .SetMuteOtherAudio), false, theme)
+            emit_toggle_row(mut frame, cx, 282.0, row_w, tr(lang, .SetCloseToTray), true, theme)
+            emit_toggle_row(mut frame, cx, 324.0, row_w, tr(lang, .SetAutostart), wizard.autostart_enabled, theme)
+            emit_toggle_row(mut frame, cx, 366.0, row_w, tr(lang, .SetSyncStatic), wizard.sync_static_wallpaper, theme)
+            emit_toggle_row(mut frame, cx, 408.0, row_w, tr(lang, .SetSyncLockScreen), wizard.sync_lockscreen, theme)
+        }
+        .Inspector => {
+            emit_text(mut frame, core.Rect.new(cx, 20.0, 280.0, 30.0), tr(lang, .NavInspector), theme.text_primary, 0u32)
+            let row_w = core.min_f32(cw, 560.0)
+            emit_card(mut frame, core.Rect.new(cx, 62.0, row_w, 120.0), theme.bg_card, theme.border, 10.0, 1.0, 0u32)
+            emit_image(mut frame, core.Rect.new(cx + 12.0, 72.0, 180.0, 100.0), 0u32, 6.0, 0u32)
+            emit_text(mut frame, core.Rect.new(cx + 210.0, 76.0, 260.0, 24.0), tr(lang, .InspColorTone), theme.text_primary, 0u32)
+            emit_slider_row(mut frame, cx, 202.0, row_w, tr(lang, .InspBrightness), inspector.tone.brightness * 0.5, theme)
+            emit_slider_row(mut frame, cx, 240.0, row_w, tr(lang, .InspContrast), inspector.tone.contrast * 0.5, theme)
+            emit_slider_row(mut frame, cx, 278.0, row_w, tr(lang, .InspSaturation), inspector.tone.saturation * 0.5, theme)
+            emit_slider_row(mut frame, cx, 316.0, row_w, tr(lang, .InspHue), (inspector.tone.hue_deg + 180.0) / 360.0, theme)
+            emit_slider_row(mut frame, cx, 354.0, row_w, tr(lang, .InspGamma), (inspector.tone.gamma - 0.25) / 2.25, theme)
+            emit_slider_row(mut frame, cx, 392.0, row_w, tr(lang, .InspSpeed), (inspector.speed - 0.25) / 1.75, theme)
+            emit_slider_row(mut frame, cx, 430.0, row_w, tr(lang, .InspVolume), inspector.volume, theme)
+            emit_toggle_row(mut frame, cx, 468.0, row_w, tr(lang, .InspFlip), inspector.flip != .None, theme)
+            emit_text(mut frame, core.Rect.new(cx, 512.0, 180.0, 22.0), tr(lang, .InspAlignment), theme.text_secondary, 0u32)
+            emit_toggle_row(mut frame, cx, 544.0, row_w, tr(lang, .BtnMute), inspector.muted, theme)
+        }
+        .SetupWizard => {
+            emit_text(mut frame, core.Rect.new(cx, 20.0, 320.0, 30.0), tr(lang, .NavSetup), theme.text_primary, 0u32)
+            emit_progress(mut frame, core.Rect.new(cx, 62.0, core.min_f32(cw, 560.0), 8.0), (wizard.step + 1u32).to_f32() * 0.25, theme)
+            emit_card(mut frame, core.Rect.new(cx, 88.0, core.min_f32(cw, 560.0), 260.0), theme.bg_card, theme.border, 12.0, 1.0, 0u32)
+            let title_key: TextKey = match wizard.step {
+                0u32 => .WizWelcome
+                1u32 => .WizSteamTitle
+                2u32 => .WizAutostartTitle
+                _ => .WizReadyTitle
+            }
+            emit_text(mut frame, core.Rect.new(cx + 24.0, 114.0, 460.0, 28.0), tr(lang, title_key), theme.text_primary, 0u32)
+            emit_toggle_row(mut frame, cx + 24.0, 174.0, 480.0, tr(lang, .SetAutostart), wizard.autostart_enabled, theme)
+            emit_toggle_row(mut frame, cx + 24.0, 220.0, 480.0, tr(lang, .SetSyncStatic), wizard.sync_static_wallpaper, theme)
+            emit_accent_bar(mut frame, core.Rect.new(cx + 24.0, 290.0, 140.0, 36.0), theme.accent, 8.0)
+            emit_text(mut frame, core.Rect.new(cx + 44.0, 298.0, 100.0, 20.0), tr(lang, if wizard.step >= 3u32 { .BtnFinish } else { .BtnContinue }), theme.accent_text, 0u32)
+        }
+    }
+}

@@ -1,0 +1,533 @@
+/// Typed `models/*.json`, `materials/*.json`, and `effects/*/effect.json` schemas and JSONC parsers.
+namespace scene
+
+/// Parsed `models/*.json` definition.
+pub struct ModelDefinition {
+    pub has_material: bool
+    pub material: str
+    pub has_puppet: bool
+    pub puppet: str
+    pub has_autosize: bool
+    pub autosize: bool
+    pub has_width: bool
+    pub width: f64
+    pub has_height: bool
+    pub height: f64
+    pub has_fullscreen: bool
+    pub fullscreen: bool
+    pub has_cropoffset: bool
+    pub cropoffset: str
+    pub unknown_count: u32
+}
+
+/// A single shader pass inside `materials/*.json`.
+pub struct MaterialPass {
+    pub has_blending: bool
+    pub blending: str
+    pub has_alphawriting: bool
+    pub alphawriting: str
+    pub has_cullmode: bool
+    pub cullmode: str
+    pub has_depthtest: bool
+    pub depthtest: str
+    pub has_depthwrite: bool
+    pub depthwrite: str
+    pub has_shader: bool
+    pub shader: str
+    pub textures: Vec<Option<str>>
+    pub combos: Vec<KeyValueRaw>
+    pub constantshadervalues: Vec<KeyValueRaw>
+    pub usershadervalues: Vec<KeyValueRaw>
+    pub has_target: bool
+    pub target: str
+    pub unknown_count: u32
+}
+
+/// Parsed `materials/*.json` definition.
+pub struct MaterialDefinition {
+    pub passes: Vec<MaterialPass>
+    pub unknown_count: u32
+}
+
+/// Texture binding entry inside `effect.json` `passes[i].bind[]`.
+pub struct EffectPassBind {
+    pub name: str
+    pub index: u32
+}
+
+/// One pass inside `effect.json` `passes[]`.
+pub struct EffectPassSpec {
+    pub has_material: bool
+    pub material: str
+    pub has_target: bool
+    pub target: str
+    pub bind: Vec<EffectPassBind>
+    pub combos: Vec<KeyValueRaw>
+    pub constantshadervalues: Vec<KeyValueRaw>
+    pub textures: Vec<Option<str>>
+    pub has_command: bool
+    pub command: str
+    pub has_source: bool
+    pub source: str
+    pub unknown_count: u32
+}
+
+/// Intermediate offscreen framebuffer declaration inside `effect.json` `fbos[]`.
+pub struct EffectFboSpec {
+    pub name: str
+    pub has_scale: bool
+    pub scale: f32
+    pub has_fit: bool
+    pub fit: u32
+    pub has_format: bool
+    pub format: str
+    pub has_unique: bool
+    pub unique: bool
+    pub unknown_count: u32
+}
+
+/// Parsed `effects/<name>/effect.json` multi-pass shader effect graph.
+pub struct EffectDefinition {
+    pub has_version: bool
+    pub version: u32
+    pub has_name: bool
+    pub name: str
+    pub passes: Vec<EffectPassSpec>
+    pub fbos: Vec<EffectFboSpec>
+    pub has_replacementkey: bool
+    pub replacementkey: str
+    pub dependencies: Vec<str>
+    pub unknown_count: u32
+}
+
+/// Parses a `models/*.json` buffer via single-pass JSONC lexer.
+pub fn ModelDefinition.parse(src: [u8]) -> ModelDefinition fails { Error } {
+    let lex = JsoncLexer.new(src)
+    let first = lex.next_token(src)?
+    if first.kind != .LBrace { fail .InvalidSyntax { offset: first.start, code: 123u32 } }
+    let m = ModelDefinition {
+        has_material: false,
+        material: "",
+        has_puppet: false,
+        puppet: "",
+        has_autosize: false,
+        autosize: false,
+        has_width: false,
+        width: 0.0,
+        has_height: false,
+        height: 0.0,
+        has_fullscreen: false,
+        fullscreen: false,
+        has_cropoffset: false,
+        cropoffset: "",
+        unknown_count: 0u32,
+    }
+    while true {
+        let k = lex.next_token(src)?
+        if k.kind == .RBrace { break }
+        if k.kind == .Comma { continue }
+        if k.kind != .String { fail .InvalidSyntax { offset: k.start, code: 34u32 } }
+        let c = lex.next_token(src)?
+        if c.kind != .Colon { fail .InvalidSyntax { offset: c.start, code: 58u32 } }
+        let v = lex.next_token(src)?
+        if token_eq_str(src, k, "material") {
+            if v.kind != .Null {
+                m.has_material = true
+                m.material = read_lenient_string(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "puppet") {
+            if v.kind != .Null {
+                m.has_puppet = true
+                m.puppet = read_lenient_string(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "autosize") {
+            match read_lenient_opt_bool(mut lex, src, v)? {
+                .Some(b) => { m.has_autosize = true
+                m.autosize = b }
+                .None => {}
+            }
+        } else if token_eq_str(src, k, "width") {
+            match read_lenient_opt_f64(mut lex, src, v)? {
+                .Some(fv) => { m.has_width = true
+                m.width = fv }
+                .None => {}
+            }
+        } else if token_eq_str(src, k, "height") {
+            match read_lenient_opt_f64(mut lex, src, v)? {
+                .Some(fv) => { m.has_height = true
+                m.height = fv }
+                .None => {}
+            }
+        } else if token_eq_str(src, k, "fullscreen") {
+            match read_lenient_opt_bool(mut lex, src, v)? {
+                .Some(b) => { m.has_fullscreen = true
+                m.fullscreen = b }
+                .None => {}
+            }
+        } else if token_eq_str(src, k, "cropoffset") {
+            if v.kind != .Null {
+                m.has_cropoffset = true
+                m.cropoffset = read_lenient_string(mut lex, src, v)?
+            }
+        } else {
+            lex.skip_value(src, v)?
+            m.unknown_count += 1u32
+        }
+    }
+    m
+}
+
+priv fn parse_material_pass(mut lex: JsoncLexer, src: [u8]) -> MaterialPass fails { Error } {
+    let p = MaterialPass {
+        has_blending: false,
+        blending: "",
+        has_alphawriting: false,
+        alphawriting: "",
+        has_cullmode: false,
+        cullmode: "",
+        has_depthtest: false,
+        depthtest: "",
+        has_depthwrite: false,
+        depthwrite: "",
+        has_shader: false,
+        shader: "",
+        textures: [],
+        combos: [],
+        constantshadervalues: [],
+        usershadervalues: [],
+        has_target: false,
+        target: "",
+        unknown_count: 0u32,
+    }
+    while true {
+        let k = lex.next_token(src)?
+        if k.kind == .RBrace { break }
+        if k.kind == .Comma { continue }
+        if k.kind != .String { fail .InvalidSyntax { offset: k.start, code: 34u32 } }
+        let c = lex.next_token(src)?
+        if c.kind != .Colon { fail .InvalidSyntax { offset: c.start, code: 58u32 } }
+        let v = lex.next_token(src)?
+        if token_eq_str(src, k, "blending") {
+            if v.kind != .Null {
+                p.has_blending = true
+                p.blending = read_lenient_string(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "alphawriting") {
+            if v.kind != .Null {
+                p.has_alphawriting = true
+                p.alphawriting = read_lenient_string(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "cullmode") {
+            if v.kind != .Null {
+                p.has_cullmode = true
+                p.cullmode = read_lenient_string(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "depthtest") {
+            if v.kind != .Null {
+                p.has_depthtest = true
+                p.depthtest = read_lenient_string(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "depthwrite") {
+            if v.kind != .Null {
+                p.has_depthwrite = true
+                p.depthwrite = read_lenient_string(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "shader") {
+            if v.kind != .Null {
+                p.has_shader = true
+                p.shader = read_lenient_string(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "textures") {
+            read_opt_string_vec(mut lex, src, v, mut p.textures)?
+        } else if token_eq_str(src, k, "combos") {
+            read_kv_object(mut lex, src, v, mut p.combos)?
+        } else if token_eq_str(src, k, "constantshadervalues") {
+            read_kv_object(mut lex, src, v, mut p.constantshadervalues)?
+        } else if token_eq_str(src, k, "usershadervalues") {
+            read_kv_object(mut lex, src, v, mut p.usershadervalues)?
+        } else if token_eq_str(src, k, "target") {
+            if v.kind != .Null {
+                p.has_target = true
+                p.target = read_lenient_string(mut lex, src, v)?
+            }
+        } else {
+            lex.skip_value(src, v)?
+            p.unknown_count += 1u32
+        }
+    }
+    p
+}
+
+/// Parses a `materials/*.json` buffer via single-pass JSONC lexer.
+pub fn MaterialDefinition.parse(src: [u8]) -> MaterialDefinition fails { Error } {
+    let lex = JsoncLexer.new(src)
+    let first = lex.next_token(src)?
+    if first.kind != .LBrace { fail .InvalidSyntax { offset: first.start, code: 123u32 } }
+    let mat = MaterialDefinition { passes: [], unknown_count: 0u32 }
+    while true {
+        let k = lex.next_token(src)?
+        if k.kind == .RBrace { break }
+        if k.kind == .Comma { continue }
+        if k.kind != .String { fail .InvalidSyntax { offset: k.start, code: 34u32 } }
+        let c = lex.next_token(src)?
+        if c.kind != .Colon { fail .InvalidSyntax { offset: c.start, code: 58u32 } }
+        let v = lex.next_token(src)?
+        if token_eq_str(src, k, "passes") {
+            if v.kind == .LBracket {
+                while true {
+                    let pt = lex.next_token(src)?
+                    if pt.kind == .RBracket { break }
+                    if pt.kind == .Comma { continue }
+                    if pt.kind == .LBrace {
+                        mat.passes.push(parse_material_pass(mut lex, src)?)
+                    } else {
+                        lex.skip_value(src, pt)?
+                    }
+                }
+            } else {
+                lex.skip_value(src, v)?
+            }
+        } else {
+            lex.skip_value(src, v)?
+            mat.unknown_count += 1u32
+        }
+    }
+    mat
+}
+
+/// Parses a `materials/*.json` string via single-pass JSONC lexer.
+@inline
+pub fn MaterialDefinition.parse_str(json: str) -> MaterialDefinition fails { Error } {
+    let b: [u8] = json
+    MaterialDefinition.parse(b)?
+}
+
+priv fn parse_effect_bind(mut lex: JsoncLexer, src: [u8]) -> EffectPassBind fails { Error } {
+    let name = ""
+    let index: u32 = 0u32
+    while true {
+        let k = lex.next_token(src)?
+        if k.kind == .RBrace { break }
+        if k.kind == .Comma { continue }
+        if k.kind != .String { fail .InvalidSyntax { offset: k.start, code: 34u32 } }
+        let c = lex.next_token(src)?
+        if c.kind != .Colon { fail .InvalidSyntax { offset: c.start, code: 58u32 } }
+        let v = lex.next_token(src)?
+        if token_eq_str(src, k, "name") {
+            name = read_lenient_string(mut lex, src, v)?
+        } else if token_eq_str(src, k, "index") {
+            index = (read_lenient_opt_u64(mut lex, src, v)? ?? 0u64).to_u32()
+        } else {
+            lex.skip_value(src, v)?
+        }
+    }
+    EffectPassBind { name, index }
+}
+
+priv fn parse_effect_pass(mut lex: JsoncLexer, src: [u8]) -> EffectPassSpec fails { Error } {
+    let ps = EffectPassSpec {
+        has_material: false,
+        material: "",
+        has_target: false,
+        target: "",
+        bind: [],
+        combos: [],
+        constantshadervalues: [],
+        textures: [],
+        has_command: false,
+        command: "",
+        has_source: false,
+        source: "",
+        unknown_count: 0u32,
+    }
+    while true {
+        let k = lex.next_token(src)?
+        if k.kind == .RBrace { break }
+        if k.kind == .Comma { continue }
+        if k.kind != .String { fail .InvalidSyntax { offset: k.start, code: 34u32 } }
+        let c = lex.next_token(src)?
+        if c.kind != .Colon { fail .InvalidSyntax { offset: c.start, code: 58u32 } }
+        let v = lex.next_token(src)?
+        if token_eq_str(src, k, "material") {
+            if v.kind != .Null {
+                ps.has_material = true
+                ps.material = read_lenient_string(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "target") {
+            if v.kind != .Null {
+                ps.has_target = true
+                ps.target = read_lenient_string(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "bind") {
+            if v.kind == .LBracket {
+                while true {
+                    let bt = lex.next_token(src)?
+                    if bt.kind == .RBracket { break }
+                    if bt.kind == .Comma { continue }
+                    if bt.kind == .LBrace {
+                        ps.bind.push(parse_effect_bind(mut lex, src)?)
+                    } else {
+                        lex.skip_value(src, bt)?
+                    }
+                }
+            } else {
+                lex.skip_value(src, v)?
+            }
+        } else if token_eq_str(src, k, "combos") {
+            read_kv_object(mut lex, src, v, mut ps.combos)?
+        } else if token_eq_str(src, k, "constantshadervalues") {
+            read_kv_object(mut lex, src, v, mut ps.constantshadervalues)?
+        } else if token_eq_str(src, k, "textures") {
+            read_opt_string_vec(mut lex, src, v, mut ps.textures)?
+        } else if token_eq_str(src, k, "command") {
+            if v.kind != .Null {
+                ps.has_command = true
+                ps.command = read_lenient_string(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "source") {
+            if v.kind != .Null {
+                ps.has_source = true
+                ps.source = read_lenient_string(mut lex, src, v)?
+            }
+        } else {
+            lex.skip_value(src, v)?
+            ps.unknown_count += 1u32
+        }
+    }
+    ps
+}
+
+priv fn parse_effect_fbo(mut lex: JsoncLexer, src: [u8]) -> EffectFboSpec fails { Error } {
+    let f = EffectFboSpec {
+        name: "",
+        has_scale: false,
+        scale: 1.0,
+        has_fit: false,
+        fit: 0u32,
+        has_format: false,
+        format: "",
+        has_unique: false,
+        unique: false,
+        unknown_count: 0u32,
+    }
+    while true {
+        let k = lex.next_token(src)?
+        if k.kind == .RBrace { break }
+        if k.kind == .Comma { continue }
+        if k.kind != .String { fail .InvalidSyntax { offset: k.start, code: 34u32 } }
+        let c = lex.next_token(src)?
+        if c.kind != .Colon { fail .InvalidSyntax { offset: c.start, code: 58u32 } }
+        let v = lex.next_token(src)?
+        if token_eq_str(src, k, "name") {
+            f.name = read_lenient_string(mut lex, src, v)?
+        } else if token_eq_str(src, k, "scale") {
+            match read_lenient_opt_f32(mut lex, src, v)? {
+                .Some(sv) => { f.has_scale = true
+                f.scale = sv }
+                .None => {}
+            }
+        } else if token_eq_str(src, k, "fit") {
+            match read_lenient_opt_u64(mut lex, src, v)? {
+                .Some(fv) => { f.has_fit = true
+                f.fit = fv.to_u32() }
+                .None => {}
+            }
+        } else if token_eq_str(src, k, "format") {
+            if v.kind != .Null {
+                f.has_format = true
+                f.format = read_lenient_string(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "unique") {
+            match read_lenient_opt_bool(mut lex, src, v)? {
+                .Some(bv) => { f.has_unique = true
+                f.unique = bv }
+                .None => {}
+            }
+        } else {
+            lex.skip_value(src, v)?
+            f.unknown_count += 1u32
+        }
+    }
+    f
+}
+
+/// Parses an `effect.json` buffer via single-pass JSONC lexer.
+pub fn EffectDefinition.parse(src: [u8]) -> EffectDefinition fails { Error } {
+    let lex = JsoncLexer.new(src)
+    let first = lex.next_token(src)?
+    if first.kind != .LBrace { fail .InvalidSyntax { offset: first.start, code: 123u32 } }
+    let eff = EffectDefinition {
+        has_version: false,
+        version: 0u32,
+        has_name: false,
+        name: "",
+        passes: [],
+        fbos: [],
+        has_replacementkey: false,
+        replacementkey: "",
+        dependencies: [],
+        unknown_count: 0u32,
+    }
+    while true {
+        let k = lex.next_token(src)?
+        if k.kind == .RBrace { break }
+        if k.kind == .Comma { continue }
+        if k.kind != .String { fail .InvalidSyntax { offset: k.start, code: 34u32 } }
+        let c = lex.next_token(src)?
+        if c.kind != .Colon { fail .InvalidSyntax { offset: c.start, code: 58u32 } }
+        let v = lex.next_token(src)?
+        if token_eq_str(src, k, "version") {
+            match read_lenient_opt_u64(mut lex, src, v)? {
+                .Some(uv) => { eff.has_version = true
+                eff.version = uv.to_u32() }
+                .None => {}
+            }
+        } else if token_eq_str(src, k, "name") {
+            if v.kind != .Null {
+                eff.has_name = true
+                eff.name = read_lenient_string(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "passes") {
+            if v.kind == .LBracket {
+                while true {
+                    let pt = lex.next_token(src)?
+                    if pt.kind == .RBracket { break }
+                    if pt.kind == .Comma { continue }
+                    if pt.kind == .LBrace {
+                        eff.passes.push(parse_effect_pass(mut lex, src)?)
+                    } else {
+                        lex.skip_value(src, pt)?
+                    }
+                }
+            } else {
+                lex.skip_value(src, v)?
+            }
+        } else if token_eq_str(src, k, "fbos") {
+            if v.kind == .LBracket {
+                while true {
+                    let ft = lex.next_token(src)?
+                    if ft.kind == .RBracket { break }
+                    if ft.kind == .Comma { continue }
+                    if ft.kind == .LBrace {
+                        eff.fbos.push(parse_effect_fbo(mut lex, src)?)
+                    } else {
+                        lex.skip_value(src, ft)?
+                    }
+                }
+            } else {
+                lex.skip_value(src, v)?
+            }
+        } else if token_eq_str(src, k, "replacementkey") {
+            if v.kind != .Null {
+                eff.has_replacementkey = true
+                eff.replacementkey = read_lenient_string(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "dependencies") {
+            read_string_or_vec(mut lex, src, v, mut eff.dependencies)?
+        } else {
+            lex.skip_value(src, v)?
+            eff.unknown_count += 1u32
+        }
+    }
+    eff
+}

@@ -1,0 +1,14 @@
+/// `render`: pure-Blood SoA/SIMD particle engine, 21-bone puppet warp & channelmap blend,
+/// Live2D Cubism 3/4/5 clean-room runtime, scene graph, shadow/SSAO planners, text layout,
+/// and software RGBA8 reference rasterizer. Windows D3D12/DComp C23 shims live under `c/` and `win/`.
+Package {
+    name: "render"
+    src: "."
+    caps: []
+    test_caps: [.Fs]
+    deps: [Dep { name: "core" }]
+    batches: [
+        Batch { name: "render", include: ["pkg/render/*.blood"], exclude: ["pkg/render/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/render/*_tests.blood"] }
+    ]
+}

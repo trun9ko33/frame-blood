@@ -1,0 +1,213 @@
+/// Static JPEG/WebP thumbnail cache indexer (`<= 384x216`, key `<len>_<mtime>`,
+/// hover-only animation trigger `>= 140 ms`).
+namespace ui
+
+pub const THUMB_MAX_W: u32 = 384u32
+pub const THUMB_MAX_H: u32 = 216u32
+pub const HOVER_ANIM_DELAY_MS: u64 = 140u64
+
+/// Supported static thumbnail cache encodings.
+@derive(Eq, Copy)
+pub enum ThumbFormat {
+    Jpeg
+    Webp
+}
+
+pub fn ThumbFormat.ext(fmt: ThumbFormat) -> str {
+    match fmt {
+        .Jpeg => ".jpg"
+        .Webp => ".webp"
+    }
+}
+
+/// Cache key tuple (`<len>_<mtime>` plus source path hash).
+@repr(C)
+@derive(Eq, Copy)
+pub struct ThumbKey {
+    pub file_len: u64 = 0
+    pub mtime_unix: u64 = 0
+    pub path_hash: u64 = 0
+}
+
+@inline
+@overflow(wrap)
+pub fn ThumbKey.hash64(k: ThumbKey) -> u64 {
+    core.mix_u64(core.mix_u64(k.file_len, k.mtime_unix), k.path_hash)
+}
+
+/// Indexed static thumbnail metadata and hover-only animation state.
+@derive(Eq, Copy)
+pub struct ThumbEntry {
+    pub key: ThumbKey
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub format: ThumbFormat = .Jpeg
+    pub byte_size: u64 = 0
+    pub last_access_tick: u64 = 0
+    pub hover_active: bool = false
+    pub hover_elapsed_ms: u64 = 0
+    pub anim_playing: bool = false
+}
+
+/// Clamps source dimensions into `<= 384x216` while preserving aspect ratio.
+pub fn clamp_thumb_dims(src_w: u32, src_h: u32) -> core.SizeU32 {
+    if src_w == 0u32 || src_h == 0u32 {
+        return core.SizeU32.new(THUMB_MAX_W, THUMB_MAX_H)
+    }
+    if src_w <= THUMB_MAX_W && src_h <= THUMB_MAX_H {
+        return core.SizeU32.new(src_w, src_h)
+    }
+    let sx = THUMB_MAX_W.to_f32() / src_w.to_f32()
+    let sy = THUMB_MAX_H.to_f32() / src_h.to_f32()
+    let scale = core.min_f32(sx, sy)
+    let nw = (src_w.to_f32() * scale + 0.5).to_u32()
+    let nh = (src_h.to_f32() * scale + 0.5).to_u32()
+    core.SizeU32.new(
+        if nw == 0u32 { 1u32 } else if nw > THUMB_MAX_W { THUMB_MAX_W } else { nw },
+        if nh == 0u32 { 1u32 } else if nh > THUMB_MAX_H { THUMB_MAX_H } else { nh },
+    )
+}
+
+/// Formats the canonical `<len>_<mtime>` thumbnail cache key.
+pub fn format_thumb_key(file_len: u64, mtime_unix: u64) -> str {
+    let out: str = ""
+    std.text.push_u64(mut out, file_len)
+    out.push("_")
+    std.text.push_u64(mut out, mtime_unix)
+    out
+}
+
+/// Formats the canonical `<len>_<mtime>.jpg` or `.webp` filename.
+pub fn format_thumb_filename(file_len: u64, mtime_unix: u64, fmt: ThumbFormat) -> str {
+    let out = format_thumb_key(file_len, mtime_unix)
+    out.push(fmt.ext())
+    out
+}
+
+/// Bounded LRU-tracked static thumbnail cache index with hover-only animation gating.
+pub struct ThumbCacheIndex {
+    pub max_entries: u64 = 150
+    pub tick: u64 = 1
+    pub entries: Vec<ThumbEntry>
+    pub index_by_hash: Map<u64, u64>
+    pub total_bytes: u64 = 0
+}
+
+pub fn ThumbCacheIndex.new(max_entries: u64) -> ThumbCacheIndex {
+    let cap = if max_entries == 0u64 { 150u64 } else { max_entries }
+    ThumbCacheIndex {
+        max_entries: cap,
+        tick: 1u64,
+        entries: Vec.with_capacity<ThumbEntry>(cap),
+        index_by_hash: Map.new<u64, u64>(),
+        total_bytes: 0u64,
+    }
+}
+
+pub fn ThumbCacheIndex.lookup_slot(mut c: ThumbCacheIndex, key: ThumbKey) -> Option<u64> {
+    let h = key.hash64()
+    if c.index_by_hash.lookup(h) is .Some(slot) {
+        if slot < c.entries.len() && c.entries[slot].key == key {
+            c.tick += 1u64
+            let e = c.entries[slot]
+            e.last_access_tick = c.tick
+            c.entries[slot] = e
+            return .Some(slot)
+        }
+    }
+    .None
+}
+
+priv fn evict_lru(mut c: ThumbCacheIndex) -> u64 {
+    let n = c.entries.len()
+    let victim: u64 = 0u64
+    let oldest = c.entries[0u64].last_access_tick
+    for i in 1u64..n {
+        if c.entries[i].last_access_tick < oldest {
+            oldest = c.entries[i].last_access_tick
+            victim = i
+        }
+    }
+    let old_h = c.entries[victim].key.hash64()
+    c.total_bytes -= c.entries[victim].byte_size
+    let _ = c.index_by_hash.remove(old_h)
+    victim
+}
+
+/// Inserts or updates a thumbnail entry (dimensions clamped to `<= 384x216`).
+pub fn ThumbCacheIndex.upsert(
+    mut c: ThumbCacheIndex,
+    key: ThumbKey,
+    src_w: u32,
+    src_h: u32,
+    fmt: ThumbFormat,
+    byte_size: u64,
+) -> u64 {
+    let dims = clamp_thumb_dims(src_w, src_h)
+    c.tick += 1u64
+    let h = key.hash64()
+    if c.index_by_hash.lookup(h) is .Some(slot) {
+        if slot < c.entries.len() && c.entries[slot].key == key {
+            c.total_bytes -= c.entries[slot].byte_size
+            c.total_bytes += byte_size
+            let e = c.entries[slot]
+            e.width = dims.w
+            e.height = dims.h
+            e.format = fmt
+            e.byte_size = byte_size
+            e.last_access_tick = c.tick
+            c.entries[slot] = e
+            return slot
+        }
+    }
+
+    let entry = ThumbEntry {
+        key,
+        width: dims.w,
+        height: dims.h,
+        format: fmt,
+        byte_size,
+        last_access_tick: c.tick,
+        hover_active: false,
+        hover_elapsed_ms: 0u64,
+        anim_playing: false,
+    }
+    if c.entries.len() >= c.max_entries {
+        let victim = evict_lru(mut c)
+        c.entries[victim] = entry
+        c.total_bytes += byte_size
+        c.index_by_hash.insert(h, victim)
+        return victim
+    }
+    let slot = c.entries.len()
+    c.entries.push(entry)
+    c.total_bytes += byte_size
+    c.index_by_hash.insert(h, slot)
+    slot
+}
+
+/// Updates hover-only preview animation state (`anim_playing` turns true only after `>= 140 ms`).
+pub fn ThumbCacheIndex.tick_hover(mut c: ThumbCacheIndex, slot: u64, hovered: bool, dt_ms: u64) -> bool {
+    if slot >= c.entries.len() {
+        return false
+    }
+    let e = c.entries[slot]
+    if hovered {
+        e.hover_active = true
+        e.hover_elapsed_ms += dt_ms
+        e.anim_playing = e.hover_elapsed_ms >= HOVER_ANIM_DELAY_MS
+    } else {
+        e.hover_active = false
+        e.hover_elapsed_ms = 0u64
+        e.anim_playing = false
+    }
+    c.entries[slot] = e
+    e.anim_playing
+}
+
+/// Drops all thumbnail entries to reclaim memory on Close-to-Tray.
+pub fn ThumbCacheIndex.clear(mut c: ThumbCacheIndex) {
+    c.entries.clear()
+    c.index_by_hash = Map.new<u64, u64>()
+    c.total_bytes = 0u64
+}

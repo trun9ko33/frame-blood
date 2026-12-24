@@ -1,0 +1,13 @@
+/// `script`: pure-Blood SceneScript register-bytecode VM with zero C deps, zero GC, and zero-alloc ticks.
+/// Production library has zero capabilities (`caps: []`); `test_caps: [.Fs]` is used only to load fixture files.
+Package {
+    name: "script"
+    src: "."
+    caps: []
+    test_caps: [.Fs]
+    deps: [Dep { name: "core" }]
+    batches: [
+        Batch { name: "script", include: ["pkg/script/*.blood"], exclude: ["pkg/script/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/script/*_tests.blood"] }
+    ]
+}

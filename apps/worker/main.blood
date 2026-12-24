@@ -1,0 +1,516 @@
+/// `frame-blood-worker`: wallpaper worker process entry point.
+/// Wires `core`, `pkg`, `scene`, `shader`, `script`, `render`, `audio`, `video`, `web`, and `desktop`.
+/// Runs the full simulation loop (handoff, pause policy, frame pacer, SceneScript, particles,
+/// puppet skinning, Live2D runtime, FFT spectrum, web FPS scheduler) and supports `--headless-out`
+/// on Linux for software-rasterized frame verification and zero-alloc steady-state profiling.
+namespace worker
+
+pub const VERSION: str = "0.1.0"
+
+priv struct WorkerConfig {
+    pub target: str = ""
+    pub fps: u32 = 30u32
+    pub no_pause: bool = false
+    pub no_tray: bool = false
+    pub seconds: f64 = 1.0
+    pub presentation: str = "flip"
+    pub ready_event: str = ""
+    pub headless_out: str = ""
+    pub width: u32 = 640u32
+    pub height: u32 = 360u32
+    pub show_help: bool = false
+}
+
+priv fn print_line(s: str) needs { std.sys.Stdio } {
+    let line = s.clone()
+    line.push("\n")
+    let b: [u8] = line
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(b) catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn eprint_line(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    print_line("frame-blood-worker $VERSION - live wallpaper worker host")
+    print_line("Usage:")
+    print_line("  frame-blood-worker <wallpaper_id_or_path> [options]")
+    print_line("Options:")
+    print_line("  --fps <N>                Target frame rate (default: 30)")
+    print_line("  --no-pause               Disable automatic pause rules")
+    print_line("  --no-tray                Disable tray integration")
+    print_line("  --seconds <N>            Run duration in seconds (default: 1)")
+    print_line("  --presentation flip|blt  Swapchain presentation mode (default: flip)")
+    print_line("  --ready-event <name>     Named event for overlap handoff")
+    print_line("  --headless-out <png>     Render final frame via software rasterizer")
+    print_line("  --size <WxH>             Headless framebuffer dimensions (default: 640x360)")
+    print_line("  --version | --help")
+}
+
+priv fn parse_wxh(spec: str) -> Option<(u32, u32)> {
+    let b: [u8] = spec
+    let sep: u64 = b.len()
+    for i in 0u64..b.len() {
+        if b[i] == 120u8 || b[i] == 88u8 {
+            sep = i
+            break
+        }
+    }
+    if sep == 0u64 || sep + 1u64 >= b.len() { return .None }
+    let ws: view str = spec[0u64..sep]
+    let hs: view str = spec[sep + 1u64..b.len()]
+    let w = try { std.num.parse_u32(ws.to_owned())? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let h = try { std.num.parse_u32(hs.to_owned())? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if w == 0u32 || h == 0u32 { return .None }
+    .Some((w, h))
+}
+
+priv struct CliError {
+    pub msg: str
+}
+
+priv fn parse_args(args: [str]) -> WorkerConfig fails { CliError } {
+    let cfg = WorkerConfig {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            cfg.show_help = true
+            return cfg
+        } else if a == "--fps" && i + 1u64 < args.len() {
+            cfg.fps = try { std.num.parse_u32(args[i + 1u64])? } catch { _ => fail CliError { msg: "invalid --fps" } }
+            if cfg.fps == 0u32 { cfg.fps = 30u32 }
+            i += 2u64
+        } else if a == "--no-pause" {
+            cfg.no_pause = true
+            i += 1u64
+        } else if a == "--no-tray" {
+            cfg.no_tray = true
+            i += 1u64
+        } else if a == "--seconds" && i + 1u64 < args.len() {
+            cfg.seconds = try { std.num.parse_f64(args[i + 1u64])? } catch { _ => fail CliError { msg: "invalid --seconds" } }
+            if cfg.seconds < 0.0 { cfg.seconds = 0.0 }
+            i += 2u64
+        } else if a == "--presentation" && i + 1u64 < args.len() {
+            let p = args[i + 1u64]
+            if p != "flip" && p != "blt" { fail CliError { msg: "invalid --presentation (expected flip or blt)" } }
+            cfg.presentation = p.clone()
+            i += 2u64
+        } else if a == "--ready-event" && i + 1u64 < args.len() {
+            cfg.ready_event = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--headless-out" && i + 1u64 < args.len() {
+            cfg.headless_out = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--size" && i + 1u64 < args.len() {
+            let .Some((w, h)) = parse_wxh(args[i + 1u64]) else { fail CliError { msg: "invalid --size WxH" } }
+            cfg.width = w
+            cfg.height = h
+            i += 2u64
+        } else if a.starts_with("-") {
+            fail CliError { msg: "unknown flag: $a" }
+        } else {
+            cfg.target = a.clone()
+            i += 1u64
+        }
+    }
+    cfg
+}
+
+priv fn build_puppet_rig() -> render.PuppetRig {
+    let bones: Vec<render.BoneDef> = Vec.with_capacity<render.BoneDef>(21u64)
+    for i in 0u64..21u64 {
+        let parent: i32 = if i == 0u64 { -1i32 } else { (i - 1u64).to_i32() }
+        bones.push(render.BoneDef {
+            parent,
+            bind_local: core.Mat4.translation(0.0, 4.0, 0.0),
+            default_local: core.Mat4.translation(0.0, 4.0, 0.0),
+            has_default_pose: true,
+        })
+    }
+    let atts: Vec<render.AttachmentDef> = []
+    let clips: Vec<render.AnimClip> = []
+    let layers: Vec<render.AnimLayer> = []
+    render.PuppetRig.new(bones, atts, clips, layers)
+}
+
+priv fn inspect_target(target: str) -> (str, u64, u32) needs { std.sys.Fs } {
+    if target.is_empty() {
+        return ("synthetic", 0u64, 0u32)
+    }
+    if target.ends_with(".pkg") {
+        let raw = std.sys.Fs.read(target) catch { std.sys.IoError { .. } => return ("pkg-unreadable", 0u64, 0u32) }
+        let idx = try { pkg.PkgIndex.parse(raw.view_of())? } catch { e => { let _ = e; return ("pkg-invalid", 0u64, 0u32) } }
+        return ("pkg", idx.entries.len(), 0u32)
+    }
+    if target.ends_with(".tex") {
+        let raw = std.sys.Fs.read(target) catch { std.sys.IoError { .. } => return ("tex-unreadable", 0u64, 0u32) }
+        let tex = try { pkg.TexFile.parse(raw.view_of())? } catch { e => { let _ = e; return ("tex-invalid", 0u64, 0u32) } }
+        return ("tex", tex.images.len(), 0u32)
+    }
+    if target.ends_with(".moc3") {
+        return ("live2d", 1u64, 0u32)
+    }
+    let scene_file = std.path.join(target, "scene.json")
+    let exists = std.sys.Fs.exists(scene_file) catch { std.sys.IoError { .. } => false }
+    if exists {
+        let raw = std.sys.Fs.read(scene_file) catch { std.sys.IoError { .. } => return ("scene-unreadable", 0u64, 0u32) }
+        let sum = try { scene.scan_scene_summary(raw.view_of())? } catch { e => { let _ = e; return ("scene-invalid", 0u64, 0u32) } }
+        return ("scene", sum.object_count.to_u64(), sum.particle_count)
+    }
+    ("id-or-media", 0u64, 0u32)
+}
+
+priv fn fmt_f64(v: f64, decimals: u32) -> str {
+    let neg = v < 0.0
+    let mag = if neg { -v } else { v }
+    let scale: f64 = 1.0
+    for _i in 0u32..decimals { scale *= 10.0 }
+    let rounded = (mag * scale + 0.5).to_u64()
+    let sc = scale.to_u64()
+    let whole = if sc > 0u64 { rounded / sc } else { rounded }
+    let frac = if sc > 0u64 { rounded % sc } else { 0u64 }
+    let out: str = if neg && rounded > 0u64 { "-" } else { "" }
+    std.text.push_u64(mut out, whole)
+    if decimals > 0u32 {
+        out.push(".")
+        let fs: str = ""
+        std.text.push_u64(mut fs, frac)
+        let pad: u32 = if fs.len() < decimals.to_u64() { decimals - fs.len().to_u32() } else { 0u32 }
+        for _p in 0u32..pad { out.push("0") }
+        out.push(fs)
+    }
+    out
+}
+
+priv fn write_png(path: str, data: [u8]) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if std.path.parent_view(path) is .Some(parent) {
+        if !parent.is_empty() && parent != "." {
+            std.sys.Fs.make_dir_all(parent.to_owned()) catch {
+                std.sys.IoError { .. } => eprint_line("warn: could not create dir $parent")
+            }
+        }
+    }
+    try {
+        std.sys.Fs.write_atomic(path, data)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            eprint_line("error: failed to write $path")
+            false
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let args = std.os.args()
+    if args.len() == 1u64 && (args[0u64] == "--version" || args[0u64] == "-V") {
+        print_line("frame-blood-worker $VERSION")
+        return 0u8
+    }
+    let cfg = try { parse_args(args.view_of())? } catch {
+        CliError { msg } => {
+            eprint_line("error: $msg")
+            print_usage()
+            return 1u8
+        }
+    }
+    if cfg.show_help {
+        print_usage()
+        return 0u8
+    }
+
+    let (target_kind, target_items, target_particles) = inspect_target(cfg.target)
+    let ready_name = if cfg.ready_event.is_empty() {
+        desktop.format_ready_event_name("Local\\frame-blood-ready", 0u32, 1u64, 1000u32)
+    } else {
+        cfg.ready_event.clone()
+    }
+
+    // 1. Desktop handoff, topology, pause policy, hotkeys.
+    let handoff = desktop.HandoffMachine.new()
+    let _d0 = handoff.step(.SpawnInitial { gen: 1u64, pid: 1000u32, now_ms: 0u64 })
+    let monitors: [desktop.MonitorInfo; 1] = [desktop.MonitorInfo {
+        id: 1u64,
+        handle: 1i64,
+        device_name: "DISPLAY1",
+        bounds: desktop.PixelRect.new(0i32, 0i32, cfg.width.to_i32(), cfg.height.to_i32()),
+        work_area: desktop.PixelRect.new(0i32, 0i32, cfg.width.to_i32(), cfg.height.to_i32()),
+        dpi_x: 96u32,
+        dpi_y: 96u32,
+        is_primary: true,
+    }]
+    let _topo = desktop.compute_layout(monitors[0..1], .PerDisplay)
+    let pause_policy = if cfg.no_pause { desktop.PausePolicy.disabled() } else { desktop.PausePolicy.default() }
+    let pause_inputs: [desktop.MonitorPauseInput; 1] = [desktop.MonitorPauseInput {
+        handle: 1i64,
+        bounds: desktop.PixelRect.new(0i32, 0i32, cfg.width.to_i32(), cfg.height.to_i32()),
+        has_maximized_window: false,
+        has_fullscreen_window: false,
+    }]
+    let pause_rules: [desktop.AppRule; 0] = []
+    let pause_signals = desktop.PauseSignals {}
+    let pause_out: [desktop.PauseResult; 1] = [desktop.PauseResult { reason: .Active, audio: .Active }]
+    let _hotkeys = desktop.HotkeyRouter.default()
+
+    // 2. Shader cache / manifest & SceneScript VM warmup.
+    let builtin_shaders = shader.builtin_count()
+    let _shader_cache = shader.ShaderMemCache.new()
+    let script_src: [u8] = "export function update(value) { return 0.5 + 0.5 * Math.sin(engine.runtime * 2.0); }"
+    let env = script.ScriptEnv.default()
+    env.layers.push(script.LayerState.new("root"))
+    let (prog, vm_state) = try { script.compile_and_init(script_src, mut env)? } catch {
+        err => {
+            let _ = err
+            eprint_line("error: failed to init default SceneScript")
+            return 1u8
+        }
+    }
+
+    // 3. Render simulation subsystems: particles, 21-bone puppet skinning, optional Live2D runtime.
+    let p_init = render.InitializerConfig.default()
+    let p_op = render.OperatorConfig.default()
+    let pool = render.ParticlePool.new(
+        64u64,
+        move render.EmitterConfig.sphere(
+            core.Vec3.new(cfg.width.to_f32() * 0.5, cfg.height.to_f32() * 0.5, 0.0),
+            8.0,
+            core.min_f32(cfg.width.to_f32(), cfg.height.to_f32()) * 0.3,
+            16.0,
+        ),
+        move p_init,
+        move p_op,
+        .Sprite,
+        42u64,
+    )
+    pool.spawn_burst(32u32)
+    let p_insts: Vec<render.ParticleInstance> = Vec.filled<render.ParticleInstance>(64u64, render.ParticleInstance {})
+    let p_slice = p_insts.items.slice_mut(0u64, 64u64)
+
+    let rig = build_puppet_rig()
+    let in_verts: Vec<render.SkinnedVertexIn> = []
+    for vi in 0u64..8u64 {
+        in_verts.push(render.SkinnedVertexIn {
+            pos: core.Vec3.new(vi.to_f32(), 4.0, 0.0),
+            normal: core.Vec3.new(0.0, 0.0, 1.0),
+            uv: core.Vec2.new(0.5, 0.5),
+            i0: 0u32, i1: 1u32, i2: 0u32, i3: 0u32,
+            w0: 0.6, w1: 0.4, w2: 0.0, w3: 0.0,
+        })
+    }
+    let out_verts: Vec<render.SkinnedVertexOut> = Vec.filled<render.SkinnedVertexOut>(8u64, render.SkinnedVertexOut {})
+    let out_v_slice = out_verts.items.slice_mut(0u64, 8u64)
+    let std140_buf: Vec<u8> = Vec.filled<u8>(21u64 * 64u64, 0u8)
+    let std140_s = std140_buf.items.slice_mut(0u64, 21u64 * 64u64)
+    let ovr_empty: [f32; 0] = []
+
+    let l2d_slot: Vec<render.Live2DRuntime> = []
+    if target_kind == "live2d" {
+        let raw_m = std.sys.Fs.read(cfg.target) catch {
+            std.sys.IoError { .. } => {
+                eprint_line("warn: cannot read live2d model ${cfg.target}")
+                []
+            }
+        }
+        if !raw_m.is_empty() {
+            let parsed: Option<render.Moc3Model> = try {
+                .Some(render.parse_moc3(raw_m.view_of())?)
+            } catch {
+                err => {
+                    let _ = err
+                    eprint_line("warn: invalid live2d model ${cfg.target}")
+                    .None
+                }
+            }
+            if parsed is .Some(model) {
+                l2d_slot.push(render.Live2DRuntime.new(move model))
+            }
+        }
+    }
+
+    // 4. Audio FFT & SoundScheduler, Video FramePacer & StallWatch, Web FPS scheduler & serializer.
+    let analyzer = audio.SpectrumAnalyzer.new(48000u32)
+    let pcm: Vec<f32> = Vec.filled<f32>(2048u64 * 2u64, 0.0)
+    for si in 0u64..2048u64 {
+        let t = si.to_f32() / 48000.0
+        pcm[si * 2u64] = 0.25 * core.sin_f32(t * 2764.6)
+        pcm[si * 2u64 + 1u64] = 0.20 * core.sin_f32(t * 5529.2)
+    }
+    let sound_sched = audio.SoundScheduler.new(1.0, false)
+    let sound_events: Vec<audio.SoundSchedulerEvent> = []
+    let _ = sound_sched.add_layer(audio.SoundLayerSpec.new("ambient", 2u64, 0.5, .Loop, false, 0.0, 0.0), 7u64, mut sound_events)
+
+    let pacing_mode: video.FramePacingMode = if cfg.fps == 60u32 {
+        .Fps60
+    } else if cfg.fps == 30u32 {
+        .Fps30
+    } else {
+        .Custom { fps: cfg.fps }
+    }
+    let pacer = video.FramePacer.new(pacing_mode)
+    let _stall = video.StallWatch.new()
+    let web_fps = web.WebFpsCapScheduler.new(cfg.fps)
+    let web_audio_ser = web.AudioSpectrumSerializer.new(33_000_000u64)
+    let web_scratch = core.ScratchBuf.with_capacity(2048u64)
+    let _click_router = web.ClickOriginRouter.new(1.0)
+
+    // Warm up 1 tick before measuring steady-state heap allocations.
+    let total_frames: u64 = if cfg.seconds > 0.0 {
+        let f = (cfg.seconds * cfg.fps.to_f64()).to_u64()
+        if f == 0u64 { 1u64 } else { f }
+    } else {
+        1u64
+    }
+    let dt_f64: f64 = 1.0 / cfg.fps.to_f64()
+    let dt_f32: f32 = dt_f64.to_f32()
+    let frame_ns: u64 = 1_000_000_000u64 / cfg.fps.to_u64()
+    let script_val = script.Val.num(0.0)
+    script_val = try { script.tick(prog, dt_f64, script_val, mut env, mut vm_state)? } catch {
+        err => {
+            let _ = err
+            script_val
+        }
+    }
+    for rt in mut l2d_slot {
+        rt.set_cursor(0.0, 0.0)
+        rt.update(dt_f32)
+    }
+    let spec_warm = analyzer.process_frame(pcm.view_of())
+    let b128_warm = spec_warm.to_we_web_128()
+    let _ = web_audio_ser.encode_if_due(0u64, b128_warm[0..128], spec_warm.peak, mut web_scratch)
+    let _ = pacer.should_present(0u64)
+    let _ = web_fps.should_tick(0u64)
+    let _ = handoff.step(.ReadySignaled { gen: 1u64 })
+
+    // 5. Steady-state simulation loop.
+    let timer = std.time.Timer.start()
+    let alloc0 = std.perf.heap_allocs()
+    let presented: u64 = 0u64
+    let web_ticks: u64 = 0u64
+    let emitted_particles: u64 = 0u64
+    let peak_spectrum: f32 = 0.0
+    let paused_frames: u64 = 0u64
+
+    for fi in 1u64..=total_frames {
+        let now_ns = fi * frame_ns
+        let _ = desktop.evaluate_monitor_pause_into(
+            pause_inputs[0..1],
+            pause_rules[0..0],
+            pause_signals,
+            pause_policy,
+            mut pause_out[0..1],
+        )
+        let is_paused = pause_out[0u64].reason.is_paused()
+        if is_paused {
+            paused_frames += 1u64
+            continue
+        }
+        if pacer.should_present(now_ns) {
+            presented += 1u64
+        }
+        if web_fps.should_tick(now_ns) {
+            web_ticks += 1u64
+        }
+        script_val = try { script.tick(prog, dt_f64, script_val, mut env, mut vm_state)? } catch {
+            err => {
+                let _ = err
+                script_val
+            }
+        }
+        pool.step(dt_f32)
+        emitted_particles = pool.build_instances(mut p_slice)
+        let t_sec = fi.to_f32() * dt_f32
+        rig.evaluate_pose(t_sec, ovr_empty[0..0])
+        let _ = rig.pack_skin_std140(mut std140_s) catch {
+            err => {
+                let _ = err
+                0u64
+            }
+        }
+        let _ = rig.skin_vertices_simd(in_verts.view_of(), mut out_v_slice)
+        for rt in mut l2d_slot {
+            rt.set_cursor(core.sin_f32(t_sec) * 0.5, core.cos_f32(t_sec * 0.7) * 0.4)
+            rt.update(dt_f32)
+        }
+        let snap = analyzer.process_frame(pcm.view_of())
+        peak_spectrum = snap.peak
+        let b128 = snap.to_we_web_128()
+        let _ = web_audio_ser.encode_if_due(now_ns, b128[0..128], snap.peak, mut web_scratch)
+        sound_events.clear()
+        sound_sched.tick(dt_f32, mut sound_events)
+    }
+    let elapsed_us = timer.elapsed_ns() / 1000u64
+    let steady_allocs = std.perf.heap_allocs() - alloc0
+
+    // 6. Optional headless software rasterizer output.
+    if !cfg.headless_out.is_empty() {
+        let fb = render.Framebuffer.new(cfg.width, cfg.height)
+        fb.clear(core.ColorU8.new(14u8, 20u8, 34u8, 255u8))
+        let bg_tex = render.TextureRgba.checker(
+            32u32,
+            32u32,
+            core.ColorU8.new(44u8, 72u8, 128u8, 255u8),
+            core.ColorU8.new(26u8, 42u8, 82u8, 255u8),
+            8u32,
+        )
+        let pulse = 0.5 + 0.5 * script_val.x.to_f32()
+        fb.draw_quad(
+            core.Rect.new(24.0, 24.0, cfg.width.to_f32() - 48.0, cfg.height.to_f32() - 48.0),
+            bg_tex,
+            core.Rect.new(0.0, 0.0, 1.0, 1.0),
+            core.Color.rgba(0.65 + 0.35 * pulse, 0.78, 1.0, 0.9),
+            .Normal,
+            .None,
+            core.ToneAdjust.IDENTITY,
+        )
+        let p_tex = render.TextureRgba.solid(8u32, 8u32, core.ColorU8.new(255u8, 210u8, 120u8, 220u8))
+        fb.draw_particles(p_insts.view_of()[0u64..emitted_particles], p_tex, .Additive)
+        for rt in l2d_slot {
+            let sc = core.min_f32(cfg.width.to_f32(), cfg.height.to_f32()) * 0.35
+            let cx = cfg.width.to_f32() * 0.5
+            let cy = cfg.height.to_f32() * 0.5
+            let lverts: Vec<render.Vertex2D> = []
+            for di in 0u64..rt.sorted_mesh_indices.len() {
+                let mi = rt.sorted_mesh_indices[di].to_u64()
+                let .Some(am) = rt.model.meshes.get_view(mi) else { continue }
+                let vs = rt.mesh_vert_starts[mi]
+                lverts.clear()
+                for vi in 0u64..am.vertex_count.to_u64() {
+                    let uv_i = am.uv_offset.to_u64() + vi * 2u64
+                    lverts.push(render.Vertex2D.new(
+                        rt.out_verts_x[vs + vi] * sc + cx,
+                        rt.out_verts_y[vs + vi] * sc + cy,
+                        rt.model.uvs[uv_i],
+                        rt.model.uvs[uv_i + 1u64],
+                        core.Color.WHITE,
+                    ))
+                }
+                let ltex = render.TextureRgba.solid(4u32, 4u32, core.ColorU8.new(120u8, 190u8, 245u8, 255u8))
+                let is = am.index_offset.to_u64()
+                fb.draw_mesh(lverts.view_of(), rt.model.indices.view_of()[is..is + am.index_count.to_u64()], ltex, core.Color.WHITE, .Normal)
+            }
+        }
+        let tl = render.layout_text("FRAME-BLOOD WORKER", render.TextLayoutConfig {
+            point_size: 8.0,
+            h_align: .Left,
+            limit_width: false,
+            max_width: cfg.width.to_f32(),
+            limit_rows: true,
+            max_rows: 1u32,
+            ellipsis: true,
+        })
+        fb.draw_text(tl, 32.0, 32.0, core.ColorU8.new(235u8, 244u8, 255u8, 255u8))
+        let png_out: Vec<u8> = []
+        render.encode_png_rgba(fb, mut png_out)
+        if !write_png(cfg.headless_out, png_out.view_of()) {
+            return 1u8
+        }
+    }
+
+    let handoff_ok = handoff.state == .Confirmed
+    print_line("worker_ok kind=$target_kind items=$target_items scene_particles=$target_particles presentation=${cfg.presentation} ready_event=$ready_name handoff_confirmed=$handoff_ok frames=$total_frames presented=$presented web_ticks=$web_ticks paused=$paused_frames particles=$emitted_particles shaders=$builtin_shaders fft_peak=${fmt_f64(peak_spectrum.to_f64(), 4u32)} elapsed_us=$elapsed_us steady_heap_allocs=$steady_allocs headless_out=${cfg.headless_out}")
+    0u8
+}

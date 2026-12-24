@@ -1,0 +1,31 @@
+/// Windows-only FFI binding package for `pkg/render/c/d3d12_renderer.c`.
+/// Kept as a separate subpackage so Linux `pkg/render` stays pure (`caps: []`, zero FFI).
+Package {
+    name: "render_win"
+    src: "."
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "fb_d3d12_create",
+            "fb_d3d12_destroy",
+            "fb_d3d12_resize",
+            "fb_d3d12_configure_shadow_atlas",
+            "fb_d3d12_configure_ssao",
+            "fb_d3d12_open_shared_video_texture",
+            "fb_d3d12_release_shared_video_texture",
+            "fb_d3d12_begin_clear_present",
+            "fb_d3d12_pause_and_trim",
+            "fb_d3d12_resume_rebuild",
+            "fb_d3d12_wait_idle",
+        ]
+        windows: Link {
+            c_sources: ["../c/d3d12_renderer.c"]
+            include_dirs: ["../c"]
+            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS"]
+            libs: ["d3d12", "dxgi", "dxguid"]
+        }
+    }
+    batches: [
+        Batch { name: "render_win", include: ["pkg/render/win/*.blood"] }
+    ]
+}

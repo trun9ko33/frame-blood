@@ -1,0 +1,935 @@
+/// Pure-Blood padded Structure-of-Arrays (SoA) + SIMD `f32x4` particle engine.
+///
+/// Design notes:
+/// - Explicit flat `Vec<f32>` columns are padded to a multiple of 4 (`simd_cap`) so every hot physics
+///   operator streams contiguous 4-wide `std.simd.f32x4` lanes with zero scalar tails and zero heap
+///   allocations inside `step(dt)`, `build_instances()`, and `build_rope_ribbon()`.
+/// - Supports `BoxRandom`, `SphereRandom`, and `Rope` emitters; full initializer suite; movement,
+///   gravity, drag, oscillate position/size/alpha, color/alpha fade, vortex, control-point attraction,
+///   turbulence, non-uniform scaling, velocity capping, plane/bounds collision; and continuous tapered
+///   rope ribbon vertex generation matching Wallpaper Engine's `genericparticle.vert`.
+namespace render
+
+pub const MAX_PARTICLES_DEFAULT: u64 = 4096u64
+pub const MAX_CONTROL_POINTS: u64 = 8u64
+
+/// Rounds `n` up to a multiple of 4 for tail-free `f32x4` SIMD loops.
+@inline
+pub fn pad_simd4(n: u64) -> u64 {
+    (n + 3u64) & (std.u64.MAX - 3u64)
+}
+
+/// Particle emitter shape mode.
+@derive(Eq, Copy)
+pub enum EmitterKind {
+    BoxRandom
+    SphereRandom
+    Rope
+}
+
+/// Particle geometry output mode.
+@derive(Eq, Copy)
+pub enum ParticleRendererKind {
+    Sprite
+    SpriteTrail
+    Rope
+}
+
+/// Emitter configuration (`boxrandom`, `sphererandom`, or sequential `rope`).
+pub struct EmitterConfig {
+    pub kind: EmitterKind = .SphereRandom
+    pub origin: core.Vec3 = core.Vec3.ZERO
+    pub directions: core.Vec3 = core.Vec3.ONE
+    pub box_min: core.Vec3 = core.Vec3 { x: -100.0, y: -100.0, z: 0.0 }
+    pub box_max: core.Vec3 = core.Vec3 { x: 100.0, y: 100.0, z: 0.0 }
+    pub dist_min: f32 = 0.0
+    pub dist_max: f32 = 64.0
+    pub rope_end: core.Vec3 = core.Vec3 { x: 200.0, y: 0.0, z: 0.0 }
+    pub rate: f32 = 32.0
+    pub instantaneous: u32 = 0u32
+    pub speed_min: f32 = 20.0
+    pub speed_max: f32 = 80.0
+}
+
+pub fn EmitterConfig.sphere(origin: core.Vec3, dist_min: f32, dist_max: f32, rate: f32) -> EmitterConfig {
+    EmitterConfig {
+        kind: .SphereRandom,
+        origin,
+        directions: core.Vec3.ONE,
+        box_min: core.Vec3.ZERO,
+        box_max: core.Vec3.ZERO,
+        dist_min,
+        dist_max,
+        rope_end: origin,
+        rate,
+        instantaneous: 0u32,
+        speed_min: 20.0,
+        speed_max: 80.0,
+    }
+}
+
+pub fn EmitterConfig.box_area(box_min: core.Vec3, box_max: core.Vec3, rate: f32) -> EmitterConfig {
+    EmitterConfig {
+        kind: .BoxRandom,
+        origin: core.Vec3.ZERO,
+        directions: core.Vec3.ONE,
+        box_min,
+        box_max,
+        dist_min: 0.0,
+        dist_max: 0.0,
+        rope_end: core.Vec3.ZERO,
+        rate,
+        instantaneous: 0u32,
+        speed_min: 10.0,
+        speed_max: 40.0,
+    }
+}
+
+pub fn EmitterConfig.rope(start: core.Vec3, end: core.Vec3, instantaneous: u32) -> EmitterConfig {
+    EmitterConfig {
+        kind: .Rope,
+        origin: start,
+        directions: core.Vec3.ONE,
+        box_min: core.Vec3.ZERO,
+        box_max: core.Vec3.ZERO,
+        dist_min: 0.0,
+        dist_max: 0.0,
+        rope_end: end,
+        rate: 0.0,
+        instantaneous,
+        speed_min: 0.0,
+        speed_max: 0.0,
+    }
+}
+
+/// Particle initializer parameters applied on spawn.
+pub struct InitializerConfig {
+    pub life_min: f32 = 1.0
+    pub life_max: f32 = 3.0
+    pub size_min: f32 = 8.0
+    pub size_max: f32 = 24.0
+    pub alpha_min: f32 = 0.6
+    pub alpha_max: f32 = 1.0
+    pub color_min: core.Vec3 = core.Vec3.ONE
+    pub color_max: core.Vec3 = core.Vec3.ONE
+    pub vel_min: core.Vec3 = core.Vec3 { x: -20.0, y: -20.0, z: 0.0 }
+    pub vel_max: core.Vec3 = core.Vec3 { x: 20.0, y: 20.0, z: 0.0 }
+    pub rot_min: f32 = 0.0
+    pub rot_max: f32 = core.TAU
+    pub ang_vel_min: f32 = -1.0
+    pub ang_vel_max: f32 = 1.0
+    pub use_turbulent_vel: bool = false
+    pub turb_vel_scale: f32 = 0.05
+    pub turb_vel_speed_min: f32 = 10.0
+    pub turb_vel_speed_max: f32 = 60.0
+    pub turb_vel_offset: f32 = 0.0
+    pub turb_vel_timescale: f32 = 1.0
+}
+
+pub fn InitializerConfig.default() -> InitializerConfig {
+    InitializerConfig {
+        life_min: 1.0,
+        life_max: 3.0,
+        size_min: 8.0,
+        size_max: 24.0,
+        alpha_min: 0.6,
+        alpha_max: 1.0,
+        color_min: core.Vec3.ONE,
+        color_max: core.Vec3.ONE,
+        vel_min: core.Vec3 { x: -20.0, y: -20.0, z: 0.0 },
+        vel_max: core.Vec3 { x: 20.0, y: 20.0, z: 0.0 },
+        rot_min: 0.0,
+        rot_max: core.TAU,
+        ang_vel_min: -1.0,
+        ang_vel_max: 1.0,
+        use_turbulent_vel: false,
+        turb_vel_scale: 0.05,
+        turb_vel_speed_min: 10.0,
+        turb_vel_speed_max: 60.0,
+        turb_vel_offset: 0.0,
+        turb_vel_timescale: 1.0,
+    }
+}
+
+/// Particle per-step operator parameters (all executed in-place over SoA columns).
+pub struct OperatorConfig {
+    pub gravity: core.Vec3 = core.Vec3.ZERO
+    pub drag: f32 = 0.0
+    pub non_uniform_scale: core.Vec3 = core.Vec3.ONE
+    pub fade_in_time: f32 = 0.15
+    pub fade_out_time: f32 = 0.25
+    pub size_change_enabled: bool = false
+    pub size_start_mult: f32 = 1.0
+    pub size_end_mult: f32 = 1.0
+    pub color_change_enabled: bool = false
+    pub color_end: core.Vec3 = core.Vec3.ONE
+    pub osc_pos_enabled: bool = false
+    pub osc_pos_freq: f32 = 2.0
+    pub osc_pos_scale: core.Vec3 = core.Vec3.ZERO
+    pub osc_size_enabled: bool = false
+    pub osc_size_freq: f32 = 2.0
+    pub osc_size_amp: f32 = 0.0
+    pub osc_alpha_enabled: bool = false
+    pub osc_alpha_freq: f32 = 2.0
+    pub osc_alpha_amp: f32 = 0.0
+    pub turbulence_enabled: bool = false
+    pub turbulence_speed: f32 = 0.0
+    pub turbulence_scale: f32 = 0.02
+    pub turbulence_timescale: f32 = 1.0
+    pub vortex_enabled: bool = false
+    pub vortex_origin: core.Vec3 = core.Vec3.ZERO
+    pub vortex_axis: core.Vec3 = core.Vec3.Z
+    pub vortex_dist_inner: f32 = 10.0
+    pub vortex_dist_outer: f32 = 250.0
+    pub vortex_speed_inner: f32 = 0.0
+    pub vortex_speed_outer: f32 = 0.0
+    pub attract_enabled: bool = false
+    pub attract_cp_index: u32 = 0u32
+    pub attract_strength: f32 = 0.0
+    pub attract_threshold: f32 = 300.0
+    pub cap_velocity: f32 = 0.0
+    pub collision_plane_enabled: bool = false
+    pub collision_plane_y: f32 = 0.0
+    pub collision_bounce: f32 = 0.5
+    pub trail_length: f32 = 0.05
+    pub trail_max_length: f32 = 128.0
+    pub rope_min_width: f32 = 1.0
+}
+
+pub fn OperatorConfig.default() -> OperatorConfig {
+    OperatorConfig {
+        gravity: core.Vec3.ZERO,
+        drag: 0.0,
+        non_uniform_scale: core.Vec3.ONE,
+        fade_in_time: 0.15,
+        fade_out_time: 0.25,
+        size_change_enabled: false,
+        size_start_mult: 1.0,
+        size_end_mult: 1.0,
+        color_change_enabled: false,
+        color_end: core.Vec3.ONE,
+        osc_pos_enabled: false,
+        osc_pos_freq: 2.0,
+        osc_pos_scale: core.Vec3.ZERO,
+        osc_size_enabled: false,
+        osc_size_freq: 2.0,
+        osc_size_amp: 0.0,
+        osc_alpha_enabled: false,
+        osc_alpha_freq: 2.0,
+        osc_alpha_amp: 0.0,
+        turbulence_enabled: false,
+        turbulence_speed: 0.0,
+        turbulence_scale: 0.02,
+        turbulence_timescale: 1.0,
+        vortex_enabled: false,
+        vortex_origin: core.Vec3.ZERO,
+        vortex_axis: core.Vec3.Z,
+        vortex_dist_inner: 10.0,
+        vortex_dist_outer: 250.0,
+        vortex_speed_inner: 0.0,
+        vortex_speed_outer: 0.0,
+        attract_enabled: false,
+        attract_cp_index: 0u32,
+        attract_strength: 0.0,
+        attract_threshold: 300.0,
+        cap_velocity: 0.0,
+        collision_plane_enabled: false,
+        collision_plane_y: 0.0,
+        collision_bounce: 0.5,
+        trail_length: 0.05,
+        trail_max_length: 128.0,
+        rope_min_width: 1.0,
+    }
+}
+
+/// Per-instance overrides matching Wallpaper Engine `instanceoverride`.
+@derive(Copy)
+pub struct ParticleOverride {
+    pub alpha: f32 = 1.0
+    pub count: f32 = 1.0
+    pub lifetime: f32 = 1.0
+    pub rate: f32 = 1.0
+    pub size: f32 = 1.0
+    pub speed: f32 = 1.0
+    pub color: core.Vec3 = core.Vec3.ONE
+}
+
+pub fn ParticleOverride.identity() -> ParticleOverride {
+    ParticleOverride {
+        alpha: 1.0,
+        count: 1.0,
+        lifetime: 1.0,
+        rate: 1.0,
+        size: 1.0,
+        speed: 1.0,
+        color: core.Vec3.ONE,
+    }
+}
+
+/// GPU/rasterizer-ready instanced quad matching `PARTICLE_WGSL` (`InstIn`, 64 bytes).
+@repr(C)
+@derive(Copy)
+pub struct ParticleInstance {
+    pub pos_x: f32 = 0.0
+    pub pos_y: f32 = 0.0
+    pub pos_z: f32 = 0.0
+    /// `0.0` = sprite, `1.0` = spritetrail, `>= 2.0` = rope (`2.0 + w1 / w0`).
+    pub kind_taper: f32 = 0.0
+    pub dir_x: f32 = 0.0
+    pub dir_y: f32 = 1.0
+    pub width: f32 = 1.0
+    pub height: f32 = 1.0
+    pub r: f32 = 1.0
+    pub g: f32 = 1.0
+    pub b: f32 = 1.0
+    pub a: f32 = 1.0
+    pub u0: f32 = 0.0
+    pub v0: f32 = 0.0
+    pub u1: f32 = 1.0
+    pub v1: f32 = 1.0
+}
+
+/// Continuous rope ribbon vertex pair (top/bottom edge across the ribbon cross-section).
+@repr(C)
+@derive(Copy)
+pub struct RopeVertex {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub z: f32 = 0.0
+    pub u: f32 = 0.0
+    pub v: f32 = 0.0
+    pub r: f32 = 1.0
+    pub g: f32 = 1.0
+    pub b: f32 = 1.0
+    pub a: f32 = 1.0
+}
+
+/// Padded SoA particle simulation pool with zero heap allocations during `step(dt)`.
+pub struct ParticlePool {
+    pub max_particles: u64
+    pub simd_cap: u64
+    pub count: u64 = 0u64
+    pub time: f32 = 0.0
+    pub spawn_accum: f32 = 0.0
+    pub rng: core.XorShift64
+    pub renderer: ParticleRendererKind = .Sprite
+    pub emitter: EmitterConfig
+    pub init: InitializerConfig
+    pub op: OperatorConfig
+    pub ovr: ParticleOverride
+    pub control_points: Vec<core.Vec3>
+
+    // Flat padded SoA columns (length == `simd_cap`, multiple of 4).
+    pub pos_x: Vec<f32>
+    pub pos_y: Vec<f32>
+    pub pos_z: Vec<f32>
+    pub vel_x: Vec<f32>
+    pub vel_y: Vec<f32>
+    pub vel_z: Vec<f32>
+    pub life: Vec<f32>
+    pub max_life: Vec<f32>
+    pub size: Vec<f32>
+    pub init_size: Vec<f32>
+    pub rot: Vec<f32>
+    pub ang_vel: Vec<f32>
+    pub color_r: Vec<f32>
+    pub color_g: Vec<f32>
+    pub color_b: Vec<f32>
+    pub init_r: Vec<f32>
+    pub init_g: Vec<f32>
+    pub init_b: Vec<f32>
+    pub alpha: Vec<f32>
+    pub init_alpha: Vec<f32>
+    pub phase: Vec<f32>
+}
+
+/// Creates a pre-allocated SoA particle pool capped at `max_particles` (0 alloc per `step`).
+pub fn ParticlePool.new(
+    max_particles: u64,
+    move emitter: EmitterConfig,
+    move init: InitializerConfig,
+    move op: OperatorConfig,
+    renderer: ParticleRendererKind,
+    seed: u64,
+) -> ParticlePool {
+    let cap = if max_particles == 0u64 { 1u64 } else { max_particles }
+    let sc = pad_simd4(cap)
+    let cps: Vec<core.Vec3> = Vec.filled<core.Vec3>(MAX_CONTROL_POINTS, core.Vec3.ZERO)
+    ParticlePool {
+        max_particles: cap,
+        simd_cap: sc,
+        count: 0u64,
+        time: 0.0,
+        spawn_accum: 0.0,
+        rng: core.XorShift64.new(seed),
+        renderer,
+        emitter,
+        init,
+        op,
+        ovr: ParticleOverride.identity(),
+        control_points: cps,
+        pos_x: Vec.filled<f32>(sc, 0.0),
+        pos_y: Vec.filled<f32>(sc, 0.0),
+        pos_z: Vec.filled<f32>(sc, 0.0),
+        vel_x: Vec.filled<f32>(sc, 0.0),
+        vel_y: Vec.filled<f32>(sc, 0.0),
+        vel_z: Vec.filled<f32>(sc, 0.0),
+        life: Vec.filled<f32>(sc, 0.0),
+        max_life: Vec.filled<f32>(sc, 1.0),
+        size: Vec.filled<f32>(sc, 1.0),
+        init_size: Vec.filled<f32>(sc, 1.0),
+        rot: Vec.filled<f32>(sc, 0.0),
+        ang_vel: Vec.filled<f32>(sc, 0.0),
+        color_r: Vec.filled<f32>(sc, 1.0),
+        color_g: Vec.filled<f32>(sc, 1.0),
+        color_b: Vec.filled<f32>(sc, 1.0),
+        init_r: Vec.filled<f32>(sc, 1.0),
+        init_g: Vec.filled<f32>(sc, 1.0),
+        init_b: Vec.filled<f32>(sc, 1.0),
+        alpha: Vec.filled<f32>(sc, 1.0),
+        init_alpha: Vec.filled<f32>(sc, 1.0),
+        phase: Vec.filled<f32>(sc, 0.0),
+    }
+}
+
+/// Sets a control point position (`index` in `0..8`) used by attraction operators.
+pub fn ParticlePool.set_control_point(mut p: ParticlePool, index: u64, pos: core.Vec3) {
+    if index < MAX_CONTROL_POINTS {
+        let cps = p.control_points.items.slice_mut(0u64, MAX_CONTROL_POINTS)
+        cps[index] = pos
+    }
+}
+
+/// Deterministic pseudo-turbulence vector field (branchless, zero allocations).
+@inline
+priv fn turb_field(x: f32, y: f32, z: f32, t: f32, scale: f32) -> core.Vec3 {
+    let sx = x * scale + t
+    let sy = y * scale - t * 0.73
+    let sz = z * scale + t * 0.41
+    let fx = core.sin_f32(sy * 1.7 + core.cos_f32(sz * 1.3))
+    let fy = core.sin_f32(sz * 1.9 + core.cos_f32(sx * 1.1))
+    let fz = core.sin_f32(sx * 1.5 + core.cos_f32(sy * 1.7))
+    core.Vec3.new(fx, fy, fz)
+}
+
+/// Spawns one particle into slot `idx` (caller ensures `idx < max_particles`).
+priv fn spawn_slot(mut p: ParticlePool, idx: u64, rope_idx: u64, rope_total: u64) {
+    let ov = p.ovr
+
+    let sx = 0.0
+    let sy = 0.0
+    let sz = 0.0
+    match p.emitter.kind {
+        .BoxRandom => {
+            sx = p.rng.range_f32(p.emitter.box_min.x, p.emitter.box_max.x)
+            sy = p.rng.range_f32(p.emitter.box_min.y, p.emitter.box_max.y)
+            sz = p.rng.range_f32(p.emitter.box_min.z, p.emitter.box_max.z)
+        }
+        .SphereRandom => {
+            let theta = p.rng.range_f32(0.0, core.TAU)
+            let cz = p.rng.range_f32(-1.0, 1.0)
+            let sr = core.sqrt_f32(core.max_f32(0.0, 1.0 - cz * cz))
+            let dist = p.rng.range_f32(p.emitter.dist_min, p.emitter.dist_max)
+            sx = p.emitter.origin.x + sr * core.cos_f32(theta) * dist * p.emitter.directions.x
+            sy = p.emitter.origin.y + sr * core.sin_f32(theta) * dist * p.emitter.directions.y
+            sz = p.emitter.origin.z + cz * dist * p.emitter.directions.z
+        }
+        .Rope => {
+            let denom = if rope_total > 1u64 { (rope_total - 1u64).to_f32() } else { 1.0 }
+            let frac = rope_idx.to_f32() / denom
+            sx = core.lerp_f32(p.emitter.origin.x, p.emitter.rope_end.x, frac)
+            sy = core.lerp_f32(p.emitter.origin.y, p.emitter.rope_end.y, frac)
+            sz = core.lerp_f32(p.emitter.origin.z, p.emitter.rope_end.z, frac)
+        }
+    }
+
+    let vx = p.rng.range_f32(p.init.vel_min.x, p.init.vel_max.x) * ov.speed
+    let vy = p.rng.range_f32(p.init.vel_min.y, p.init.vel_max.y) * ov.speed
+    let vz = p.rng.range_f32(p.init.vel_min.z, p.init.vel_max.z) * ov.speed
+    if p.init.use_turbulent_vel {
+        let tf = turb_field(sx, sy, sz, p.time * p.init.turb_vel_timescale + p.init.turb_vel_offset, p.init.turb_vel_scale)
+        let spd = p.rng.range_f32(p.init.turb_vel_speed_min, p.init.turb_vel_speed_max) * ov.speed
+        let tn = tf.normalize()
+        vx = tn.x * spd
+        vy = tn.y * spd
+        vz = tn.z * spd
+    }
+
+    let life = core.max_f32(0.01, p.rng.range_f32(p.init.life_min, p.init.life_max) * ov.lifetime)
+    let sz0 = core.max_f32(0.01, p.rng.range_f32(p.init.size_min, p.init.size_max) * ov.size)
+    let a0 = clamp01(p.rng.range_f32(p.init.alpha_min, p.init.alpha_max) * ov.alpha)
+    let cr = clamp01(p.rng.range_f32(p.init.color_min.x, p.init.color_max.x) * ov.color.x)
+    let cg = clamp01(p.rng.range_f32(p.init.color_min.y, p.init.color_max.y) * ov.color.y)
+    let cb = clamp01(p.rng.range_f32(p.init.color_min.z, p.init.color_max.z) * ov.color.z)
+    let rot0 = p.rng.range_f32(p.init.rot_min, p.init.rot_max)
+    let av0 = p.rng.range_f32(p.init.ang_vel_min, p.init.ang_vel_max)
+    let ph0 = p.rng.range_f32(0.0, core.TAU)
+
+    let sc = p.simd_cap
+    let px = p.pos_x.items.slice_mut(0u64, sc)
+    px[idx] = sx
+    let py = p.pos_y.items.slice_mut(0u64, sc)
+    py[idx] = sy
+    let pz = p.pos_z.items.slice_mut(0u64, sc)
+    pz[idx] = sz
+    let vx_s = p.vel_x.items.slice_mut(0u64, sc)
+    vx_s[idx] = vx
+    let vy_s = p.vel_y.items.slice_mut(0u64, sc)
+    vy_s[idx] = vy
+    let vz_s = p.vel_z.items.slice_mut(0u64, sc)
+    vz_s[idx] = vz
+    let lf = p.life.items.slice_mut(0u64, sc)
+    lf[idx] = 0.0
+    let ml = p.max_life.items.slice_mut(0u64, sc)
+    ml[idx] = life
+    let sz_s = p.size.items.slice_mut(0u64, sc)
+    sz_s[idx] = sz0
+    let isz = p.init_size.items.slice_mut(0u64, sc)
+    isz[idx] = sz0
+    let rt = p.rot.items.slice_mut(0u64, sc)
+    rt[idx] = rot0
+    let av = p.ang_vel.items.slice_mut(0u64, sc)
+    av[idx] = av0
+    let cr_s = p.color_r.items.slice_mut(0u64, sc)
+    cr_s[idx] = cr
+    let cg_s = p.color_g.items.slice_mut(0u64, sc)
+    cg_s[idx] = cg
+    let cb_s = p.color_b.items.slice_mut(0u64, sc)
+    cb_s[idx] = cb
+    let ir = p.init_r.items.slice_mut(0u64, sc)
+    ir[idx] = cr
+    let ig = p.init_g.items.slice_mut(0u64, sc)
+    ig[idx] = cg
+    let ib = p.init_b.items.slice_mut(0u64, sc)
+    ib[idx] = cb
+    let al = p.alpha.items.slice_mut(0u64, sc)
+    al[idx] = a0
+    let ia = p.init_alpha.items.slice_mut(0u64, sc)
+    ia[idx] = a0
+    let ph = p.phase.items.slice_mut(0u64, sc)
+    ph[idx] = ph0
+}
+
+/// Immediately spawns `n` particles (capped by `max_particles * ovr.count`).
+pub fn ParticlePool.spawn_burst(mut p: ParticlePool, n: u32) {
+    let eff_max = round_u32(p.max_particles.to_f32() * core.max_f32(0.0, p.ovr.count)).to_u64()
+    let cap = if eff_max < p.max_particles { eff_max } else { p.max_particles }
+    let req = n.to_u64()
+    for i in 0u64..req {
+        if p.count >= cap { break }
+        let idx = p.count
+        spawn_slot(mut p, idx, i, req)
+        p.count = idx + 1u64
+    }
+}
+
+/// Swaps dead particle `idx` with the last active particle in O(1).
+@inline
+priv fn swap_particle(mut p: ParticlePool, dst: u64, src: u64) {
+    if dst == src { return }
+    let sc = p.simd_cap
+    let px = p.pos_x.items.slice_mut(0u64, sc)
+    px[dst] = px[src]
+    let py = p.pos_y.items.slice_mut(0u64, sc)
+    py[dst] = py[src]
+    let pz = p.pos_z.items.slice_mut(0u64, sc)
+    pz[dst] = pz[src]
+    let vx = p.vel_x.items.slice_mut(0u64, sc)
+    vx[dst] = vx[src]
+    let vy = p.vel_y.items.slice_mut(0u64, sc)
+    vy[dst] = vy[src]
+    let vz = p.vel_z.items.slice_mut(0u64, sc)
+    vz[dst] = vz[src]
+    let lf = p.life.items.slice_mut(0u64, sc)
+    lf[dst] = lf[src]
+    let ml = p.max_life.items.slice_mut(0u64, sc)
+    ml[dst] = ml[src]
+    let sz = p.size.items.slice_mut(0u64, sc)
+    sz[dst] = sz[src]
+    let isz = p.init_size.items.slice_mut(0u64, sc)
+    isz[dst] = isz[src]
+    let rt = p.rot.items.slice_mut(0u64, sc)
+    rt[dst] = rt[src]
+    let av = p.ang_vel.items.slice_mut(0u64, sc)
+    av[dst] = av[src]
+    let cr = p.color_r.items.slice_mut(0u64, sc)
+    cr[dst] = cr[src]
+    let cg = p.color_g.items.slice_mut(0u64, sc)
+    cg[dst] = cg[src]
+    let cb = p.color_b.items.slice_mut(0u64, sc)
+    cb[dst] = cb[src]
+    let ir = p.init_r.items.slice_mut(0u64, sc)
+    ir[dst] = ir[src]
+    let ig = p.init_g.items.slice_mut(0u64, sc)
+    ig[dst] = ig[src]
+    let ib = p.init_b.items.slice_mut(0u64, sc)
+    ib[dst] = ib[src]
+    let al = p.alpha.items.slice_mut(0u64, sc)
+    al[dst] = al[src]
+    let ia = p.init_alpha.items.slice_mut(0u64, sc)
+    ia[dst] = ia[src]
+    let ph = p.phase.items.slice_mut(0u64, sc)
+    ph[dst] = ph[src]
+}
+
+/// Pre-warms the pool by stepping `start_time` seconds in fixed `dt` increments.
+pub fn ParticlePool.prewarm(mut p: ParticlePool, start_time: f32, dt: f32) {
+    if p.emitter.instantaneous > 0u32 {
+        p.spawn_burst(p.emitter.instantaneous)
+    }
+    let step_dt = if dt > 0.001 { dt } else { 1.0 / 30.0 }
+    let t: f32 = 0.0
+    while t < start_time {
+        let rem = start_time - t
+        let h = if rem < step_dt { rem } else { step_dt }
+        p.step(h)
+        t += h
+    }
+}
+
+/// Advances emission, lifetime culling, SIMD `f32x4` kinematics, and all operators with 0 heap allocs.
+pub fn ParticlePool.step(mut p: ParticlePool, dt_in: f32) {
+    let dt = core.clamp_f32(dt_in, 0.0, 0.1)
+    if dt <= 0.0 { return }
+    p.time += dt
+
+    // 1. Spawn continuous particles (rope emitters keep order via instantaneous bursts).
+    let eff_rate = p.emitter.rate * core.max_f32(0.0, p.ovr.rate)
+    if p.emitter.kind != .Rope && eff_rate > 0.0 {
+        p.spawn_accum += eff_rate * dt
+        let to_spawn = p.spawn_accum.to_u32()
+        if to_spawn > 0u32 {
+            p.spawn_accum -= to_spawn.to_f32()
+            p.spawn_burst(to_spawn)
+        }
+    }
+
+    let n0 = p.count
+    if n0 == 0u64 { return }
+
+    let sc = p.simd_cap
+    let is_rope = p.emitter.kind == .Rope
+
+    // 2. Age & cull dead particles (O(1) swap-remove for non-rope pools).
+    let i_cull: u64 = 0u64
+    while i_cull < p.count {
+        let lf_s = p.life.items.slice_mut(0u64, sc)
+        let next_life = lf_s[i_cull] + dt
+        lf_s[i_cull] = next_life
+        let ml = p.max_life[i_cull]
+        if !is_rope && next_life >= ml {
+            let last = p.count - 1u64
+            swap_particle(mut p, i_cull, last)
+            p.count = last
+        } else {
+            i_cull += 1u64
+        }
+    }
+
+    let n = p.count
+    if n == 0u64 { return }
+    let simd_n = pad_simd4(n)
+
+    // 3. Vectorized `f32x4` semi-implicit Euler movement (gravity + drag) & angular movement.
+    let v_dt = std.simd.f32x4.splat(dt)
+    let drag_factor = core.max_f32(0.0, 1.0 - p.op.drag * dt)
+    let v_drag = std.simd.f32x4.splat(drag_factor)
+    let v_gx = std.simd.f32x4.splat(p.op.gravity.x * dt)
+    let v_gy = std.simd.f32x4.splat(p.op.gravity.y * dt)
+    let v_gz = std.simd.f32x4.splat(p.op.gravity.z * dt)
+
+    let px = p.pos_x.items.slice_mut(0u64, sc)
+    let py = p.pos_y.items.slice_mut(0u64, sc)
+    let pz = p.pos_z.items.slice_mut(0u64, sc)
+    let vx = p.vel_x.items.slice_mut(0u64, sc)
+    let vy = p.vel_y.items.slice_mut(0u64, sc)
+    let vz = p.vel_z.items.slice_mut(0u64, sc)
+    let rt = p.rot.items.slice_mut(0u64, sc)
+    let av = p.ang_vel.items.slice_mut(0u64, sc)
+
+    let k: u64 = 0u64
+    while k < simd_n {
+        let nvx = (std.simd.f32x4.load_slice(vx, k) + v_gx) * v_drag
+        let nvy = (std.simd.f32x4.load_slice(vy, k) + v_gy) * v_drag
+        let nvz = (std.simd.f32x4.load_slice(vz, k) + v_gz) * v_drag
+        nvx.store_slice(mut vx, k)
+        nvy.store_slice(mut vy, k)
+        nvz.store_slice(mut vz, k)
+
+        let npx = std.simd.f32x4.fma(nvx, v_dt, std.simd.f32x4.load_slice(px, k))
+        let npy = std.simd.f32x4.fma(nvy, v_dt, std.simd.f32x4.load_slice(py, k))
+        let npz = std.simd.f32x4.fma(nvz, v_dt, std.simd.f32x4.load_slice(pz, k))
+        npx.store_slice(mut px, k)
+        npy.store_slice(mut py, k)
+        npz.store_slice(mut pz, k)
+
+        let nrt = std.simd.f32x4.fma(std.simd.f32x4.load_slice(av, k), v_dt, std.simd.f32x4.load_slice(rt, k))
+        nrt.store_slice(mut rt, k)
+        k += 4u64
+    }
+
+    // 4. Optional force operators (turbulence, vortex, control point attraction, cap, collision).
+    let do_turb = p.op.turbulence_enabled && p.op.turbulence_speed != 0.0
+    let do_vortex = p.op.vortex_enabled && (p.op.vortex_speed_inner != 0.0 || p.op.vortex_speed_outer != 0.0)
+    let do_attract = p.op.attract_enabled && p.op.attract_strength != 0.0
+    let do_cap = p.op.cap_velocity > 0.0
+    let do_col = p.op.collision_plane_enabled
+    let v_axis = p.op.vortex_axis.normalize()
+    let cp_idx = p.op.attract_cp_index.to_u64()
+    let cp_pos = if cp_idx < MAX_CONTROL_POINTS { p.control_points[cp_idx] } else { core.Vec3.ZERO }
+
+    if do_turb || do_vortex || do_attract || do_cap || do_col {
+        for i in 0u64..n {
+            let x = px[i]
+            let y = py[i]
+            let z = pz[i]
+            let ux = vx[i]
+            let uy = vy[i]
+            let uz = vz[i]
+
+            if do_turb {
+                let tf = turb_field(x, y, z, p.time * p.op.turbulence_timescale, p.op.turbulence_scale)
+                ux += tf.x * p.op.turbulence_speed * dt
+                uy += tf.y * p.op.turbulence_speed * dt
+                uz += tf.z * p.op.turbulence_speed * dt
+            }
+            if do_vortex {
+                let rel = core.Vec3.new(x - p.op.vortex_origin.x, y - p.op.vortex_origin.y, z - p.op.vortex_origin.z)
+                let dist = rel.length()
+                if dist > core.EPSILON {
+                    let span = core.max_f32(core.EPSILON, p.op.vortex_dist_outer - p.op.vortex_dist_inner)
+                    let t_r = clamp01((dist - p.op.vortex_dist_inner) / span)
+                    let spd = core.lerp_f32(p.op.vortex_speed_inner, p.op.vortex_speed_outer, t_r)
+                    let tang = v_axis.cross(rel).normalize()
+                    x += tang.x * spd * dt
+                    y += tang.y * spd * dt
+                    z += tang.z * spd * dt
+                }
+            }
+            if do_attract {
+                let dx = cp_pos.x - x
+                let dy = cp_pos.y - y
+                let dz = cp_pos.z - z
+                let d2 = dx * dx + dy * dy + dz * dz
+                let thresh = core.max_f32(1.0, p.op.attract_threshold)
+                if d2 > 1e-4 && d2 <= thresh * thresh {
+                    let d = core.sqrt_f32(d2)
+                    let falloff = 1.0 - (d / thresh)
+                    let accel = (p.op.attract_strength * falloff * dt) / d
+                    ux += dx * accel
+                    uy += dy * accel
+                    uz += dz * accel
+                }
+            }
+            if do_cap {
+                let sp2 = ux * ux + uy * uy + uz * uz
+                let c2 = p.op.cap_velocity * p.op.cap_velocity
+                if sp2 > c2 {
+                    let inv = p.op.cap_velocity / core.sqrt_f32(sp2)
+                    ux *= inv
+                    uy *= inv
+                    uz *= inv
+                }
+            }
+            if do_col && y < p.op.collision_plane_y {
+                y = p.op.collision_plane_y
+                if uy < 0.0 {
+                    uy = -uy * p.op.collision_bounce
+                }
+            }
+
+            px[i] = x
+            py[i] = y
+            pz[i] = z
+            vx[i] = ux
+            vy[i] = uy
+            vz[i] = uz
+        }
+    }
+
+    // 5. Vectorized `f32x4` alpha fade & size change + optional oscillations / color change.
+    let lf = p.life.items.slice_mut(0u64, sc)
+    let ml = p.max_life.items.slice_mut(0u64, sc)
+    let al = p.alpha.items.slice_mut(0u64, sc)
+    let ia = p.init_alpha.items.slice_mut(0u64, sc)
+    let sz = p.size.items.slice_mut(0u64, sc)
+    let isz = p.init_size.items.slice_mut(0u64, sc)
+    let cr = p.color_r.items.slice_mut(0u64, sc)
+    let cg = p.color_g.items.slice_mut(0u64, sc)
+    let cb = p.color_b.items.slice_mut(0u64, sc)
+    let ir = p.init_r.items.slice_mut(0u64, sc)
+    let ig = p.init_g.items.slice_mut(0u64, sc)
+    let ib = p.init_b.items.slice_mut(0u64, sc)
+    let ph = p.phase.items.slice_mut(0u64, sc)
+
+    let v_zero = std.simd.f32x4.splat(0.0)
+    let v_one = std.simd.f32x4.splat(1.0)
+    let v_fi = std.simd.f32x4.splat(core.max_f32(1e-4, p.op.fade_in_time))
+    let v_fo = std.simd.f32x4.splat(core.max_f32(1e-4, p.op.fade_out_time))
+    let v_fo_start = std.simd.f32x4.splat(1.0 - p.op.fade_out_time)
+    let v_sz_s = std.simd.f32x4.splat(p.op.size_start_mult)
+    let v_sz_d = std.simd.f32x4.splat(p.op.size_end_mult - p.op.size_start_mult)
+
+    let j: u64 = 0u64
+    while j < simd_n {
+        let vl = std.simd.f32x4.load_slice(lf, j)
+        let vm = std.simd.f32x4.load_slice(ml, j)
+        let age = vl / vm
+        // fade_in = clamp(age / fade_in_time, 0, 1)
+        let fi_raw = age / v_fi
+        let fi_lo = std.simd.f32x4.select(fi_raw < v_zero, v_zero, fi_raw)
+        let fi = std.simd.f32x4.select(fi_lo > v_one, v_one, fi_lo)
+        // fade_out = clamp(1 - (age - (1 - fade_out_time)) / fade_out_time, 0, 1)
+        let fo_raw = v_one - (age - v_fo_start) / v_fo
+        let fo_lo = std.simd.f32x4.select(fo_raw < v_zero, v_zero, fo_raw)
+        let fo = std.simd.f32x4.select(fo_lo > v_one, v_one, fo_lo)
+        let fade = fi * fo
+        let out_a = std.simd.f32x4.load_slice(ia, j) * fade
+        out_a.store_slice(mut al, j)
+
+        if p.op.size_change_enabled {
+            let sm = std.simd.f32x4.fma(age, v_sz_d, v_sz_s)
+            let out_s = std.simd.f32x4.load_slice(isz, j) * sm
+            out_s.store_slice(mut sz, j)
+        }
+        j += 4u64
+    }
+
+    if p.op.osc_pos_enabled || p.op.osc_size_enabled || p.op.osc_alpha_enabled || p.op.color_change_enabled {
+        for i in 0u64..n {
+            let age = clamp01(lf[i] / core.max_f32(1e-4, ml[i]))
+            let ph_i = ph[i]
+            if p.op.osc_pos_enabled {
+                let s = core.sin_f32(p.time * p.op.osc_pos_freq + ph_i)
+                px[i] += p.op.osc_pos_scale.x * s * dt
+                py[i] += p.op.osc_pos_scale.y * s * dt
+                pz[i] += p.op.osc_pos_scale.z * s * dt
+            }
+            if p.op.osc_size_enabled {
+                let os = 1.0 + p.op.osc_size_amp * core.sin_f32(p.time * p.op.osc_size_freq + ph_i)
+                sz[i] = core.max_f32(0.01, sz[i] * os)
+            }
+            if p.op.osc_alpha_enabled {
+                let oa = 1.0 + p.op.osc_alpha_amp * core.sin_f32(p.time * p.op.osc_alpha_freq + ph_i)
+                al[i] = clamp01(al[i] * oa)
+            }
+            if p.op.color_change_enabled {
+                cr[i] = core.lerp_f32(ir[i], p.op.color_end.x, age)
+                cg[i] = core.lerp_f32(ig[i], p.op.color_end.y, age)
+                cb[i] = core.lerp_f32(ib[i], p.op.color_end.z, age)
+            }
+        }
+    }
+}
+
+/// Emits GPU/rasterizer-ready sprite, spritetrail, or rope segment instances into `dst` (0 alloc).
+pub fn ParticlePool.build_instances(p: ParticlePool, mut dst: [ParticleInstance]) -> u64 {
+    let n = p.count
+    let cap = dst.len()
+    let ns = p.op.non_uniform_scale
+
+    if p.renderer == .Rope {
+        if n < 2u64 { return 0u64 }
+        let segs = n - 1u64
+        let out_n = if segs < cap { segs } else { cap }
+        for i in 0u64..out_n {
+            let x0 = p.pos_x[i] * ns.x
+            let y0 = p.pos_y[i] * ns.y
+            let z0 = p.pos_z[i] * ns.z
+            let x1 = p.pos_x[i + 1u64] * ns.x
+            let y1 = p.pos_y[i + 1u64] * ns.y
+            let z1 = p.pos_z[i + 1u64] * ns.z
+            let dx = x1 - x0
+            let dy = y1 - y0
+            let len = core.sqrt_f32(dx * dx + dy * dy)
+            let dir_x = if len > core.EPSILON { dx / len } else { 0.0 }
+            let dir_y = if len > core.EPSILON { dy / len } else { 1.0 }
+            let w0 = core.max_f32(p.op.rope_min_width, p.size[i])
+            let w1 = core.max_f32(p.op.rope_min_width, p.size[i + 1u64])
+            let denom = if segs > 0u64 { segs.to_f32() } else { 1.0 }
+            dst[i] = ParticleInstance {
+                pos_x: (x0 + x1) * 0.5,
+                pos_y: (y0 + y1) * 0.5,
+                pos_z: (z0 + z1) * 0.5,
+                kind_taper: 2.0 + (w1 / w0),
+                dir_x,
+                dir_y,
+                width: w0,
+                height: core.max_f32(1.0, len),
+                r: (p.color_r[i] + p.color_r[i + 1u64]) * 0.5,
+                g: (p.color_g[i] + p.color_g[i + 1u64]) * 0.5,
+                b: (p.color_b[i] + p.color_b[i + 1u64]) * 0.5,
+                a: (p.alpha[i] + p.alpha[i + 1u64]) * 0.5,
+                u0: i.to_f32() / denom,
+                v0: 0.0,
+                u1: (i + 1u64).to_f32() / denom,
+                v1: 1.0,
+            }
+        }
+        return out_n
+    }
+
+    let out_n = if n < cap { n } else { cap }
+    let is_trail = p.renderer == .SpriteTrail
+    for i in 0u64..out_n {
+        let sz = p.size[i]
+        let px = p.pos_x[i] * ns.x
+        let py = p.pos_y[i] * ns.y
+        let pz = p.pos_z[i] * ns.z
+        if is_trail {
+            let vxi = p.vel_x[i] * ns.x
+            let vyi = p.vel_y[i] * ns.y
+            let spd = core.sqrt_f32(vxi * vxi + vyi * vyi)
+            let dx = if spd > core.EPSILON { vxi / spd } else { 0.0 }
+            let dy = if spd > core.EPSILON { vyi / spd } else { 1.0 }
+            let h = core.clamp_f32(spd * p.op.trail_length, sz, core.max_f32(sz, p.op.trail_max_length))
+            dst[i] = ParticleInstance {
+                pos_x: px, pos_y: py, pos_z: pz, kind_taper: 1.0,
+                dir_x: dx, dir_y: dy, width: sz, height: h,
+                r: p.color_r[i], g: p.color_g[i], b: p.color_b[i], a: p.alpha[i],
+                u0: 0.0, v0: 0.0, u1: 1.0, v1: 1.0,
+            }
+        } else {
+            let r = p.rot[i]
+            dst[i] = ParticleInstance {
+                pos_x: px, pos_y: py, pos_z: pz, kind_taper: 0.0,
+                dir_x: core.sin_f32(r), dir_y: core.cos_f32(r), width: sz, height: sz,
+                r: p.color_r[i], g: p.color_g[i], b: p.color_b[i], a: p.alpha[i],
+                u0: 0.0, v0: 0.0, u1: 1.0, v1: 1.0,
+            }
+        }
+    }
+    out_n
+}
+
+/// Builds a continuous tapered rope ribbon triangle-strip pair array (`2 * count` vertices, 0 alloc).
+pub fn ParticlePool.build_rope_ribbon(p: ParticlePool, mut dst: [RopeVertex]) -> u64 {
+    let n = p.count
+    if n < 2u64 { return 0u64 }
+    let needed = n * 2u64
+    let max_nodes = if needed <= dst.len() { n } else { dst.len() / 2u64 }
+    if max_nodes < 2u64 { return 0u64 }
+    let ns = p.op.non_uniform_scale
+    let denom = (max_nodes - 1u64).to_f32()
+    for i in 0u64..max_nodes {
+        let prev_i = if i == 0u64 { 0u64 } else { i - 1u64 }
+        let next_i = if i + 1u64 < max_nodes { i + 1u64 } else { max_nodes - 1u64 }
+        let dx = (p.pos_x[next_i] - p.pos_x[prev_i]) * ns.x
+        let dy = (p.pos_y[next_i] - p.pos_y[prev_i]) * ns.y
+        let len = core.sqrt_f32(dx * dx + dy * dy)
+        let nx = if len > core.EPSILON { -dy / len } else { 0.0 }
+        let ny = if len > core.EPSILON { dx / len } else { 1.0 }
+        let hw = core.max_f32(p.op.rope_min_width, p.size[i]) * 0.5
+        let cx = p.pos_x[i] * ns.x
+        let cy = p.pos_y[i] * ns.y
+        let cz = p.pos_z[i] * ns.z
+        let u = i.to_f32() / denom
+        let cr = p.color_r[i]
+        let cg = p.color_g[i]
+        let cb = p.color_b[i]
+        let ca = p.alpha[i]
+        dst[i * 2u64] = RopeVertex { x: cx + nx * hw, y: cy + ny * hw, z: cz, u, v: 0.0, r: cr, g: cg, b: cb, a: ca }
+        dst[i * 2u64 + 1u64] = RopeVertex { x: cx - nx * hw, y: cy - ny * hw, z: cz, u, v: 1.0, r: cr, g: cg, b: cb, a: ca }
+    }
+    max_nodes * 2u64
+}

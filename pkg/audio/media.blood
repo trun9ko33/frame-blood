@@ -1,0 +1,404 @@
+/// SMTC / OS media session metadata, filtering, timeline interpolation, and synced lyrics model.
+namespace audio
+
+/// Transport action dispatched to the active OS media session via SMTC.
+@derive(Eq, Copy)
+pub enum MediaTransportCommand {
+    Previous
+    PlayPause
+    Next
+}
+
+/// Filter controlling which OS media sessions are tracked.
+@derive(Eq, Copy)
+pub enum MediaSourceFilter {
+    All
+    Spotify
+    AppleMusic
+}
+
+/// Playback state mapped to Wallpaper Engine's integer protocol constants
+/// (`PLAYBACK_STOPPED = 0`, `PLAYBACK_PLAYING = 1`, `PLAYBACK_PAUSED = 2`).
+@derive(Eq, Copy)
+pub enum MediaPlaybackState {
+    Stopped
+    Playing
+    Paused
+}
+
+/// Returns the integer state expected by Wallpaper Engine's media event API.
+@inline
+pub fn MediaPlaybackState.as_we_u32(s: MediaPlaybackState) -> u32 {
+    match s {
+        .Stopped => 0u32
+        .Playing => 1u32
+        .Paused => 2u32
+    }
+}
+
+/// ASCII case-insensitive substring check without allocating a lowercased copy.
+pub fn contains_ascii_ci(haystack: str, needle: str) -> bool {
+    let h: [u8] = haystack
+    let n: [u8] = needle
+    let hl = h.len()
+    let nl = n.len()
+    if nl == 0u64 { return true }
+    if nl > hl { return false }
+    let limit = hl - nl + 1u64
+    for i in 0u64..limit {
+        let matched: bool = true
+        for j in 0u64..nl {
+            let hb = std.text.ascii_lower(h[i + j])
+            let nb = std.text.ascii_lower(n[j])
+            if hb != nb {
+                matched = false
+                break
+            }
+        }
+        if matched { return true }
+    }
+    false
+}
+
+/// ASCII case-insensitive equality check without allocating.
+pub fn equals_ascii_ci(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len() != bb.len() { return false }
+    let n = ab.len()
+    for i in 0u64..n {
+        if std.text.ascii_lower(ab[i]) != std.text.ascii_lower(bb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` when `source_app_id` looks like a desktop web browser.
+pub fn is_browser_source_id(source_app_id: str) -> bool {
+    contains_ascii_ci(source_app_id, "brave")
+        || contains_ascii_ci(source_app_id, "chrome")
+        || contains_ascii_ci(source_app_id, "msedge")
+        || contains_ascii_ci(source_app_id, "firefox")
+        || contains_ascii_ci(source_app_id, "opera")
+        || contains_ascii_ci(source_app_id, "vivaldi")
+        || contains_ascii_ci(source_app_id, "chromium")
+        || contains_ascii_ci(source_app_id, "zen.exe")
+}
+
+/// Parses a CLI or config string into a `MediaSourceFilter`.
+pub fn MediaSourceFilter.parse(raw: str) -> MediaSourceFilter {
+    let t = raw.trim()
+    if equals_ascii_ci(t, "spotify") {
+        .Spotify
+    } else if equals_ascii_ci(t, "apple_music")
+        || equals_ascii_ci(t, "apple-music")
+        || equals_ascii_ci(t, "applemusic")
+        || equals_ascii_ci(t, "apple")
+        || equals_ascii_ci(t, "itunes") {
+        .AppleMusic
+    } else {
+        .All
+    }
+}
+
+/// Returns the canonical serialized key (`"all"`, `"spotify"`, `"apple_music"`).
+pub fn MediaSourceFilter.as_str(f: MediaSourceFilter) -> str {
+    match f {
+        .All => "all"
+        .Spotify => "spotify"
+        .AppleMusic => "apple_music"
+    }
+}
+
+/// Returns a human-readable display label for `f`.
+pub fn MediaSourceFilter.label(f: MediaSourceFilter) -> str {
+    match f {
+        .All => "Any App"
+        .Spotify => "Spotify"
+        .AppleMusic => "Apple Music"
+    }
+}
+
+/// Returns `true` when `source_app_id` matches this filter.
+pub fn MediaSourceFilter.matches(f: MediaSourceFilter, source_app_id: str) -> bool {
+    match f {
+        .All => true
+        .Spotify => contains_ascii_ci(source_app_id, "spotify")
+        .AppleMusic => {
+            contains_ascii_ci(source_app_id, "applemusic")
+                || contains_ascii_ci(source_app_id, "apple music")
+                || contains_ascii_ci(source_app_id, "itunes")
+        }
+    }
+}
+
+/// Returns `true` when `source_app_id` matches both this filter and browser-exclusion policy.
+pub fn MediaSourceFilter.matches_with_options(
+    f: MediaSourceFilter,
+    source_app_id: str,
+    exclude_browsers: bool,
+) -> bool {
+    if exclude_browsers && is_browser_source_id(source_app_id) {
+        return false
+    }
+    f.matches(source_app_id)
+}
+
+/// One time-stamped lyric line (sorted ascending by `time_sec`).
+pub struct LyricLine {
+    pub time_sec: f64 = 0.0
+    pub text: str = ""
+}
+
+pub fn LyricLine.new(time_sec: f64, text: str) -> LyricLine {
+    LyricLine { time_sec, text: text.clone() }
+}
+
+/// Snapshot of currently playing media metadata, timeline, artwork revision, and optional lyrics.
+pub struct MediaMetadataSnapshot {
+    pub title: str = ""
+    pub artist: str = ""
+    pub sub_title: str = ""
+    pub album_title: str = ""
+    pub album_artist: str = ""
+    pub source_app_id: str = ""
+    pub state: MediaPlaybackState = .Stopped
+    pub position_sec: f64 = 0.0
+    pub duration_sec: f64 = 0.0
+    pub timeline_captured_sec: f64 = 0.0
+    pub thumbnail_rev: u64 = 0
+    pub thumbnail_len: u64 = 0
+    pub lyrics: Vec<LyricLine>
+}
+
+pub fn MediaMetadataSnapshot.empty() -> MediaMetadataSnapshot {
+    MediaMetadataSnapshot {
+        title: "",
+        artist: "",
+        sub_title: "",
+        album_title: "",
+        album_artist: "",
+        source_app_id: "",
+        state: .Stopped,
+        position_sec: 0.0,
+        duration_sec: 0.0,
+        timeline_captured_sec: 0.0,
+        thumbnail_rev: 0u64,
+        thumbnail_len: 0u64,
+        lyrics: [],
+    }
+}
+
+/// Returns `true` if metadata, source app, playback state, or thumbnail revision differs
+/// (ignoring routine timeline position ticks).
+pub fn MediaMetadataSnapshot.metadata_or_state_differs(
+    a: MediaMetadataSnapshot,
+    b: MediaMetadataSnapshot,
+) -> bool {
+    a.title != b.title
+        || a.artist != b.artist
+        || a.sub_title != b.sub_title
+        || a.album_title != b.album_title
+        || a.album_artist != b.album_artist
+        || a.source_app_id != b.source_app_id
+        || a.state != b.state
+        || a.thumbnail_rev != b.thumbnail_rev
+}
+
+/// Returns `true` when both snapshots refer to the same track (avoids re-fetching artwork).
+pub fn MediaMetadataSnapshot.has_same_track_key(
+    a: MediaMetadataSnapshot,
+    b: MediaMetadataSnapshot,
+) -> bool {
+    a.title == b.title
+        && a.artist == b.artist
+        && a.album_title == b.album_title
+        && a.source_app_id == b.source_app_id
+}
+
+/// Returns `true` when the snapshot contains any non-empty title or artist.
+pub fn MediaMetadataSnapshot.has_track_info(s: MediaMetadataSnapshot) -> bool {
+    !s.title.trim().is_empty() || !s.artist.trim().is_empty()
+}
+
+/// Returns a friendly display label inferred from `source_app_id`.
+pub fn MediaMetadataSnapshot.friendly_source_name(s: MediaMetadataSnapshot) -> str {
+    if s.source_app_id.is_empty() {
+        ""
+    } else if contains_ascii_ci(s.source_app_id, "spotify") {
+        "Spotify"
+    } else if contains_ascii_ci(s.source_app_id, "applemusic")
+        || contains_ascii_ci(s.source_app_id, "apple music") {
+        "Apple Music"
+    } else if contains_ascii_ci(s.source_app_id, "itunes") {
+        "iTunes"
+    } else if contains_ascii_ci(s.source_app_id, "chrome") {
+        "Chrome"
+    } else if contains_ascii_ci(s.source_app_id, "msedge")
+        || contains_ascii_ci(s.source_app_id, "edge") {
+        "Edge"
+    } else if contains_ascii_ci(s.source_app_id, "firefox") {
+        "Firefox"
+    } else if contains_ascii_ci(s.source_app_id, "brave") {
+        "Brave"
+    } else if contains_ascii_ci(s.source_app_id, "vlc") {
+        "VLC"
+    } else {
+        "Media"
+    }
+}
+
+/// Interpolates playback position smoothly at wall-clock timestamp `now_sec`.
+/// Advances only while `state == .Playing` and clamps to `[0.0, duration_sec]` when duration is known.
+pub fn MediaMetadataSnapshot.interpolated_position(
+    s: MediaMetadataSnapshot,
+    now_sec: f64,
+) -> f64 {
+    let base = if s.position_sec < 0.0 { 0.0 } else { s.position_sec }
+    let pos = if s.state == .Playing && now_sec > s.timeline_captured_sec {
+        base + (now_sec - s.timeline_captured_sec)
+    } else {
+        base
+    }
+    if s.duration_sec > 0.0 && pos > s.duration_sec {
+        s.duration_sec
+    } else if pos < 0.0 {
+        0.0
+    } else {
+        pos
+    }
+}
+
+/// Normalized track progress in `[0.0, 1.0]` at timestamp `now_sec`.
+pub fn MediaMetadataSnapshot.progress_01(s: MediaMetadataSnapshot, now_sec: f64) -> f32 {
+    if s.duration_sec <= 0.0 { return 0.0 }
+    let p = s.interpolated_position(now_sec) / s.duration_sec
+    core.clamp_f32(p.to_f32(), 0.0, 1.0)
+}
+
+/// Binary-searches sorted `lyrics` for the active line index at `now_sec`.
+pub fn MediaMetadataSnapshot.active_lyric_index(
+    s: MediaMetadataSnapshot,
+    now_sec: f64,
+) -> Option<u64> {
+    let n = s.lyrics.len()
+    if n == 0u64 { return .None }
+    let pos = s.interpolated_position(now_sec)
+    if pos < s.lyrics[0u64].time_sec {
+        return .None
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo + 1u64 < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if s.lyrics[mid].time_sec <= pos {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    .Some(lo)
+}
+
+/// Tracks monotonic metadata and timeline revisions for lock-free change detection.
+pub struct MediaStateStore {
+    pub snapshot: MediaMetadataSnapshot
+    pub revision: u64 = 0
+    pub timeline_revision: u64 = 0
+    pub source_filter: MediaSourceFilter = .All
+    pub exclude_browsers: bool = false
+}
+
+pub fn MediaStateStore.new() -> MediaStateStore {
+    MediaStateStore {
+        snapshot: MediaMetadataSnapshot.empty(),
+        revision: 0u64,
+        timeline_revision: 0u64,
+        source_filter: .All,
+        exclude_browsers: false,
+    }
+}
+
+/// Applies a new metadata snapshot if it passes the active source filter.
+/// Returns `true` when track metadata/state changed (incrementing `revision`).
+pub fn MediaStateStore.apply_metadata(
+    mut store: MediaStateStore,
+    title: str,
+    artist: str,
+    sub_title: str,
+    album_title: str,
+    album_artist: str,
+    source_app_id: str,
+    state: MediaPlaybackState,
+) -> bool {
+    if !source_app_id.is_empty()
+        && !store.source_filter.matches_with_options(source_app_id, store.exclude_browsers) {
+        return false
+    }
+    let same_track = store.snapshot.title == title
+        && store.snapshot.artist == artist
+        && store.snapshot.album_title == album_title
+        && store.snapshot.source_app_id == source_app_id
+    let changed = !same_track
+        || store.snapshot.sub_title != sub_title
+        || store.snapshot.album_artist != album_artist
+        || store.snapshot.state != state
+    store.snapshot.title = title.clone()
+    store.snapshot.artist = artist.clone()
+    store.snapshot.sub_title = sub_title.clone()
+    store.snapshot.album_title = album_title.clone()
+    store.snapshot.album_artist = album_artist.clone()
+    store.snapshot.source_app_id = source_app_id.clone()
+    store.snapshot.state = state
+    if !same_track {
+        store.snapshot.lyrics.clear()
+        store.snapshot.thumbnail_len = 0u64
+        store.snapshot.position_sec = 0.0
+        store.snapshot.duration_sec = 0.0
+    }
+    if changed {
+        store.revision += 1u64
+    }
+    changed
+}
+
+/// Updates timeline position/duration at `captured_sec` and increments `timeline_revision`.
+pub fn MediaStateStore.update_timeline(
+    mut store: MediaStateStore,
+    position_sec: f64,
+    duration_sec: f64,
+    captured_sec: f64,
+) -> bool {
+    let pos_changed = std.f64.to_bits(store.snapshot.position_sec) != std.f64.to_bits(position_sec)
+    let dur_changed = std.f64.to_bits(store.snapshot.duration_sec) != std.f64.to_bits(duration_sec)
+    store.snapshot.position_sec = position_sec
+    store.snapshot.duration_sec = duration_sec
+    store.snapshot.timeline_captured_sec = captured_sec
+    if pos_changed || dur_changed {
+        store.timeline_revision += 1u64
+        true
+    } else {
+        false
+    }
+}
+
+/// Records an updated album-art thumbnail byte length and bumps both `thumbnail_rev` and `revision`.
+pub fn MediaStateStore.mark_thumbnail_updated(
+    mut store: MediaStateStore,
+    byte_len: u64,
+) {
+    store.snapshot.thumbnail_rev += 1u64
+    store.snapshot.thumbnail_len = byte_len
+    store.revision += 1u64
+}
+
+/// Clears active track info and bumps `revision` when media stops or session disappears.
+pub fn MediaStateStore.clear(mut store: MediaStateStore) {
+    let had = store.snapshot.has_track_info() || store.snapshot.state != .Stopped
+    store.snapshot = MediaMetadataSnapshot.empty()
+    if had {
+        store.revision += 1u64
+        store.timeline_revision += 1u64
+    }
+}

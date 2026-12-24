@@ -1,0 +1,431 @@
+/// Zero-allocation automatic pause and mute rule engine matching `frame-rust/crates/desktop-host/src/pause.rs`.
+/// Ignores Explorer shell windows and tool/no-activate/click-through desktop replacements (`#49`).
+namespace desktop
+
+// Win32 window style constants used for pure-Blood window classification.
+pub const WS_DISABLED: u32 = 0x0800_0000u32
+pub const WS_EX_TOOLWINDOW: u32 = 0x0000_0080u32
+pub const WS_EX_TRANSPARENT: u32 = 0x0000_0020u32
+pub const WS_EX_LAYERED: u32 = 0x0008_0000u32
+pub const WS_EX_NOACTIVATE: u32 = 0x0800_0000u32
+pub const LWA_ALPHA: u32 = 0x0000_0002u32
+
+/// Scope for fullscreen and maximized automatic pause rules.
+@derive(Eq, Copy)
+pub enum FullscreenScope {
+    PerMonitor
+    AllMonitors
+}
+
+/// Per-application foreground override action.
+@derive(Eq, Copy)
+pub enum AppRuleAction {
+    Pause
+    KeepRunning
+    Mute
+}
+
+/// Pre-hashed per-application foreground override rule (zero-alloc case-insensitive matching).
+@derive(Eq, Copy)
+pub struct AppRule {
+    pub exe_hash: u64 = 0
+    pub action: AppRuleAction = .KeepRunning
+}
+
+/// Automatic pause and audio mute policy.
+@derive(Eq, Copy)
+pub struct PausePolicy {
+    pub pause_on_fullscreen: bool = true
+    pub pause_on_maximized: bool = true
+    pub pause_on_battery_saver: bool = true
+    pub pause_on_battery: bool = false
+    pub pause_on_lock_screen: bool = true
+    pub mute_on_other_audio: bool = false
+    pub fullscreen_scope: FullscreenScope = .PerMonitor
+    pub fullscreen_tolerance_px: i32 = 2
+    pub maximized_tolerance_px: i32 = 12
+}
+
+pub fn PausePolicy.default() -> PausePolicy {
+    PausePolicy {
+        pause_on_fullscreen: true,
+        pause_on_maximized: true,
+        pause_on_battery_saver: true,
+        pause_on_battery: false,
+        pause_on_lock_screen: true,
+        mute_on_other_audio: false,
+        fullscreen_scope: .PerMonitor,
+        fullscreen_tolerance_px: 2,
+        maximized_tolerance_px: 12,
+    }
+}
+
+pub fn PausePolicy.disabled() -> PausePolicy {
+    PausePolicy {
+        pause_on_fullscreen: false,
+        pause_on_maximized: false,
+        pause_on_battery_saver: false,
+        pause_on_battery: false,
+        pause_on_lock_screen: false,
+        mute_on_other_audio: false,
+        fullscreen_scope: .PerMonitor,
+        fullscreen_tolerance_px: 2,
+        maximized_tolerance_px: 12,
+    }
+}
+
+/// Reason a monitor is paused or active.
+@derive(Eq, Copy)
+pub enum PauseReason {
+    Active
+    SessionLocked
+    BatterySaver
+    OnBattery
+    AppRulePause
+    ExclusiveFullscreen
+    BorderlessFullscreen
+    MaximizedWindow
+}
+
+@inline
+pub fn PauseReason.is_paused(r: PauseReason) -> bool {
+    match r {
+        .Active => false
+        _ => true
+    }
+}
+
+/// Automatic audio mute decision for the current tick.
+@derive(Eq, Copy)
+pub enum AudioAction {
+    Active
+    MutedByOtherAudio
+    MutedByAppRule
+}
+
+@inline
+pub fn AudioAction.is_muted(a: AudioAction) -> bool {
+    match a {
+        .Active => false
+        _ => true
+    }
+}
+
+/// Combined per-monitor pause and audio evaluation outcome (`@derive(Copy)`).
+@derive(Eq, Copy)
+pub struct PauseResult {
+    pub reason: PauseReason = .Active
+    pub audio: AudioAction = .Active
+}
+
+/// Snapshot of the active foreground window used by pure pause-rule evaluation.
+@derive(Eq, Copy)
+pub struct ForegroundWindowSnapshot {
+    pub present: bool = false
+    pub monitor_handle: i64 = 0
+    pub bounds: PixelRect = PixelRect { left: 0, top: 0, right: 0, bottom: 0 }
+    pub style: u32 = 0
+    pub ex_style: u32 = 0
+    pub cloaked: bool = false
+    pub minimized: bool = false
+    pub has_owner: bool = false
+    pub is_shell_class: bool = false
+    pub layered_alpha_flags: u32 = 0
+    pub layered_alpha: u8 = 255
+    pub exe_hash: u64 = 0
+}
+
+/// System-wide signals polled each pause tick (entirely `Copy`, zero heap allocation).
+@derive(Eq, Copy)
+pub struct PauseSignals {
+    pub session_locked: bool = false
+    pub battery_saver_active: bool = false
+    pub on_battery_power: bool = false
+    pub exclusive_fullscreen: bool = false
+    pub other_audio_active: bool = false
+    pub fg: ForegroundWindowSnapshot = ForegroundWindowSnapshot {
+        present: false,
+        monitor_handle: 0,
+        bounds: PixelRect { left: 0, top: 0, right: 0, bottom: 0 },
+        style: 0,
+        ex_style: 0,
+        cloaked: false,
+        minimized: false,
+        has_owner: false,
+        is_shell_class: false,
+        layered_alpha_flags: 0,
+        layered_alpha: 255,
+        exe_hash: 0,
+    }
+}
+
+/// Per-monitor input record for steady-state pause evaluation.
+@derive(Eq, Copy)
+pub struct MonitorPauseInput {
+    pub handle: i64 = 0
+    pub bounds: PixelRect = PixelRect { left: 0, top: 0, right: 0, bottom: 0 }
+    pub has_maximized_window: bool = false
+    pub has_fullscreen_window: bool = false
+}
+
+/// Hashes the ASCII-lowercased basename of an executable path via FNV1a-64 with zero heap allocs.
+@overflow(wrap)
+pub fn hash_exe_basename_ci(path: str) -> u64 {
+    let bytes: [u8] = path
+    let n = bytes.len()
+    let start: u64 = 0u64
+    for i in 0u64..n {
+        let b = bytes[i]
+        if b == 92u8 || b == 47u8 {
+            start = i + 1u64
+        }
+    }
+    let end = n
+    while start < end && (bytes[start] == 32u8 || bytes[start] == 9u8) {
+        start += 1u64
+    }
+    while end > start && (bytes[end - 1u64] == 32u8 || bytes[end - 1u64] == 9u8) {
+        end -= 1u64
+    }
+    let h = core.FNV64_OFFSET
+    for i in start..end {
+        let b = bytes[i]
+        let lower = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        h = (h ^ lower.to_u64()) * core.FNV64_PRIME
+    }
+    h
+}
+
+/// Creates a pre-hashed per-app rule from an executable path or basename.
+pub fn AppRule.from_exe(exe_name: str, action: AppRuleAction) -> AppRule {
+    AppRule { exe_hash: hash_exe_basename_ci(exe_name), action }
+}
+
+/// Tool, no-activate, and click-through windows are desktop replacements, docks, and overlays (`#49`).
+@inline
+pub fn is_overlay_tool_window(ex_style: u32) -> bool {
+    (ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT)) != 0u32
+}
+
+/// Returns `true` when a window must be ignored by fullscreen/maximized pause detection (`#49`).
+@inline
+pub fn should_ignore_window(w: ForegroundWindowSnapshot) -> bool {
+    if w.minimized || w.cloaked || w.has_owner || w.is_shell_class {
+        return true
+    }
+    if (w.style & WS_DISABLED) != 0u32 {
+        return true
+    }
+    if is_overlay_tool_window(w.ex_style) {
+        return true
+    }
+    if (w.ex_style & WS_EX_LAYERED) != 0u32
+        && (w.layered_alpha_flags & LWA_ALPHA) != 0u32
+        && w.layered_alpha < 16u8
+    {
+        return true
+    }
+    false
+}
+
+/// Matches the 20 Windows Explorer / DWM shell window classes ignored by `pause.rs`.
+pub fn is_shell_class_name(cls: str) -> bool {
+    match cls {
+        "Progman" => true
+        "WorkerW" => true
+        "SHELLDLL_DefView" => true
+        "Shell_TrayWnd" => true
+        "Shell_SecondaryTrayWnd" => true
+        "DummyDWMListenerWindow" => true
+        "EdgeUiInputTopWndClass" => true
+        "MultitaskingViewFrame" => true
+        "Windows.UI.Core.CoreWindow" => true
+        "XamlExplorerHostIslandWindow" => true
+        "Xaml_WindowedPopupClass" => true
+        "TopLevelWindowForOverflowXamlIsland" => true
+        "ForegroundStaging" => true
+        "SysDragImage" => true
+        "Shell_InputSwitchTopLevelWindow" => true
+        "ApplicationManager_DesktopShellWindow" => true
+        "Windows.UI.Input.InputSite.WindowClass" => true
+        "TaskListThumbnailWnd" => true
+        "NativeHWNDHost" => true
+        "Ghost" => true
+        _ => false
+    }
+}
+
+@inline
+priv fn fg_is_valid(fg: ForegroundWindowSnapshot) -> bool {
+    fg.present && !should_ignore_window(fg)
+}
+
+priv fn find_fg_rule(fg: ForegroundWindowSnapshot, rules: [AppRule]) -> Option<AppRuleAction> {
+    if !fg.present || fg.exe_hash == 0u64 {
+        return .None
+    }
+    for i in 0u64..rules.len() {
+        if rules[i].exe_hash == fg.exe_hash {
+            return .Some(rules[i].action)
+        }
+    }
+    .None
+}
+
+/// Evaluates whether wallpaper audio should be muted for the current signals and app rules.
+pub fn evaluate_audio_action(rules: [AppRule], signals: PauseSignals, policy: PausePolicy) -> AudioAction {
+    if find_fg_rule(signals.fg, rules) is .Some(action) {
+        if action == .Mute {
+            return .MutedByAppRule
+        }
+    }
+    if policy.mute_on_other_audio && signals.other_audio_active {
+        return .MutedByOtherAudio
+    }
+    .Active
+}
+
+@inline
+priv fn fg_covers_monitor(m: MonitorPauseInput, fg: ForegroundWindowSnapshot, tol: i32) -> bool {
+    if m.has_fullscreen_window {
+        return true
+    }
+    if !fg_is_valid(fg) {
+        return false
+    }
+    fg.monitor_handle == m.handle && m.bounds.is_covered_by(fg.bounds, tol)
+}
+
+/// Zero-allocation steady-state pause evaluation across `monitors`, writing results into `out`.
+/// Returns the number of monitor entries written (`min(monitors.len(), out.len())`).
+pub fn evaluate_monitor_pause_into(
+    monitors: [MonitorPauseInput],
+    rules: [AppRule],
+    signals: PauseSignals,
+    policy: PausePolicy,
+    mut out: [PauseResult],
+) -> u64 {
+    let n = if monitors.len() < out.len() { monitors.len() } else { out.len() }
+    let audio = evaluate_audio_action(rules, signals, policy)
+
+    if policy.pause_on_lock_screen && signals.session_locked {
+        for i in 0u64..n {
+            out[i] = PauseResult { reason: .SessionLocked, audio }
+        }
+        return n
+    }
+    if policy.pause_on_battery_saver && signals.battery_saver_active {
+        for i in 0u64..n {
+            out[i] = PauseResult { reason: .BatterySaver, audio }
+        }
+        return n
+    }
+    if policy.pause_on_battery && signals.on_battery_power {
+        for i in 0u64..n {
+            out[i] = PauseResult { reason: .OnBattery, audio }
+        }
+        return n
+    }
+
+    let fg_valid = fg_is_valid(signals.fg)
+    let fg_rule = find_fg_rule(signals.fg, rules)
+    if fg_rule is .Some(action) {
+        if action == .Pause {
+            for i in 0u64..n {
+                out[i] = PauseResult { reason: .AppRulePause, audio }
+            }
+            return n
+        }
+    }
+
+    let has_keep_running = match fg_rule {
+        .Some(.KeepRunning) => fg_valid
+        _ => false
+    }
+    let keep_mon = if has_keep_running { signals.fg.monitor_handle } else { 0i64 }
+
+    let any_borderless = false
+    let any_maximized = false
+    if policy.pause_on_fullscreen {
+        for i in 0u64..n {
+            let m = monitors[i]
+            let is_keep = has_keep_running && m.handle == keep_mon
+            if !is_keep && (m.has_fullscreen_window || (!has_keep_running && fg_covers_monitor(m, signals.fg, policy.fullscreen_tolerance_px))) {
+                any_borderless = true
+                break
+            }
+        }
+    }
+    if policy.pause_on_maximized {
+        for i in 0u64..n {
+            let m = monitors[i]
+            let is_keep = has_keep_running && m.handle == keep_mon
+            if !is_keep && m.has_maximized_window {
+                any_maximized = true
+                break
+            }
+        }
+    }
+
+    for i in 0u64..n {
+        let m = monitors[i]
+        let fg_keep_here = has_keep_running && m.handle == keep_mon
+        let reason: PauseReason = if fg_keep_here {
+            .Active
+        } else if policy.pause_on_fullscreen && signals.exclusive_fullscreen && !has_keep_running {
+            match policy.fullscreen_scope {
+                .AllMonitors => .ExclusiveFullscreen
+                .PerMonitor => {
+                    if fg_valid {
+                        if signals.fg.monitor_handle == m.handle {
+                            .ExclusiveFullscreen
+                        } else {
+                            .Active
+                        }
+                    } else {
+                        .ExclusiveFullscreen
+                    }
+                }
+            }
+        } else if any_borderless {
+            match policy.fullscreen_scope {
+                .AllMonitors => .BorderlessFullscreen
+                .PerMonitor => {
+                    if fg_covers_monitor(m, signals.fg, policy.fullscreen_tolerance_px) {
+                        .BorderlessFullscreen
+                    } else if policy.pause_on_maximized && m.has_maximized_window {
+                        .MaximizedWindow
+                    } else {
+                        .Active
+                    }
+                }
+            }
+        } else if any_maximized {
+            match policy.fullscreen_scope {
+                .AllMonitors => .MaximizedWindow
+                .PerMonitor => {
+                    if m.has_maximized_window { .MaximizedWindow } else { .Active }
+                }
+            }
+        } else {
+            .Active
+        }
+        out[i] = PauseResult { reason, audio }
+    }
+    n
+}
+
+/// Convenience helper evaluating one monitor inside a topology slice with zero heap allocation.
+pub fn evaluate_single_monitor(
+    m: MonitorPauseInput,
+    all_monitors: [MonitorPauseInput],
+    rules: [AppRule],
+    signals: PauseSignals,
+    policy: PausePolicy,
+) -> PauseResult {
+    let buf: [PauseResult; 1] = [PauseResult { reason: .Active, audio: .Active }]
+    let single: [MonitorPauseInput; 1] = [m]
+    let _ = all_monitors
+    let _ = evaluate_monitor_pause_into(single, rules, signals, policy, mut buf)
+    buf[0]
+}

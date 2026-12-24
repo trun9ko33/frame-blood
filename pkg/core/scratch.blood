@@ -1,0 +1,190 @@
+/// Reusable scratch byte buffer and linear bump arena over `Vec<u8>`.
+/// Call `reset()` between frames to reuse allocated capacity with zero heap allocations.
+namespace core
+
+/// Reusable growable byte buffer with explicit little-endian writers.
+pub struct ScratchBuf {
+    pub data: Vec<u8>
+}
+
+pub fn ScratchBuf.new() -> ScratchBuf {
+    ScratchBuf { data: [] }
+}
+
+pub fn ScratchBuf.with_capacity(cap: u64) -> ScratchBuf {
+    ScratchBuf { data: Vec.with_capacity<u8>(cap) }
+}
+
+@inline
+pub fn ScratchBuf.len(b: ScratchBuf) -> u64 { b.data.len() }
+
+@inline
+pub fn ScratchBuf.is_empty(b: ScratchBuf) -> bool { b.data.is_empty() }
+
+@inline
+pub fn ScratchBuf.clear(mut b: ScratchBuf) { b.data.clear() }
+
+@inline
+pub fn ScratchBuf.reserve(mut b: ScratchBuf, spare: u64) { b.data.reserve(spare) }
+
+@inline
+pub fn ScratchBuf.view_of(b: ScratchBuf) -> [u8] { b.data.view_of() }
+
+@inline
+pub fn ScratchBuf.slice_mut(mut b: ScratchBuf, start: u64, end: u64) -> [u8] {
+    b.data.items.slice_mut(start, end)
+}
+
+@inline
+pub fn ScratchBuf.push_byte(mut b: ScratchBuf, v: u8) {
+    b.data.push(v)
+}
+
+pub fn ScratchBuf.push_bytes(mut b: ScratchBuf, src: [u8]) {
+    let n = src.len()
+    b.data.reserve(n)
+    for i in 0u64..n {
+        b.data.push(src[i])
+    }
+}
+
+pub fn ScratchBuf.push_u16_le(mut b: ScratchBuf, v: u16) {
+    b.data.push((v & 0xFFu16).to_u8())
+    b.data.push(((v >> 8) & 0xFFu16).to_u8())
+}
+
+pub fn ScratchBuf.push_u32_le(mut b: ScratchBuf, v: u32) {
+    b.data.push((v & 0xFFu32).to_u8())
+    b.data.push(((v >> 8) & 0xFFu32).to_u8())
+    b.data.push(((v >> 16) & 0xFFu32).to_u8())
+    b.data.push(((v >> 24) & 0xFFu32).to_u8())
+}
+
+pub fn ScratchBuf.push_u64_le(mut b: ScratchBuf, v: u64) {
+    b.push_u32_le((v & 0xFFFF_FFFFu64).to_u32())
+    b.push_u32_le((v >> 32).to_u32())
+}
+
+pub fn ScratchBuf.push_f32_le(mut b: ScratchBuf, v: f32) {
+    b.push_u32_le(std.f32.to_bits(v))
+}
+
+/// Linear bump arena backed by a single reusable `Vec<u8>`.
+/// Returns aligned `(offset)` handles into `buf`, keeping zero aliasing and zero per-frame mallocs.
+pub struct BumpArena {
+    pub buf: Vec<u8>
+    pub cursor: u64 = 0
+}
+
+pub fn BumpArena.new() -> BumpArena {
+    BumpArena { buf: [], cursor: 0 }
+}
+
+pub fn BumpArena.with_capacity(cap: u64) -> BumpArena {
+    let v: Vec<u8> = Vec.with_capacity<u8>(cap)
+    BumpArena { buf: v, cursor: 0 }
+}
+
+/// Pre-allocates and zero-initializes a fixed-capacity arena so `alloc` never grows the `Vec`.
+pub fn BumpArena.fixed(cap: u64) -> BumpArena {
+    let v: Vec<u8> = Vec.with_capacity<u8>(cap)
+    for i in 0u64..cap {
+        let _ = i
+        v.push(0u8)
+    }
+    BumpArena { buf: v, cursor: 0 }
+}
+
+@inline
+pub fn BumpArena.used(a: BumpArena) -> u64 { a.cursor }
+
+@inline
+pub fn BumpArena.backing_len(a: BumpArena) -> u64 { a.buf.len() }
+
+@inline
+pub fn BumpArena.remaining(a: BumpArena) -> u64 {
+    let n = a.buf.len()
+    if a.cursor >= n { 0 } else { n - a.cursor }
+}
+
+@inline
+pub fn BumpArena.reset(mut a: BumpArena) { a.cursor = 0 }
+
+@inline
+pub fn BumpArena.save(a: BumpArena) -> u64 { a.cursor }
+
+pub fn BumpArena.restore(mut a: BumpArena, mark: u64) {
+    if mark <= a.cursor {
+        a.cursor = mark
+    }
+}
+
+priv fn is_power_of_two(x: u64) -> bool {
+    x != 0u64 && (x & (x - 1u64)) == 0u64
+}
+
+priv fn align_up(offset: u64, align: u64) -> u64 fails { Error } {
+    if !is_power_of_two(align) {
+        fail .InvalidAlign { align }
+    }
+    let mask = align - 1u64
+    if offset > std.u64.MAX - mask {
+        fail .Overflow
+    }
+    (offset + mask) & (std.u64.MAX - mask)
+}
+
+/// Allocates `size` bytes aligned to `align` from pre-backed capacity without growing `buf`.
+/// Fails with `.ArenaFull` if insufficient space remains.
+pub fn BumpArena.alloc_fixed(mut a: BumpArena, size: u64, align: u64) -> u64 fails { Error } {
+    let start = align_up(a.cursor, align)?
+    if size > std.u64.MAX - start {
+        fail .Overflow
+    }
+    let end = start + size
+    let cap = a.buf.len()
+    if end > cap {
+        let avail = if start >= cap { 0u64 } else { cap - start }
+        fail .ArenaFull { needed: size, available: avail }
+    }
+    a.cursor = end
+    start
+}
+
+/// Allocates `size` bytes aligned to `align`, growing the backing buffer with zeroes if needed.
+pub fn BumpArena.alloc(mut a: BumpArena, size: u64, align: u64) -> u64 fails { Error } {
+    let start = align_up(a.cursor, align)?
+    if size > std.u64.MAX - start {
+        fail .Overflow
+    }
+    let end = start + size
+    let cur_len = a.buf.len()
+    if end > cur_len {
+        let extra = end - cur_len
+        a.buf.reserve(extra)
+        for i in 0u64..extra {
+            let _ = i
+            a.buf.push(0u8)
+        }
+    }
+    a.cursor = end
+    start
+}
+
+/// Copies `src` into the arena with 1-byte alignment and returns its starting offset.
+pub fn BumpArena.push_bytes(mut a: BumpArena, src: [u8]) -> u64 fails { Error } {
+    let off = a.alloc(src.len(), 1u64)?
+    let dst = a.buf.items.slice_mut(off, off + src.len())
+    let _ = std.slice.copy_bytes(mut dst, src)
+    off
+}
+
+@inline
+pub fn BumpArena.slice(a: BumpArena, offset: u64, len: u64) -> [u8] {
+    a.buf.view_of()[offset..offset + len]
+}
+
+@inline
+pub fn BumpArena.slice_mut(mut a: BumpArena, offset: u64, len: u64) -> [u8] {
+    a.buf.items.slice_mut(offset, offset + len)
+}

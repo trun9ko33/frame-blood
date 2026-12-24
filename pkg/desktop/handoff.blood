@@ -1,0 +1,269 @@
+/// 2-process wallpaper worker handoff state machine with 60s heavy-scene overlap (`#86`),
+/// crash rollback, and deterministic `--ready-event` naming.
+namespace desktop
+
+/// Maximum overlap wait before retiring an un-signaled previous worker (`#86`).
+pub const HEAVY_SCENE_OVERLAP_TIMEOUT_MS: u64 = 60_000u64
+
+/// Lifecycle state of a monitored display's 2-process handoff controller.
+@derive(Eq, Copy)
+pub enum HandoffState {
+    Starting
+    Switching
+    Confirmed
+    RollingBack
+    Paused
+    Stopped
+}
+
+/// External event fed into the handoff state machine.
+@derive(Eq, Copy)
+pub enum HandoffEvent {
+    SpawnInitial { gen: u64, pid: u32, now_ms: u64 }
+    SwitchRequested { gen: u64, pid: u32, now_ms: u64 }
+    ReadySignaled { gen: u64 }
+    WorkerCrashed { gen: u64, exit_code: i32 }
+    Tick { now_ms: u64 }
+    Pause
+    Resume
+    Stop
+}
+
+/// Supervisor directive emitted by each state transition.
+@derive(Eq, Copy)
+pub enum HandoffDirective {
+    None
+    WaitForReady { gen: u64 }
+    NotifyReady { gen: u64 }
+    RetireOld { old_gen: u64, old_pid: u32 }
+    ForceRetireOldTimeout { old_gen: u64, old_pid: u32 }
+    RollbackToOld { old_gen: u64, old_pid: u32, exit_code: i32 }
+    RestartAfterCrash { crashed_gen: u64, exit_code: i32 }
+    StopAll
+}
+
+/// Pure, zero-allocation state machine tracking active, pending, and retiring worker generations.
+@derive(Eq)
+pub struct HandoffMachine {
+    pub state: HandoffState = .Stopped
+    pub active_gen: u64 = 0
+    pub active_pid: u32 = 0
+    pub pending_gen: u64 = 0
+    pub pending_pid: u32 = 0
+    pub retiring_gen: u64 = 0
+    pub retiring_pid: u32 = 0
+    pub started_at_ms: u64 = 0
+    pub overlap_timeout_ms: u64 = HEAVY_SCENE_OVERLAP_TIMEOUT_MS
+    pub last_exit_code: i32 = 0
+    pub rollback_count: u32 = 0
+    pub timeout_count: u32 = 0
+    pub crash_count: u32 = 0
+}
+
+pub fn HandoffMachine.new() -> HandoffMachine {
+    HandoffMachine {
+        state: .Stopped,
+        active_gen: 0u64,
+        active_pid: 0u32,
+        pending_gen: 0u64,
+        pending_pid: 0u32,
+        retiring_gen: 0u64,
+        retiring_pid: 0u32,
+        started_at_ms: 0u64,
+        overlap_timeout_ms: HEAVY_SCENE_OVERLAP_TIMEOUT_MS,
+        last_exit_code: 0i32,
+        rollback_count: 0u32,
+        timeout_count: 0u32,
+        crash_count: 0u32,
+    }
+}
+
+/// Formats the deterministic Win32 named event passed via `--ready-event <name>`.
+pub fn format_ready_event_name(prefix: str, monitor_slot: u32, gen: u64, pid: u32) -> str {
+    let out: str = if prefix.is_empty() { "Local\\frame-blood-ready" } else { prefix.clone() }
+    out.push("-")
+    std.text.push_u64(mut out, pid.to_u64())
+    out.push("-")
+    std.text.push_u64(mut out, monitor_slot.to_u64())
+    out.push("-")
+    std.text.push_u64(mut out, gen)
+    out
+}
+
+/// Advances the handoff state machine in response to `ev` and returns the supervisor directive.
+pub fn HandoffMachine.step(mut m: HandoffMachine, ev: HandoffEvent) -> HandoffDirective {
+    match ev {
+        .Stop => {
+            m.state = .Stopped
+            m.active_gen = 0u64
+            m.active_pid = 0u32
+            m.pending_gen = 0u64
+            m.pending_pid = 0u32
+            m.retiring_gen = 0u64
+            m.retiring_pid = 0u32
+            .StopAll
+        }
+        .SpawnInitial { gen, pid, now_ms } => {
+            m.state = .Starting
+            m.pending_gen = gen
+            m.pending_pid = pid
+            m.retiring_gen = 0u64
+            m.retiring_pid = 0u32
+            m.started_at_ms = now_ms
+            .WaitForReady { gen }
+        }
+        .SwitchRequested { gen, pid, now_ms } => {
+            if m.active_gen != 0u64 {
+                m.retiring_gen = m.active_gen
+                m.retiring_pid = m.active_pid
+                m.pending_gen = gen
+                m.pending_pid = pid
+                m.started_at_ms = now_ms
+                m.state = .Switching
+                .WaitForReady { gen }
+            } else {
+                m.pending_gen = gen
+                m.pending_pid = pid
+                m.started_at_ms = now_ms
+                m.state = .Starting
+                .WaitForReady { gen }
+            }
+        }
+        .ReadySignaled { gen } => {
+            match m.state {
+                .Starting => {
+                    if gen == m.pending_gen {
+                        m.active_gen = m.pending_gen
+                        m.active_pid = m.pending_pid
+                        m.pending_gen = 0u64
+                        m.pending_pid = 0u32
+                        m.state = .Confirmed
+                        .NotifyReady { gen }
+                    } else {
+                        .None
+                    }
+                }
+                .Switching => {
+                    if gen == m.pending_gen {
+                        let old_g = m.retiring_gen
+                        let old_p = m.retiring_pid
+                        m.active_gen = m.pending_gen
+                        m.active_pid = m.pending_pid
+                        m.pending_gen = 0u64
+                        m.pending_pid = 0u32
+                        m.retiring_gen = 0u64
+                        m.retiring_pid = 0u32
+                        m.state = .Confirmed
+                        .RetireOld { old_gen: old_g, old_pid: old_p }
+                    } else {
+                        .None
+                    }
+                }
+                .RollingBack => {
+                    if gen == m.active_gen {
+                        m.state = .Confirmed
+                        .NotifyReady { gen }
+                    } else {
+                        .None
+                    }
+                }
+                _ => .None
+            }
+        }
+        .WorkerCrashed { gen, exit_code } => {
+            m.last_exit_code = exit_code
+            m.crash_count += 1u32
+            match m.state {
+                .Switching => {
+                    if gen == m.pending_gen && m.retiring_gen != 0u64 {
+                        let old_g = m.retiring_gen
+                        let old_p = m.retiring_pid
+                        m.active_gen = old_g
+                        m.active_pid = old_p
+                        m.pending_gen = 0u64
+                        m.pending_pid = 0u32
+                        m.retiring_gen = 0u64
+                        m.retiring_pid = 0u32
+                        m.rollback_count += 1u32
+                        m.state = .RollingBack
+                        .RollbackToOld { old_gen: old_g, old_pid: old_p, exit_code }
+                    } else if gen == m.retiring_gen {
+                        // Retiring worker exited early during switch; keep waiting for pending worker.
+                        m.retiring_gen = 0u64
+                        m.retiring_pid = 0u32
+                        .WaitForReady { gen: m.pending_gen }
+                    } else {
+                        .None
+                    }
+                }
+                .Starting => {
+                    if gen == m.pending_gen {
+                        m.pending_gen = 0u64
+                        m.pending_pid = 0u32
+                        m.state = .Stopped
+                        .RestartAfterCrash { crashed_gen: gen, exit_code }
+                    } else {
+                        .None
+                    }
+                }
+                .Confirmed => {
+                    if gen == m.active_gen {
+                        m.active_gen = 0u64
+                        m.active_pid = 0u32
+                        m.state = .RollingBack
+                        .RestartAfterCrash { crashed_gen: gen, exit_code }
+                    } else {
+                        .None
+                    }
+                }
+                .Paused => {
+                    if gen == m.active_gen {
+                        m.active_gen = 0u64
+                        m.active_pid = 0u32
+                        m.state = .RollingBack
+                        .RestartAfterCrash { crashed_gen: gen, exit_code }
+                    } else {
+                        .None
+                    }
+                }
+                _ => .None
+            }
+        }
+        .Tick { now_ms } => {
+            if m.state == .Switching {
+                let elapsed = if now_ms >= m.started_at_ms { now_ms - m.started_at_ms } else { 0u64 }
+                if elapsed >= m.overlap_timeout_ms {
+                    let old_g = m.retiring_gen
+                    let old_p = m.retiring_pid
+                    m.active_gen = m.pending_gen
+                    m.active_pid = m.pending_pid
+                    m.pending_gen = 0u64
+                    m.pending_pid = 0u32
+                    m.retiring_gen = 0u64
+                    m.retiring_pid = 0u32
+                    m.timeout_count += 1u32
+                    m.state = .Confirmed
+                    return .ForceRetireOldTimeout { old_gen: old_g, old_pid: old_p }
+                }
+                return .WaitForReady { gen: m.pending_gen }
+            }
+            if m.state == .RollingBack && m.active_gen != 0u64 {
+                m.state = .Confirmed
+                return .NotifyReady { gen: m.active_gen }
+            }
+            .None
+        }
+        .Pause => {
+            if m.state == .Confirmed {
+                m.state = .Paused
+            }
+            .None
+        }
+        .Resume => {
+            if m.state == .Paused {
+                m.state = .Confirmed
+            }
+            .None
+        }
+    }
+}

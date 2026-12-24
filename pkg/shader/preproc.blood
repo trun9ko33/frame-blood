@@ -1,0 +1,861 @@
+/// Single-pass buffer-reusing GLSL/WE preprocessor with `#include`, `// [COMBO]`, and `#if` evaluation.
+namespace shader
+
+priv fn is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r'
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn hex_val(b: u8) -> i64 {
+    if b >= '0' && b <= '9' { return (b - '0').to_i64() }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_i64() + 10i64 }
+    if b >= 'A' && b <= 'F' { return (b - 'A').to_i64() + 10i64 }
+    -1i64
+}
+
+priv fn trim_slice(s: [u8]) -> [u8] {
+    let a: u64 = 0u64
+    let b: u64 = s.len()
+    while a < b && is_space(s[a]) {
+        a += 1u64
+    }
+    while b > a && is_space(s[b - 1u64]) {
+        b -= 1u64
+    }
+    s[a..b]
+}
+
+priv fn define_find(scratch: TranspileScratch, hash: u64) -> Option<u64> {
+    let n = scratch.def_hashes.len()
+    for i in 0u64..n {
+        if scratch.def_hashes[i] == hash {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn define_set(mut scratch: TranspileScratch, name: [u8], val: i64) {
+    let h = core.fnv1a_64(name)
+    match define_find(scratch, h) {
+        .Some(idx) => {
+            scratch.def_vals[idx] = val
+        }
+        .None => {
+            scratch.def_hashes.push(h)
+            scratch.def_vals.push(val)
+        }
+    }
+}
+
+priv fn define_undef(mut scratch: TranspileScratch, name: [u8]) {
+    let h = core.fnv1a_64(name)
+    match define_find(scratch, h) {
+        .Some(idx) => {
+            let last = scratch.def_hashes.len() - 1u64
+            if idx != last {
+                scratch.def_hashes[idx] = scratch.def_hashes[last]
+                scratch.def_vals[idx] = scratch.def_vals[last]
+            }
+            scratch.def_hashes.truncate(last)
+            scratch.def_vals.truncate(last)
+        }
+        .None => {}
+    }
+}
+
+priv fn define_get(scratch: TranspileScratch, name: [u8]) -> Option<i64> {
+    let h = core.fnv1a_64(name)
+    match define_find(scratch, h) {
+        .Some(idx) => .Some(scratch.def_vals[idx])
+        .None => .None
+    }
+}
+
+/// Minimal inline JSON value scanner for `// [COMBO] {...}` and `// {"material":...}` comments (zero alloc).
+priv fn json_find_str_span(json: [u8], key: str) -> Option<(u64, u64)> {
+    let kb: [u8] = key
+    let kn = kb.len()
+    let n = json.len()
+    let i: u64 = 0u64
+    while i + kn + 2u64 < n {
+        if json[i] == '"' {
+            let start = i + 1u64
+            if start + kn < n && json[start + kn] == '"' && bytes_eq(json[start..start + kn], kb) {
+                let p = start + kn + 1u64
+                while p < n && is_space(json[p]) { p += 1u64 }
+                if p < n && json[p] == ':' {
+                    p += 1u64
+                    while p < n && is_space(json[p]) { p += 1u64 }
+                    if p < n && json[p] == '"' {
+                        let vs = p + 1u64
+                        let ve = vs
+                        while ve < n && json[ve] != '"' {
+                            if json[ve] == '\\' && ve + 1u64 < n {
+                                ve += 2u64
+                            } else {
+                                ve += 1u64
+                            }
+                        }
+                        return .Some((vs, ve))
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn json_find_i64(json: [u8], key: str) -> Option<i64> {
+    let kb: [u8] = key
+    let kn = kb.len()
+    let n = json.len()
+    let i: u64 = 0u64
+    while i + kn + 2u64 < n {
+        if json[i] == '"' {
+            let start = i + 1u64
+            if start + kn < n && json[start + kn] == '"' && bytes_eq(json[start..start + kn], kb) {
+                let p = start + kn + 1u64
+                while p < n && is_space(json[p]) { p += 1u64 }
+                if p < n && json[p] == ':' {
+                    p += 1u64
+                    while p < n && is_space(json[p]) { p += 1u64 }
+                    let neg = false
+                    if p < n && json[p] == '-' {
+                        neg = true
+                        p += 1u64
+                    }
+                    if p < n && is_digit(json[p]) {
+                        let acc: i64 = 0i64
+                        while p < n && is_digit(json[p]) {
+                            acc = acc * 10i64 + (json[p] - '0').to_i64()
+                            p += 1u64
+                        }
+                        return .Some(if neg { -acc } else { acc })
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn json_find_f32(json: [u8], key: str) -> Option<f32> {
+    let kb: [u8] = key
+    let kn = kb.len()
+    let n = json.len()
+    let i: u64 = 0u64
+    while i + kn + 2u64 < n {
+        if json[i] == '"' {
+            let start = i + 1u64
+            if start + kn < n && json[start + kn] == '"' && bytes_eq(json[start..start + kn], kb) {
+                let p = start + kn + 1u64
+                while p < n && is_space(json[p]) { p += 1u64 }
+                if p < n && json[p] == ':' {
+                    p += 1u64
+                    while p < n && is_space(json[p]) { p += 1u64 }
+                    let vs = p
+                    while p < n && (is_digit(json[p]) || json[p] == '-' || json[p] == '+' || json[p] == '.' || json[p] == 'e' || json[p] == 'E') {
+                        p += 1u64
+                    }
+                    if p > vs {
+                        let val = try {
+                            std.num.parse_f64_bytes(json[vs..p])?
+                        } catch {
+                            std.Malformed { .. } => return .None
+                        }
+                        return .Some(val.to_f32())
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Recursive-descent C preprocessor integer expression evaluator.
+@derive(Copy)
+priv struct ExprCur {
+    pos: u64 = 0u64
+}
+
+priv fn pp_skip_ws(expr: [u8], mut cur: ExprCur) {
+    while cur.pos < expr.len() && is_space(expr[cur.pos]) {
+        cur.pos += 1u64
+    }
+}
+
+priv fn pp_eval_or(expr: [u8], mut cur: ExprCur, scratch: TranspileScratch) -> i64 {
+    let lhs = pp_eval_and(expr, mut cur, scratch)
+    loop {
+        pp_skip_ws(expr, mut cur)
+        if cur.pos + 1u64 < expr.len() && expr[cur.pos] == '|' && expr[cur.pos + 1u64] == '|' {
+            cur.pos += 2u64
+            let rhs = pp_eval_and(expr, mut cur, scratch)
+            lhs = if lhs != 0i64 || rhs != 0i64 { 1i64 } else { 0i64 }
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn pp_eval_and(expr: [u8], mut cur: ExprCur, scratch: TranspileScratch) -> i64 {
+    let lhs = pp_eval_bitor(expr, mut cur, scratch)
+    loop {
+        pp_skip_ws(expr, mut cur)
+        if cur.pos + 1u64 < expr.len() && expr[cur.pos] == '&' && expr[cur.pos + 1u64] == '&' {
+            cur.pos += 2u64
+            let rhs = pp_eval_bitor(expr, mut cur, scratch)
+            lhs = if lhs != 0i64 && rhs != 0i64 { 1i64 } else { 0i64 }
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn pp_eval_bitor(expr: [u8], mut cur: ExprCur, scratch: TranspileScratch) -> i64 {
+    let lhs = pp_eval_bitxor(expr, mut cur, scratch)
+    loop {
+        pp_skip_ws(expr, mut cur)
+        if cur.pos < expr.len() && expr[cur.pos] == '|' && !(cur.pos + 1u64 < expr.len() && expr[cur.pos + 1u64] == '|') {
+            cur.pos += 1u64
+            let rhs = pp_eval_bitxor(expr, mut cur, scratch)
+            lhs = lhs | rhs
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn pp_eval_bitxor(expr: [u8], mut cur: ExprCur, scratch: TranspileScratch) -> i64 {
+    let lhs = pp_eval_bitand(expr, mut cur, scratch)
+    loop {
+        pp_skip_ws(expr, mut cur)
+        if cur.pos < expr.len() && expr[cur.pos] == '^' {
+            cur.pos += 1u64
+            let rhs = pp_eval_bitand(expr, mut cur, scratch)
+            lhs = lhs ^ rhs
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn pp_eval_bitand(expr: [u8], mut cur: ExprCur, scratch: TranspileScratch) -> i64 {
+    let lhs = pp_eval_eq(expr, mut cur, scratch)
+    loop {
+        pp_skip_ws(expr, mut cur)
+        if cur.pos < expr.len() && expr[cur.pos] == '&' && !(cur.pos + 1u64 < expr.len() && expr[cur.pos + 1u64] == '&') {
+            cur.pos += 1u64
+            let rhs = pp_eval_eq(expr, mut cur, scratch)
+            lhs = lhs & rhs
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn pp_eval_eq(expr: [u8], mut cur: ExprCur, scratch: TranspileScratch) -> i64 {
+    let lhs = pp_eval_cmp(expr, mut cur, scratch)
+    loop {
+        pp_skip_ws(expr, mut cur)
+        if cur.pos + 1u64 < expr.len() && expr[cur.pos] == '=' && expr[cur.pos + 1u64] == '=' {
+            cur.pos += 2u64
+            let rhs = pp_eval_cmp(expr, mut cur, scratch)
+            lhs = if lhs == rhs { 1i64 } else { 0i64 }
+        } else if cur.pos + 1u64 < expr.len() && expr[cur.pos] == '!' && expr[cur.pos + 1u64] == '=' {
+            cur.pos += 2u64
+            let rhs = pp_eval_cmp(expr, mut cur, scratch)
+            lhs = if lhs != rhs { 1i64 } else { 0i64 }
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn pp_eval_cmp(expr: [u8], mut cur: ExprCur, scratch: TranspileScratch) -> i64 {
+    let lhs = pp_eval_add(expr, mut cur, scratch)
+    loop {
+        pp_skip_ws(expr, mut cur)
+        if cur.pos + 1u64 < expr.len() && expr[cur.pos] == '<' && expr[cur.pos + 1u64] == '=' {
+            cur.pos += 2u64
+            let rhs = pp_eval_add(expr, mut cur, scratch)
+            lhs = if lhs <= rhs { 1i64 } else { 0i64 }
+        } else if cur.pos + 1u64 < expr.len() && expr[cur.pos] == '>' && expr[cur.pos + 1u64] == '=' {
+            cur.pos += 2u64
+            let rhs = pp_eval_add(expr, mut cur, scratch)
+            lhs = if lhs >= rhs { 1i64 } else { 0i64 }
+        } else if cur.pos < expr.len() && expr[cur.pos] == '<' {
+            cur.pos += 1u64
+            let rhs = pp_eval_add(expr, mut cur, scratch)
+            lhs = if lhs < rhs { 1i64 } else { 0i64 }
+        } else if cur.pos < expr.len() && expr[cur.pos] == '>' {
+            cur.pos += 1u64
+            let rhs = pp_eval_add(expr, mut cur, scratch)
+            lhs = if lhs > rhs { 1i64 } else { 0i64 }
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn pp_eval_add(expr: [u8], mut cur: ExprCur, scratch: TranspileScratch) -> i64 {
+    let lhs = pp_eval_mul(expr, mut cur, scratch)
+    loop {
+        pp_skip_ws(expr, mut cur)
+        if cur.pos < expr.len() && expr[cur.pos] == '+' {
+            cur.pos += 1u64
+            lhs = lhs + pp_eval_mul(expr, mut cur, scratch)
+        } else if cur.pos < expr.len() && expr[cur.pos] == '-' {
+            cur.pos += 1u64
+            lhs = lhs - pp_eval_mul(expr, mut cur, scratch)
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn pp_eval_mul(expr: [u8], mut cur: ExprCur, scratch: TranspileScratch) -> i64 {
+    let lhs = pp_eval_unary(expr, mut cur, scratch)
+    loop {
+        pp_skip_ws(expr, mut cur)
+        if cur.pos < expr.len() && expr[cur.pos] == '*' {
+            cur.pos += 1u64
+            lhs = lhs * pp_eval_unary(expr, mut cur, scratch)
+        } else if cur.pos < expr.len() && expr[cur.pos] == '/' {
+            cur.pos += 1u64
+            let rhs = pp_eval_unary(expr, mut cur, scratch)
+            lhs = if rhs == 0i64 { 0i64 } else { lhs / rhs }
+        } else if cur.pos < expr.len() && expr[cur.pos] == '%' {
+            cur.pos += 1u64
+            let rhs = pp_eval_unary(expr, mut cur, scratch)
+            lhs = if rhs == 0i64 { 0i64 } else { lhs % rhs }
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn pp_eval_unary(expr: [u8], mut cur: ExprCur, scratch: TranspileScratch) -> i64 {
+    pp_skip_ws(expr, mut cur)
+    if cur.pos >= expr.len() { return 0i64 }
+    let ch = expr[cur.pos]
+    if ch == '!' {
+        cur.pos += 1u64
+        return if pp_eval_unary(expr, mut cur, scratch) == 0i64 { 1i64 } else { 0i64 }
+    }
+    if ch == '~' {
+        cur.pos += 1u64
+        return pp_eval_unary(expr, mut cur, scratch) ^ -1i64
+    }
+    if ch == '-' {
+        cur.pos += 1u64
+        return -pp_eval_unary(expr, mut cur, scratch)
+    }
+    if ch == '+' {
+        cur.pos += 1u64
+        return pp_eval_unary(expr, mut cur, scratch)
+    }
+    if ch == '(' {
+        cur.pos += 1u64
+        let v = pp_eval_or(expr, mut cur, scratch)
+        pp_skip_ws(expr, mut cur)
+        if cur.pos < expr.len() && expr[cur.pos] == ')' {
+            cur.pos += 1u64
+        }
+        return v
+    }
+    if is_digit(ch) {
+        if ch == '0' && cur.pos + 1u64 < expr.len() && (expr[cur.pos + 1u64] == 'x' || expr[cur.pos + 1u64] == 'X') {
+            cur.pos += 2u64
+            let acc: i64 = 0i64
+            while cur.pos < expr.len() {
+                let d = hex_val(expr[cur.pos])
+                if d < 0i64 { break }
+                acc = acc * 16i64 + d
+                cur.pos += 1u64
+            }
+            return acc
+        }
+        let acc: i64 = 0i64
+        while cur.pos < expr.len() && is_digit(expr[cur.pos]) {
+            acc = acc * 10i64 + (expr[cur.pos] - '0').to_i64()
+            cur.pos += 1u64
+        }
+        return acc
+    }
+    if is_ident_start(ch) {
+        let start = cur.pos
+        while cur.pos < expr.len() && is_ident_cont(expr[cur.pos]) {
+            cur.pos += 1u64
+        }
+        let ident = expr[start..cur.pos]
+        if bytes_eq_str(ident, "defined") {
+            pp_skip_ws(expr, mut cur)
+            let has_paren = false
+            if cur.pos < expr.len() && expr[cur.pos] == '(' {
+                has_paren = true
+                cur.pos += 1u64
+                pp_skip_ws(expr, mut cur)
+            }
+            let ns = cur.pos
+            while cur.pos < expr.len() && is_ident_cont(expr[cur.pos]) {
+                cur.pos += 1u64
+            }
+            let name = expr[ns..cur.pos]
+            if has_paren {
+                pp_skip_ws(expr, mut cur)
+                if cur.pos < expr.len() && expr[cur.pos] == ')' {
+                    cur.pos += 1u64
+                }
+            }
+            return match define_get(scratch, name) {
+                .Some(_) => 1i64
+                .None => 0i64
+            }
+        }
+        return match define_get(scratch, ident) {
+            .Some(v) => v
+            .None => 0i64
+        }
+    }
+    cur.pos += 1u64
+    0i64
+}
+
+priv fn pp_eval_expr(expr: [u8], scratch: TranspileScratch) -> i64 {
+    let cur = ExprCur { pos: 0u64 }
+    pp_eval_or(expr, mut cur, scratch)
+}
+
+priv fn normalize_include_path(raw: [u8], mut out: std.bytes.Bytes) {
+    out.clear()
+    let i: u64 = 0u64
+    let n = raw.len()
+    // Strip leading "./", "/", or "\"
+    while i < n {
+        if raw[i] == '/' || raw[i] == '\\' {
+            i += 1u64
+        } else if i + 1u64 < n && raw[i] == '.' && (raw[i + 1u64] == '/' || raw[i + 1u64] == '\\') {
+            i += 2u64
+        } else {
+            break
+        }
+    }
+    while i < n {
+        let b = raw[i]
+        out.push_byte(if b == '\\' { '/' } else { b })
+        i += 1u64
+    }
+}
+
+priv fn find_include_index(includes: [IncludeEntry], norm_path: [u8]) -> Option<u64> {
+    for i in 0u64..includes.len() {
+        let inc_b: [u8] = includes[i].path
+        // Strip leading "./" or "/" inline without allocating
+        let s: u64 = 0u64
+        while s < inc_b.len() {
+            if inc_b[s] == '/' || inc_b[s] == '\\' {
+                s += 1u64
+            } else if s + 1u64 < inc_b.len() && inc_b[s] == '.' && (inc_b[s + 1u64] == '/' || inc_b[s + 1u64] == '\\') {
+                s += 2u64
+            } else {
+                break
+            }
+        }
+        let cand = inc_b[s..inc_b.len()]
+        if cand.len() == norm_path.len() {
+            let matched = true
+            for k in 0u64..norm_path.len() {
+                let cb = if cand[k] == '\\' { '/' } else { cand[k] }
+                if cb != norm_path[k] {
+                    matched = false
+                    break
+                }
+            }
+            if matched {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+priv fn hash_seen(hashes: Vec<u64>, h: u64) -> bool {
+    for i in 0u64..hashes.len() {
+        if hashes[i] == h {
+            return true
+        }
+    }
+    false
+}
+
+/// Checks if a byte slice contains an ASCII keyword substring (used for `uniform` metadata preservation).
+priv fn slice_contains_str(hay: [u8], needle: str) -> bool {
+    let nb: [u8] = needle
+    let nl = nb.len()
+    if nl == 0u64 { return true }
+    if hay.len() < nl { return false }
+    let limit = hay.len() - nl + 1u64
+    for i in 0u64..limit {
+        if bytes_eq(hay[i..i + nl], nb) {
+            return true
+        }
+    }
+    false
+}
+
+/// Strips block comments and line comments from one source buffer into `scratch.preproc`,
+/// recursively expanding `#include`, extracting `// [COMBO]`, and evaluating `#if`/`#ifdef`/`#elif`/`#else`/`#endif`.
+priv fn preprocess_source_rec(
+    src: [u8],
+    includes: [IncludeEntry],
+    depth: u32,
+    mut scratch: TranspileScratch,
+) fails { Error } {
+    if depth > MAX_INCLUDE_DEPTH {
+        fail .IncludeDepthExceeded
+    }
+    let n = src.len()
+    let i: u64 = 0u64
+    let line_no: u32 = 1u32
+    let in_block_comment = false
+
+    // Fixed-depth conditional stack encoded as bitmasks (supports up to 64 nested #if levels, zero alloc!).
+    let cond_depth: u64 = 0u64
+    let cond_active_mask: u64 = 0u64
+    let cond_taken_mask: u64 = 0u64
+    let cond_parent_mask: u64 = 0u64
+
+    while i < n {
+        let line_start = i
+        while i < n && src[i] != '\n' {
+            i += 1u64
+        }
+        let line_end = i
+        if i < n && src[i] == '\n' {
+            i += 1u64
+        }
+        let raw_line = src[line_start..line_end]
+
+        // Strip inline block comments while detecting trailing `// [COMBO]` or `// {...}` metadata comments.
+        let code_end = raw_line.len()
+        let meta_start: u64 = 0u64
+        let meta_end: u64 = 0u64
+        let has_meta = false
+        let is_combo_line = false
+        let has_line_comment = false
+
+        let p: u64 = 0u64
+        let ln = raw_line.len()
+        let in_str = false
+        while p < ln {
+            let ch = raw_line[p]
+            if in_block_comment {
+                if ch == '*' && p + 1u64 < ln && raw_line[p + 1u64] == '/' {
+                    in_block_comment = false
+                    p += 2u64
+                } else {
+                    p += 1u64
+                }
+            } else if in_str {
+                if ch == '\\' && p + 1u64 < ln {
+                    p += 2u64
+                } else {
+                    if ch == '"' { in_str = false }
+                    p += 1u64
+                }
+            } else if ch == '"' {
+                in_str = true
+                p += 1u64
+            } else if ch == '/' && p + 1u64 < ln && raw_line[p + 1u64] == '/' {
+                has_line_comment = true
+                code_end = p
+                let ctext = trim_slice(raw_line[p + 2u64..ln])
+                if bytes_starts_with(ctext, "[COMBO]") {
+                    is_combo_line = true
+                    let brace = p + 2u64
+                    while brace < ln && raw_line[brace] != '{' { brace += 1u64 }
+                    if brace < ln {
+                        meta_start = brace
+                        meta_end = ln
+                        has_meta = true
+                    }
+                } else if ctext.len() > 0u64 && ctext[0] == '{' {
+                    let brace = p + 2u64
+                    while brace < ln && raw_line[brace] != '{' { brace += 1u64 }
+                    if brace < ln {
+                        meta_start = brace
+                        meta_end = ln
+                        has_meta = true
+                    }
+                }
+                break
+            } else if ch == '/' && p + 1u64 < ln && raw_line[p + 1u64] == '*' {
+                in_block_comment = true
+                code_end = p
+                p += 2u64
+                break
+            } else {
+                p += 1u64
+            }
+        }
+        let _ = has_line_comment
+
+        // Extract `// [COMBO] {"material":"...","combo":"...","default":N}` metadata
+        if is_combo_line && has_meta {
+            let mjson = raw_line[meta_start..meta_end]
+            match json_find_str_span(mjson, "combo") {
+                .Some((cs, ce)) => {
+                    let cname = mjson[cs..ce]
+                    let mat_span = match json_find_str_span(mjson, "material") {
+                        .Some((ms, me)) => pool_push(mut scratch.meta_pool, mjson[ms..me])
+                        .None => Span { off: 0u32, len: 0u32 }
+                    }
+                    let def_val = json_find_i64(mjson, "default") ?? 0i64
+                    let name_span = pool_push(mut scratch.meta_pool, cname)
+                    let cidx = scratch.combos.len()
+                    scratch.combos.push(ComboRec { name: name_span, material: mat_span, default_value: def_val })
+                    // Define default combo macro only if caller did not already specify an override.
+                    if define_get(scratch, cname) is .None {
+                        define_set(mut scratch, cname, def_val)
+                    }
+                    let active_val = define_get(scratch, cname) ?? def_val
+                    if active_val != 0i64 && cidx < 64u64 {
+                        scratch.combo_mask = scratch.combo_mask | (1u64 << cidx)
+                    }
+                }
+                .None => {}
+            }
+            scratch.preproc.push_byte('\n')
+            line_no += 1u32
+            continue
+        }
+
+        let code = trim_slice(raw_line[0u64..code_end])
+        let active = if cond_depth == 0u64 {
+            true
+        } else {
+            ((cond_active_mask >> (cond_depth - 1u64)) & 1u64) != 0u64
+        }
+
+        if code.len() > 0u64 && code[0] == '#' {
+            let dpos: u64 = 1u64
+            while dpos < code.len() && is_space(code[dpos]) { dpos += 1u64 }
+            let dstart = dpos
+            while dpos < code.len() && is_ident_cont(code[dpos]) { dpos += 1u64 }
+            let dir = code[dstart..dpos]
+            let rest = trim_slice(code[dpos..code.len()])
+
+            if bytes_eq_str(dir, "ifdef") || bytes_eq_str(dir, "ifndef") || bytes_eq_str(dir, "if") {
+                if cond_depth >= MAX_IF_DEPTH {
+                    fail .PreprocessError { line: line_no, code: 1u32 }
+                }
+                let bit = 1u64 << cond_depth
+                let parent_ok = active
+                let taken = false
+                if parent_ok {
+                    if bytes_eq_str(dir, "ifdef") {
+                        taken = define_get(scratch, rest) is .Some(_)
+                    } else if bytes_eq_str(dir, "ifndef") {
+                        taken = define_get(scratch, rest) is .None
+                    } else {
+                        taken = pp_eval_expr(rest, scratch) != 0i64
+                    }
+                }
+                if parent_ok { cond_parent_mask = cond_parent_mask | bit } else { cond_parent_mask = cond_parent_mask & (bit ^ std.u64.MAX) }
+                if taken {
+                    cond_active_mask = cond_active_mask | bit
+                    cond_taken_mask = cond_taken_mask | bit
+                } else {
+                    cond_active_mask = cond_active_mask & (bit ^ std.u64.MAX)
+                    cond_taken_mask = cond_taken_mask & (bit ^ std.u64.MAX)
+                }
+                cond_depth += 1u64
+                scratch.preproc.push_byte('\n')
+                line_no += 1u32
+                continue
+            }
+            if bytes_eq_str(dir, "elif") {
+                if cond_depth == 0u64 {
+                    fail .PreprocessError { line: line_no, code: 2u32 }
+                }
+                let bit = 1u64 << (cond_depth - 1u64)
+                let parent_ok = (cond_parent_mask & bit) != 0u64
+                let prev_taken = (cond_taken_mask & bit) != 0u64
+                let take_now = parent_ok && !prev_taken && pp_eval_expr(rest, scratch) != 0i64
+                if take_now {
+                    cond_active_mask = cond_active_mask | bit
+                    cond_taken_mask = cond_taken_mask | bit
+                } else {
+                    cond_active_mask = cond_active_mask & (bit ^ std.u64.MAX)
+                }
+                scratch.preproc.push_byte('\n')
+                line_no += 1u32
+                continue
+            }
+            if bytes_eq_str(dir, "else") {
+                if cond_depth == 0u64 {
+                    fail .PreprocessError { line: line_no, code: 3u32 }
+                }
+                let bit = 1u64 << (cond_depth - 1u64)
+                let parent_ok = (cond_parent_mask & bit) != 0u64
+                let prev_taken = (cond_taken_mask & bit) != 0u64
+                if parent_ok && !prev_taken {
+                    cond_active_mask = cond_active_mask | bit
+                    cond_taken_mask = cond_taken_mask | bit
+                } else {
+                    cond_active_mask = cond_active_mask & (bit ^ std.u64.MAX)
+                }
+                scratch.preproc.push_byte('\n')
+                line_no += 1u32
+                continue
+            }
+            if bytes_eq_str(dir, "endif") {
+                if cond_depth == 0u64 {
+                    fail .PreprocessError { line: line_no, code: 4u32 }
+                }
+                cond_depth -= 1u64
+                scratch.preproc.push_byte('\n')
+                line_no += 1u32
+                continue
+            }
+            if !active {
+                scratch.preproc.push_byte('\n')
+                line_no += 1u32
+                continue
+            }
+            if bytes_eq_str(dir, "define") {
+                let np: u64 = 0u64
+                while np < rest.len() && is_ident_cont(rest[np]) { np += 1u64 }
+                if np > 0u64 {
+                    let mname = rest[0u64..np]
+                    let mval_raw = trim_slice(rest[np..rest.len()])
+                    let mval = if mval_raw.len() == 0u64 { 1i64 } else { pp_eval_expr(mval_raw, scratch) }
+                    define_set(mut scratch, mname, mval)
+                }
+                scratch.preproc.push_byte('\n')
+                line_no += 1u32
+                continue
+            }
+            if bytes_eq_str(dir, "undef") {
+                define_undef(mut scratch, rest)
+                scratch.preproc.push_byte('\n')
+                line_no += 1u32
+                continue
+            }
+            if bytes_eq_str(dir, "include") {
+                let qstart: u64 = 0u64
+                while qstart < rest.len() && rest[qstart] != '"' && rest[qstart] != '<' {
+                    qstart += 1u64
+                }
+                if qstart >= rest.len() {
+                    fail .PreprocessError { line: line_no, code: 5u32 }
+                }
+                let close_ch = if rest[qstart] == '"' { '"' } else { '>' }
+                let ps = qstart + 1u64
+                let pe = ps
+                while pe < rest.len() && rest[pe] != close_ch {
+                    pe += 1u64
+                }
+                if pe >= rest.len() {
+                    fail .PreprocessError { line: line_no, code: 6u32 }
+                }
+                let raw_inc = rest[ps..pe]
+                normalize_include_path(raw_inc, mut scratch.label_buf)
+                let norm_path = scratch.label_buf.view_of()
+                let ph = core.fnv1a_64(norm_path)
+                let inc_idx = find_include_index(includes, norm_path)
+                if !hash_seen(scratch.inc_hashes, ph) {
+                    scratch.inc_hashes.push(ph)
+                    match inc_idx {
+                        .Some(idx) => {
+                            let inc_src: [u8] = includes[idx].source
+                            preprocess_source_rec(inc_src, includes, depth + 1u32, mut scratch)?
+                        }
+                        .None => {
+                            fail .IncludeNotFound
+                        }
+                    }
+                }
+                scratch.preproc.push_byte('\n')
+                line_no += 1u32
+                continue
+            }
+            // Strip #version, #extension, #pragma, #region, #endregion, #require
+            scratch.preproc.push_byte('\n')
+            line_no += 1u32
+            continue
+        }
+
+        if !active {
+            scratch.preproc.push_byte('\n')
+            line_no += 1u32
+            continue
+        }
+
+        // Strip GLSL `precision ...;` lines cleanly.
+        if bytes_starts_with(code, "precision ") || bytes_starts_with(code, "precision\t") {
+            scratch.preproc.push_byte('\n')
+            line_no += 1u32
+            continue
+        }
+
+        if code.len() > 0u64 {
+            // Strip inline `/* ... */` inside the line if a block comment opened mid-line
+            scratch.preproc.push_bytes(code)
+            // Preserve JSON metadata comment on uniform lines for reflection extraction
+            if has_meta && slice_contains_str(code, "uniform ") {
+                scratch.preproc.push_str(" // ")
+                scratch.preproc.push_bytes(raw_line[meta_start..meta_end])
+            }
+        }
+        scratch.preproc.push_byte('\n')
+        line_no += 1u32
+    }
+}
+
+/// Public entry point for running the preprocessor into `scratch.preproc`.
+pub fn preprocess_into(
+    source: [u8],
+    includes: [IncludeEntry],
+    combos: [ComboValue],
+    mut scratch: TranspileScratch,
+) fails { Error } {
+    scratch.preproc.clear()
+    scratch.def_hashes.clear()
+    scratch.def_vals.clear()
+    scratch.inc_hashes.clear()
+    scratch.combos.clear()
+    scratch.combo_mask = 0u64
+    let hlsl_name: [u8] = "HLSL"
+    define_set(mut scratch, hlsl_name, 0i64)
+    for c in combos {
+        let nb: [u8] = c.name
+        define_set(mut scratch, nb, c.value)
+    }
+    preprocess_source_rec(source, includes, 0u32, mut scratch)?
+}

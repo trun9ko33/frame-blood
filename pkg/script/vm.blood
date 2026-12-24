@@ -1,0 +1,966 @@
+/// Zero-allocation steady-state SceneScript register-bytecode VM interpreter with full WE API surface.
+namespace script
+
+priv fn span_bytes(prog: Program, idx: u32) -> [u8] {
+    let sp = prog.str_spans[idx.to_u64()]
+    let s = sp.off.to_u64()
+    prog.str_pool.view_of()[s..s + sp.len.to_u64()]
+}
+
+priv fn val_str_bytes(prog: Program, state: VmState, v: Val) -> [u8] {
+    if v.tag == VAL_STR_CONST {
+        let s = v.aux.to_u64()
+        prog.str_pool.view_of()[s..s + v.len.to_u64()]
+    } else if v.tag == VAL_STR_SCRATCH {
+        let s = v.aux.to_u64()
+        state.str_scratch.view_of()[s..s + v.len.to_u64()]
+    } else {
+        []
+    }
+}
+
+priv fn append_f64_compact(mut b: std.bytes.Bytes, v: f64) {
+    if v != v { b.push_str("NaN"); return }
+    let x = v
+    if x < 0.0 {
+        b.push_byte('-')
+        x = -x
+    }
+    if x >= 9_000_000_000_000.0 {
+        b.push_u64(std.f64.floor(x).to_u64())
+        return
+    }
+    let scaled = std.f64.floor(x * 1_000_000.0 + 0.5).to_u64()
+    let ip = scaled / 1_000_000u64
+    let fp = scaled % 1_000_000u64
+    b.push_u64(ip)
+    if fp != 0u64 {
+        b.push_byte('.')
+        let div: u64 = 100_000u64
+        let rem = fp
+        while div > 0u64 && rem != 0u64 {
+            let d = (rem / div).to_u8()
+            b.push_byte(48u8 + d)
+            rem = rem % div
+            div = div / 10u64
+        }
+    }
+}
+
+priv fn append_val_str(prog: Program, mut state: VmState, v: Val, mut dst: std.bytes.Bytes) {
+    match v.tag {
+        0u8 => dst.push_str("undefined")
+        1u8 => dst.push_str("null")
+        2u8 => dst.push_str(if v.aux != 0u32 { "true" } else { "false" })
+        3u8 => append_f64_compact(mut dst, v.x)
+        7u8 => {
+            let s = v.aux.to_u64()
+            dst.push_bytes(prog.str_pool.view_of()[s..s + v.len.to_u64()])
+        }
+        8u8 => {
+            let s = v.aux.to_u64()
+            dst.push_bytes(state.str_scratch.view_of()[s..s + v.len.to_u64()])
+        }
+        _ => {}
+    }
+}
+
+priv fn concat_vals(prog: Program, mut state: VmState, a: Val, b: Val) -> Val {
+    let start = state.str_scratch.len().to_u32()
+    // Avoid aliasing `state.str_scratch` when reading a scratch string operand.
+    let buf = std.mem.replace(mut state.str_scratch, std.bytes.Bytes.new())
+    if a.tag == VAL_STR_CONST {
+        let s = a.aux.to_u64()
+        buf.push_bytes(prog.str_pool.view_of()[s..s + a.len.to_u64()])
+    } else if a.tag == VAL_STR_SCRATCH {
+        let s = a.aux.to_u64()
+        let l = a.len.to_u64()
+        for k in 0u64..l {
+            let byte = buf.view_of()[s + k]
+            buf.push_byte(byte)
+        }
+    } else if a.tag == VAL_NUM {
+        append_f64_compact(mut buf, a.x)
+    } else if a.tag == VAL_BOOL {
+        buf.push_str(if a.aux != 0u32 { "true" } else { "false" })
+    } else if a.tag == VAL_NULL {
+        buf.push_str("null")
+    } else if a.tag == VAL_UNDEF {
+        buf.push_str("undefined")
+    }
+
+    if b.tag == VAL_STR_CONST {
+        let s = b.aux.to_u64()
+        buf.push_bytes(prog.str_pool.view_of()[s..s + b.len.to_u64()])
+    } else if b.tag == VAL_STR_SCRATCH {
+        let s = b.aux.to_u64()
+        let l = b.len.to_u64()
+        for k in 0u64..l {
+            let byte = buf.view_of()[s + k]
+            buf.push_byte(byte)
+        }
+    } else if b.tag == VAL_NUM {
+        append_f64_compact(mut buf, b.x)
+    } else if b.tag == VAL_BOOL {
+        buf.push_str(if b.aux != 0u32 { "true" } else { "false" })
+    } else if b.tag == VAL_NULL {
+        buf.push_str("null")
+    } else if b.tag == VAL_UNDEF {
+        buf.push_str("undefined")
+    }
+    let len = (buf.len().to_u32()) - start
+    state.str_scratch = buf
+    Val.str_scratch(start, len)
+}
+
+priv fn alloc_obj(mut state: VmState) -> u32 fails { Error } {
+    if state.obj_cursor.to_u64() >= state.objs.len() {
+        fail .ArenaFull
+    }
+    let id = state.obj_cursor
+    state.obj_cursor += 1u32
+    state.objs[id.to_u64()] = ObjRec { head: 0xFFFF_FFFFu32 }
+    id
+}
+
+priv fn alloc_arr(mut state: VmState) -> u32 fails { Error } {
+    if state.arr_cursor.to_u64() >= state.arrs.len() {
+        fail .ArenaFull
+    }
+    let id = state.arr_cursor
+    state.arr_cursor += 1u32
+    let start = state.arr_item_cursor
+    let cap: u32 = 16u32
+    if start.to_u64() + cap.to_u64() > state.arr_items.len() {
+        fail .ArenaFull
+    }
+    state.arr_item_cursor += cap
+    state.arrs[id.to_u64()] = ArrRec { start, len: 0u32, cap }
+    id
+}
+
+priv fn obj_set_prop(mut state: VmState, obj_id: u32, key_hash: u64, key_off: u32, key_len: u32, val: Val) fails { Error } {
+    let head = state.objs[obj_id.to_u64()].head
+    let cur = head
+    while cur != 0xFFFF_FFFFu32 {
+        let pr = state.props[cur.to_u64()]
+        if pr.key_hash == key_hash {
+            state.props[cur.to_u64()].val = val
+            return
+        }
+        cur = pr.next
+    }
+    if state.prop_cursor.to_u64() >= state.props.len() {
+        fail .ArenaFull
+    }
+    let pi = state.prop_cursor
+    state.prop_cursor += 1u32
+    state.props[pi.to_u64()] = PropRec { key_hash, key_off, key_len, val, next: head }
+    state.objs[obj_id.to_u64()].head = pi
+}
+
+priv fn obj_get_prop(state: VmState, obj_id: u32, key_hash: u64) -> Val {
+    let cur = state.objs[obj_id.to_u64()].head
+    while cur != 0xFFFF_FFFFu32 {
+        let pr = state.props[cur.to_u64()]
+        if pr.key_hash == key_hash {
+            return pr.val
+        }
+        cur = pr.next
+    }
+    Val.undef()
+}
+
+priv fn audio_sample(env: ScriptEnv, res: u32, ch: u32, idx: i64) -> f64 {
+    if idx < 0i64 || idx >= res.to_i64() { return 0.0 }
+    let i = idx.to_u64()
+    let stride: u64 = if res <= 16u32 { 4u64 } else if res <= 32u32 { 2u64 } else { 1u64 }
+    let base = i * stride
+    let sum_l: f64 = 0.0
+    let sum_r: f64 = 0.0
+    for k in 0u64..stride {
+        let slot = base + k
+        if slot < 64u64 {
+            sum_l += env.audio_left[slot].to_f64()
+            sum_r += env.audio_right[slot].to_f64()
+        }
+    }
+    let inv = 1.0 / stride.to_f64()
+    let l = sum_l * inv
+    let r = sum_r * inv
+    if ch == AUDIO_CH_LEFT { l } else if ch == AUDIO_CH_RIGHT { r } else { (l + r) * 0.5 }
+}
+
+priv fn get_layer_prop(env: ScriptEnv, idx: u32, pname: [u8]) -> Val {
+    if idx.to_u64() >= env.layers.len() { return Val.undef() }
+    let l = env.layers[idx.to_u64()]
+    if bytes_eq_str(pname, "origin") { return Val.vec3(l.origin_x, l.origin_y, l.origin_z) }
+    if bytes_eq_str(pname, "scale") { return Val.vec3(l.scale_x, l.scale_y, l.scale_z) }
+    if bytes_eq_str(pname, "angles") { return Val.vec3(l.angles_x, l.angles_y, l.angles_z) }
+    if bytes_eq_str(pname, "alpha") { return Val.num(l.alpha) }
+    if bytes_eq_str(pname, "visible") { return Val.bool_val(l.visible) }
+    if bytes_eq_str(pname, "color") { return Val.vec3(l.color_r, l.color_g, l.color_b) }
+    if bytes_eq_str(pname, "volume") { return Val.num(l.volume) }
+    Val.undef()
+}
+
+priv fn set_layer_prop(prog: Program, state: VmState, mut env: ScriptEnv, idx: u32, pname: [u8], val: Val) {
+    if idx.to_u64() >= env.layers.len() { return }
+    let i = idx.to_u64()
+    if bytes_eq_str(pname, "origin") && (val.tag == VAL_VEC3 || val.tag == VAL_VEC2) {
+        env.layers[i].origin_x = val.x
+        env.layers[i].origin_y = val.y
+        env.layers[i].origin_z = val.z
+        env.layers[i].dirty = true
+    } else if bytes_eq_str(pname, "scale") {
+        if val.tag == VAL_NUM {
+            env.layers[i].scale_x = val.x
+            env.layers[i].scale_y = val.x
+            env.layers[i].scale_z = val.x
+        } else {
+            env.layers[i].scale_x = val.x
+            env.layers[i].scale_y = val.y
+            env.layers[i].scale_z = val.z
+        }
+        env.layers[i].dirty = true
+    } else if bytes_eq_str(pname, "angles") {
+        env.layers[i].angles_x = val.x
+        env.layers[i].angles_y = val.y
+        env.layers[i].angles_z = val.z
+        env.layers[i].dirty = true
+    } else if bytes_eq_str(pname, "alpha") {
+        env.layers[i].alpha = val_to_num(val)
+        env.layers[i].dirty = true
+    } else if bytes_eq_str(pname, "visible") {
+        env.layers[i].visible = val_to_bool(val)
+        env.layers[i].dirty = true
+    } else if bytes_eq_str(pname, "color") {
+        env.layers[i].color_r = val.x
+        env.layers[i].color_g = val.y
+        env.layers[i].color_b = val.z
+        env.layers[i].dirty = true
+    } else if bytes_eq_str(pname, "volume") {
+        env.layers[i].volume = val_to_num(val)
+        env.layers[i].dirty = true
+    } else if bytes_eq_str(pname, "text") {
+        env.layers[i].text_buf.clear()
+        let tb = val_str_bytes(prog, state, val)
+        env.layers[i].text_buf.push_bytes(tb)
+        env.layers[i].dirty = true
+    }
+}
+
+priv fn vm_get_prop(prog: Program, state: VmState, env: ScriptEnv, obj: Val, key_idx: u32) -> Val {
+    let sp = prog.str_spans[key_idx.to_u64()]
+    let pname = span_bytes(prog, key_idx)
+    if obj.tag == VAL_VEC2 || obj.tag == VAL_VEC3 || obj.tag == VAL_VEC4 {
+        if bytes_eq_str(pname, "x") || bytes_eq_str(pname, "r") { return Val.num(obj.x) }
+        if bytes_eq_str(pname, "y") || bytes_eq_str(pname, "g") { return Val.num(obj.y) }
+        if bytes_eq_str(pname, "z") || bytes_eq_str(pname, "b") { return Val.num(obj.z) }
+        if bytes_eq_str(pname, "w") || bytes_eq_str(pname, "a") { return Val.num(obj.w) }
+        return Val.undef()
+    }
+    if obj.tag == VAL_AUDIO_BUF {
+        let res = obj.aux
+        if bytes_eq_str(pname, "average") { return Val.audio_view(res, AUDIO_CH_AVG) }
+        if bytes_eq_str(pname, "left") { return Val.audio_view(res, AUDIO_CH_LEFT) }
+        if bytes_eq_str(pname, "right") { return Val.audio_view(res, AUDIO_CH_RIGHT) }
+        if bytes_eq_str(pname, "length") { return Val.num(res.to_f64()) }
+        return Val.undef()
+    }
+    if obj.tag == VAL_AUDIO_VIEW {
+        if bytes_eq_str(pname, "length") { return Val.num((obj.aux >> 8).to_f64()) }
+        return Val.undef()
+    }
+    if obj.tag == VAL_OBJ {
+        return obj_get_prop(state, obj.aux, sp.hash)
+    }
+    if obj.tag == VAL_ARR {
+        if bytes_eq_str(pname, "length") { return Val.num(state.arrs[obj.aux.to_u64()].len.to_f64()) }
+        return Val.undef()
+    }
+    if obj.tag == VAL_STR_CONST || obj.tag == VAL_STR_SCRATCH {
+        if bytes_eq_str(pname, "length") { return Val.num(obj.len.to_f64()) }
+        return Val.undef()
+    }
+    if obj.tag == VAL_LAYER {
+        return get_layer_prop(env, obj.aux, pname)
+    }
+    if obj.tag == VAL_BUILTIN {
+        let bid = obj.aux
+        if bid == BI_ENGINE {
+            if bytes_eq_str(pname, "runtime") { return Val.num(env.runtime) }
+            if bytes_eq_str(pname, "frametime") { return Val.num(env.frametime) }
+            if bytes_eq_str(pname, "width") { return Val.num(env.width) }
+            if bytes_eq_str(pname, "height") { return Val.num(env.height) }
+            if bytes_eq_str(pname, "timeOfDay") { return Val.num(env.time_of_day) }
+            if bytes_eq_str(pname, "canvasSize") || bytes_eq_str(pname, "screenResolution") {
+                return Val.vec2(env.width, env.height)
+            }
+            if bytes_eq_str(pname, "cursorScreenPosition") { return Val.vec2(env.cursor_x, env.cursor_y) }
+            if bytes_eq_str(pname, "audio") { return Val.builtin(BI_ENGINE_AUDIO) }
+            if bytes_eq_str(pname, "userProperties") { return Val.builtin(BI_ENGINE_USER_PROPS) }
+            return Val.undef()
+        }
+        if bid == BI_ENGINE_USER_PROPS {
+            for i in 0u64..env.user_props.len() {
+                if env.user_props[i].key_hash == sp.hash {
+                    return env.user_props[i].val
+                }
+            }
+            return Val.undef()
+        }
+        if bid == BI_MATH {
+            if bytes_eq_str(pname, "PI") { return Val.num(3.141592653589793) }
+            if bytes_eq_str(pname, "TAU") { return Val.num(6.283185307179586) }
+            if bytes_eq_str(pname, "E") { return Val.num(2.718281828459045) }
+            return Val.undef()
+        }
+        if bid == BI_INTL {
+            if bytes_eq_str(pname, "DateTimeFormat") { return Val.builtin(BI_INTL_DTF_CTOR) }
+            return Val.undef()
+        }
+        if bid == BI_THIS_LAYER || bid == BI_THIS_OBJECT {
+            return get_layer_prop(env, env.this_layer_idx, pname)
+        }
+    }
+    Val.undef()
+}
+
+priv fn parse_intl_options(prog: Program, state: VmState, arg_base: u32, argc: u32) -> FmtOptions {
+    let locale = LOC_EN_US
+    if argc >= 1u32 {
+        let lv = state.regs[arg_base.to_u64()]
+        let lb = val_str_bytes(prog, state, lv)
+        if lb.len() > 0u64 {
+            locale = resolve_locale(lb)
+        }
+    }
+    let opts = FmtOptions {
+        locale,
+        weekday: FMT_NONE,
+        year: FMT_NONE,
+        month: FMT_NONE,
+        day: FMT_NONE,
+        hour: FMT_NONE,
+        minute: FMT_NONE,
+        second: FMT_NONE,
+        hour12_set: false,
+        hour12: true,
+        tz_offset_min: 0i32,
+    }
+    if argc >= 2u32 {
+        let ov = state.regs[arg_base.to_u64() + 1u64]
+        if ov.tag == VAL_OBJ {
+            let cur = state.objs[ov.aux.to_u64()].head
+            while cur != 0xFFFF_FFFFu32 {
+                let pr = state.props[cur.to_u64()]
+                let k = prog.str_pool.view_of()[pr.key_off.to_u64()..pr.key_off.to_u64() + pr.key_len.to_u64()]
+                let vb = val_str_bytes(prog, state, pr.val)
+                if bytes_eq_str(k, "weekday") { opts.weekday = parse_fmt_style(vb) }
+                else if bytes_eq_str(k, "year") { opts.year = parse_fmt_style(vb) }
+                else if bytes_eq_str(k, "month") { opts.month = parse_fmt_style(vb) }
+                else if bytes_eq_str(k, "day") { opts.day = parse_fmt_style(vb) }
+                else if bytes_eq_str(k, "hour") { opts.hour = parse_fmt_style(vb) }
+                else if bytes_eq_str(k, "minute") { opts.minute = parse_fmt_style(vb) }
+                else if bytes_eq_str(k, "second") { opts.second = parse_fmt_style(vb) }
+                else if bytes_eq_str(k, "hour12") {
+                    opts.hour12_set = true
+                    opts.hour12 = val_to_bool(pr.val)
+                } else if bytes_eq_str(k, "dateStyle") {
+                    if bytes_eq_str(vb, "full") {
+                        opts.weekday = FMT_LONG; opts.year = FMT_NUMERIC; opts.month = FMT_LONG; opts.day = FMT_NUMERIC
+                    } else if bytes_eq_str(vb, "long") {
+                        opts.year = FMT_NUMERIC; opts.month = FMT_LONG; opts.day = FMT_NUMERIC
+                    } else if bytes_eq_str(vb, "medium") {
+                        opts.year = FMT_NUMERIC; opts.month = FMT_SHORT; opts.day = FMT_NUMERIC
+                    } else {
+                        opts.year = FMT_NUMERIC; opts.month = FMT_NUMERIC; opts.day = FMT_NUMERIC
+                    }
+                } else if bytes_eq_str(k, "timeStyle") {
+                    opts.hour = FMT_2DIGIT; opts.minute = FMT_2DIGIT
+                    if !bytes_eq_str(vb, "short") { opts.second = FMT_2DIGIT }
+                }
+                cur = pr.next
+            }
+        }
+    }
+    opts
+}
+
+priv fn construct_builtin(prog: Program, mut state: VmState, ctor: Val, arg_base: u32, argc: u32) -> Val fails { Error } {
+    if ctor.tag != VAL_BUILTIN { return Val.undef() }
+    let bid = ctor.aux
+    if bid == BI_VEC2_CTOR {
+        let x = if argc >= 1u32 { val_to_num(state.regs[arg_base.to_u64()]) } else { 0.0 }
+        let y = if argc >= 2u32 { val_to_num(state.regs[arg_base.to_u64() + 1u64]) } else { x }
+        return Val.vec2(x, y)
+    }
+    if bid == BI_VEC3_CTOR {
+        let x = if argc >= 1u32 { val_to_num(state.regs[arg_base.to_u64()]) } else { 0.0 }
+        let y = if argc >= 2u32 { val_to_num(state.regs[arg_base.to_u64() + 1u64]) } else { x }
+        let z = if argc >= 3u32 { val_to_num(state.regs[arg_base.to_u64() + 2u64]) } else { x }
+        return Val.vec3(x, y, z)
+    }
+    if bid == BI_VEC4_CTOR {
+        let x = if argc >= 1u32 { val_to_num(state.regs[arg_base.to_u64()]) } else { 0.0 }
+        let y = if argc >= 2u32 { val_to_num(state.regs[arg_base.to_u64() + 1u64]) } else { x }
+        let z = if argc >= 3u32 { val_to_num(state.regs[arg_base.to_u64() + 2u64]) } else { x }
+        let w = if argc >= 4u32 { val_to_num(state.regs[arg_base.to_u64() + 3u64]) } else { 1.0 }
+        return Val.vec4(x, y, z, w)
+    }
+    if bid == BI_DATE_CTOR {
+        let ms = if argc >= 1u32 { val_to_num(state.regs[arg_base.to_u64()]) } else { 0.0 }
+        return Val.date(ms)
+    }
+    if bid == BI_INTL_DTF_CTOR {
+        if state.fmt_cursor.to_u64() >= state.fmts.len() {
+            fail .ArenaFull
+        }
+        let opts = parse_intl_options(prog, state, arg_base, argc)
+        let idx = state.fmt_cursor
+        state.fmt_cursor += 1u32
+        state.fmts[idx.to_u64()] = opts
+        return Val.date_fmt(idx)
+    }
+    Val.undef()
+}
+
+priv fn call_method_builtin(prog: Program, mut state: VmState, env: ScriptEnv, obj: Val, method_idx: u32, arg_base: u32, argc: u32) -> Val fails { Error } {
+    let m = span_bytes(prog, method_idx)
+    let a0 = if argc >= 1u32 { state.regs[arg_base.to_u64()] } else { Val.undef() }
+    let a1 = if argc >= 2u32 { state.regs[arg_base.to_u64() + 1u64] } else { Val.undef() }
+    let a2 = if argc >= 3u32 { state.regs[arg_base.to_u64() + 2u64] } else { Val.undef() }
+
+    if obj.tag == VAL_BUILTIN {
+        let bid = obj.aux
+        if bid == BI_MATH {
+            let x = val_to_num(a0)
+            let y = val_to_num(a1)
+            if bytes_eq_str(m, "sin") { return Val.num(std.f64.sin(x)) }
+            if bytes_eq_str(m, "cos") { return Val.num(std.f64.cos(x)) }
+            if bytes_eq_str(m, "tan") { return Val.num(std.f64.tan(x)) }
+            if bytes_eq_str(m, "abs") { return Val.num(std.f64.abs(x)) }
+            if bytes_eq_str(m, "min") { return Val.num(if x < y { x } else { y }) }
+            if bytes_eq_str(m, "max") { return Val.num(if x > y { x } else { y }) }
+            if bytes_eq_str(m, "floor") { return Val.num(std.f64.floor(x)) }
+            if bytes_eq_str(m, "ceil") { return Val.num(std.f64.ceil(x)) }
+            if bytes_eq_str(m, "round") { return Val.num(std.f64.floor(x + 0.5)) }
+            if bytes_eq_str(m, "trunc") { return Val.num(std.f64.trunc(x)) }
+            if bytes_eq_str(m, "sign") { return Val.num(if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 }) }
+            if bytes_eq_str(m, "sqrt") { return Val.num(std.f64.sqrt(x)) }
+            if bytes_eq_str(m, "pow") { return Val.num(std.f64.pow(x, y)) }
+            if bytes_eq_str(m, "exp") { return Val.num(std.f64.exp(x)) }
+            if bytes_eq_str(m, "log") { return Val.num(std.f64.ln(x)) }
+            if bytes_eq_str(m, "atan2") { return Val.num(std.f64.atan2(x, y)) }
+            if bytes_eq_str(m, "clamp") {
+                let hi = val_to_num(a2)
+                return Val.num(if x < y { y } else if x > hi { hi } else { x })
+            }
+            if bytes_eq_str(m, "random") {
+                return Val.num(state.rng.next_f32_01().to_f64())
+            }
+            return Val.num(0.0)
+        }
+        if bid == BI_WEMATH {
+            let x = val_to_num(a0)
+            let y = val_to_num(a1)
+            let z = val_to_num(a2)
+            if bytes_eq_str(m, "smoothstep") {
+                let t0 = (z - x) / (if std.f64.abs(y - x) < 1e-9 { 1.0 } else { y - x })
+                let t = if t0 < 0.0 { 0.0 } else if t0 > 1.0 { 1.0 } else { t0 }
+                return Val.num(t * t * (3.0 - 2.0 * t))
+            }
+            if bytes_eq_str(m, "deg2rad") { return Val.num(x * 0.017453292519943295) }
+            if bytes_eq_str(m, "rad2deg") { return Val.num(x * 57.29577951308232) }
+            if bytes_eq_str(m, "mix") { return Val.num(x + (y - x) * z) }
+            return Val.num(0.0)
+        }
+        if bid == BI_ENGINE || bid == BI_ENGINE_AUDIO {
+            if bytes_eq_str(m, "registerAudioBuffers") {
+                let n = if argc >= 1u32 { val_to_num(a0).to_u32() } else { 64u32 }
+                let res = if n <= 16u32 { 16u32 } else if n <= 32u32 { 32u32 } else { 64u32 }
+                return Val.audio_buf(res)
+            }
+            return Val.undef()
+        }
+        if bid == BI_THIS_SCENE {
+            if bytes_eq_str(m, "getLayer") {
+                let nb = val_str_bytes(prog, state, a0)
+                let h = core.fnv1a_64(nb)
+                for i in 0u64..env.layers.len() {
+                    if env.layers[i].name_hash == h {
+                        return Val.layer(i.to_u32())
+                    }
+                }
+                return Val.null()
+            }
+            if bytes_eq_str(m, "getLayerIndex") {
+                let nb = val_str_bytes(prog, state, a0)
+                let h = core.fnv1a_64(nb)
+                for i in 0u64..env.layers.len() {
+                    if env.layers[i].name_hash == h {
+                        return Val.num(i.to_f64())
+                    }
+                }
+                return Val.num(-1.0)
+            }
+            return Val.undef()
+        }
+        if bid == BI_CONSOLE { return Val.undef() }
+        if bid == BI_INTL && bytes_eq_str(m, "DateTimeFormat") {
+            return construct_builtin(prog, mut state, Val.builtin(BI_INTL_DTF_CTOR), arg_base, argc)?
+        }
+    }
+
+    if obj.tag == VAL_DATE_FMT && bytes_eq_str(m, "format") {
+        let opts = state.fmts[obj.aux.to_u64()]
+        let ms = if a0.tag == VAL_DATE { a0.x } else { val_to_num(a0) }
+        state.out_buf.clear()
+        format_datetime_into(ms, opts, mut state.out_buf)
+        let off = state.str_scratch.len().to_u32()
+        state.str_scratch.push_bytes(state.out_buf.view_of())
+        return Val.str_scratch(off, state.out_buf.len().to_u32())
+    }
+
+    if obj.tag == VAL_DATE {
+        let p = date_parts_from_ms(obj.x, 0i32)
+        if bytes_eq_str(m, "getTime") { return Val.num(obj.x) }
+        if bytes_eq_str(m, "getFullYear") { return Val.num(p.year.to_f64()) }
+        if bytes_eq_str(m, "getMonth") { return Val.num((p.month - 1u8).to_f64()) }
+        if bytes_eq_str(m, "getDate") { return Val.num(p.day.to_f64()) }
+        if bytes_eq_str(m, "getDay") { return Val.num(p.weekday.to_f64()) }
+        if bytes_eq_str(m, "getHours") { return Val.num(p.hour.to_f64()) }
+        if bytes_eq_str(m, "getMinutes") { return Val.num(p.minute.to_f64()) }
+        if bytes_eq_str(m, "getSeconds") { return Val.num(p.second.to_f64()) }
+        if bytes_eq_str(m, "toLocaleTimeString") || bytes_eq_str(m, "toLocaleDateString") || bytes_eq_str(m, "toLocaleString") {
+            let opts = if argc >= 2u32 {
+                parse_intl_options(prog, state, arg_base, argc)
+            } else {
+                let loc = if argc >= 1u32 { resolve_locale(val_str_bytes(prog, state, a0)) } else { LOC_EN_US }
+                if bytes_eq_str(m, "toLocaleTimeString") {
+                    default_time_options(loc)
+                } else if bytes_eq_str(m, "toLocaleDateString") {
+                    default_date_options(loc)
+                } else {
+                    FmtOptions { locale: loc, weekday: FMT_NONE, year: FMT_NONE, month: FMT_NONE, day: FMT_NONE, hour: FMT_NONE, minute: FMT_NONE, second: FMT_NONE, hour12_set: false, hour12: true, tz_offset_min: 0i32 }
+                }
+            }
+            state.out_buf.clear()
+            format_datetime_into(obj.x, opts, mut state.out_buf)
+            let off = state.str_scratch.len().to_u32()
+            state.str_scratch.push_bytes(state.out_buf.view_of())
+            return Val.str_scratch(off, state.out_buf.len().to_u32())
+        }
+    }
+
+    if obj.tag == VAL_VEC2 || obj.tag == VAL_VEC3 || obj.tag == VAL_VEC4 {
+        if bytes_eq_str(m, "copy") { return obj }
+        if bytes_eq_str(m, "add") {
+            return Val { tag: obj.tag, aux: 0u32, len: 0u32, x: obj.x + a0.x, y: obj.y + a0.y, z: obj.z + a0.z, w: obj.w + a0.w }
+        }
+        if bytes_eq_str(m, "sub") {
+            return Val { tag: obj.tag, aux: 0u32, len: 0u32, x: obj.x - a0.x, y: obj.y - a0.y, z: obj.z - a0.z, w: obj.w - a0.w }
+        }
+        if bytes_eq_str(m, "multiply") {
+            if a0.tag == VAL_NUM {
+                return Val { tag: obj.tag, aux: 0u32, len: 0u32, x: obj.x * a0.x, y: obj.y * a0.x, z: obj.z * a0.x, w: obj.w * a0.x }
+            }
+            return Val { tag: obj.tag, aux: 0u32, len: 0u32, x: obj.x * a0.x, y: obj.y * a0.y, z: obj.z * a0.z, w: obj.w * a0.w }
+        }
+        if bytes_eq_str(m, "divide") {
+            if a0.tag == VAL_NUM {
+                let inv = if a0.x == 0.0 { 0.0 } else { 1.0 / a0.x }
+                return Val { tag: obj.tag, aux: 0u32, len: 0u32, x: obj.x * inv, y: obj.y * inv, z: obj.z * inv, w: obj.w * inv }
+            }
+            return Val {
+                tag: obj.tag, aux: 0u32, len: 0u32,
+                x: if a0.x == 0.0 { 0.0 } else { obj.x / a0.x },
+                y: if a0.y == 0.0 { 0.0 } else { obj.y / a0.y },
+                z: if a0.z == 0.0 { 0.0 } else { obj.z / a0.z },
+                w: if a0.w == 0.0 { 0.0 } else { obj.w / a0.w },
+            }
+        }
+        if bytes_eq_str(m, "length") {
+            let lsq = if obj.tag == VAL_VEC2 { obj.x * obj.x + obj.y * obj.y }
+                else if obj.tag == VAL_VEC3 { obj.x * obj.x + obj.y * obj.y + obj.z * obj.z }
+                else { obj.x * obj.x + obj.y * obj.y + obj.z * obj.z + obj.w * obj.w }
+            return Val.num(std.f64.sqrt(lsq))
+        }
+        if bytes_eq_str(m, "normalize") {
+            let lsq = if obj.tag == VAL_VEC2 { obj.x * obj.x + obj.y * obj.y }
+                else if obj.tag == VAL_VEC3 { obj.x * obj.x + obj.y * obj.y + obj.z * obj.z }
+                else { obj.x * obj.x + obj.y * obj.y + obj.z * obj.z + obj.w * obj.w }
+            let len = std.f64.sqrt(lsq)
+            if len < 1e-12 { return Val { tag: obj.tag, aux: 0u32, len: 0u32, x: 0.0, y: 0.0, z: 0.0, w: 0.0 } }
+            let inv = 1.0 / len
+            return Val { tag: obj.tag, aux: 0u32, len: 0u32, x: obj.x * inv, y: obj.y * inv, z: obj.z * inv, w: obj.w * inv }
+        }
+        if bytes_eq_str(m, "dot") {
+            return Val.num(obj.x * a0.x + obj.y * a0.y + obj.z * a0.z + obj.w * a0.w)
+        }
+        if bytes_eq_str(m, "cross") {
+            return Val.vec3(
+                obj.y * a0.z - obj.z * a0.y,
+                obj.z * a0.x - obj.x * a0.z,
+                obj.x * a0.y - obj.y * a0.x,
+            )
+        }
+        if bytes_eq_str(m, "mix") {
+            let t = val_to_num(a1)
+            return Val {
+                tag: obj.tag, aux: 0u32, len: 0u32,
+                x: obj.x + (a0.x - obj.x) * t,
+                y: obj.y + (a0.y - obj.y) * t,
+                z: obj.z + (a0.z - obj.z) * t,
+                w: obj.w + (a0.w - obj.w) * t,
+            }
+        }
+        if bytes_eq_str(m, "abs") {
+            return Val { tag: obj.tag, aux: 0u32, len: 0u32, x: std.f64.abs(obj.x), y: std.f64.abs(obj.y), z: std.f64.abs(obj.z), w: std.f64.abs(obj.w) }
+        }
+        if bytes_eq_str(m, "floor") {
+            return Val { tag: obj.tag, aux: 0u32, len: 0u32, x: std.f64.floor(obj.x), y: std.f64.floor(obj.y), z: std.f64.floor(obj.z), w: std.f64.floor(obj.w) }
+        }
+        if bytes_eq_str(m, "ceil") {
+            return Val { tag: obj.tag, aux: 0u32, len: 0u32, x: std.f64.ceil(obj.x), y: std.f64.ceil(obj.y), z: std.f64.ceil(obj.z), w: std.f64.ceil(obj.w) }
+        }
+        if bytes_eq_str(m, "round") {
+            return Val { tag: obj.tag, aux: 0u32, len: 0u32, x: std.f64.floor(obj.x + 0.5), y: std.f64.floor(obj.y + 0.5), z: std.f64.floor(obj.z + 0.5), w: std.f64.floor(obj.w + 0.5) }
+        }
+    }
+
+    Val.undef()
+}
+
+priv fn exec_func(prog: Program, fn_id: u32, arg0: Val, has_arg0: bool, mut env: ScriptEnv, mut state: VmState) -> Val fails { Error } {
+    let cur_fn = fn_id
+    let f = prog.funcs[cur_fn.to_u64()]
+    let sp: u64 = 0u64
+    let reg_base: u32 = 0u32
+    let pc: u32 = f.code_start
+    if has_arg0 && f.param_count > 0u8 {
+        state.regs[0] = arg0
+    }
+    let steps: u64 = 0u64
+    let code = prog.code.view_of()
+    let code_len = code.len().to_u32()
+
+    while pc < code_len {
+        steps += 1u64
+        if steps > state.max_steps {
+            fail .StepLimit
+        }
+        let ins = code[pc.to_u64()]
+        let op = dec_op(ins)
+        let dst = dec_dst(ins)
+        let a = dec_a(ins)
+        let b = dec_b(ins)
+        let rd = (reg_base + dst.to_u32()).to_u64()
+        let ra = (reg_base + a.to_u32()).to_u64()
+        let rb = (reg_base + b.to_u32()).to_u64()
+        pc += 1u32
+
+        if op == OP_NOP { continue }
+        if op == OP_LOAD_K {
+            let ki = code[pc.to_u64()]
+            pc += 1u32
+            state.regs[rd] = Val.num(prog.consts[ki.to_u64()])
+            continue
+        }
+        if op == OP_LOAD_STR {
+            let si = code[pc.to_u64()]
+            pc += 1u32
+            let span = prog.str_spans[si.to_u64()]
+            state.regs[rd] = Val.str_const(span.off, span.len)
+            continue
+        }
+        if op == OP_LOAD_UNDEF { state.regs[rd] = Val.undef(); continue }
+        if op == OP_LOAD_NULL { state.regs[rd] = Val.null(); continue }
+        if op == OP_LOAD_BOOL { state.regs[rd] = Val.bool_val(a != 0u8); continue }
+        if op == OP_MOV { state.regs[rd] = state.regs[ra]; continue }
+        if op == OP_GET_GLOBAL {
+            let gs = code[pc.to_u64()]
+            pc += 1u32
+            state.regs[rd] = state.globals[gs.to_u64()]
+            continue
+        }
+        if op == OP_SET_GLOBAL {
+            let gs = code[pc.to_u64()]
+            pc += 1u32
+            state.globals[gs.to_u64()] = state.regs[ra]
+            continue
+        }
+        if op == OP_GET_BUILTIN {
+            state.regs[rd] = Val.builtin(a.to_u32())
+            continue
+        }
+        if op == OP_LOAD_FN {
+            let fid = code[pc.to_u64()]
+            pc += 1u32
+            state.regs[rd] = Val.func(fid)
+            continue
+        }
+        if op == OP_INC_NUM {
+            state.regs[rd].x += 1.0
+            continue
+        }
+        if op == OP_DEC_NUM {
+            state.regs[rd].x -= 1.0
+            continue
+        }
+        if op == OP_ADD {
+            let va = state.regs[ra]
+            let vb = state.regs[rb]
+            if va.tag == VAL_NUM && vb.tag == VAL_NUM {
+                state.regs[rd] = Val.num(va.x + vb.x)
+            } else if va.tag == VAL_STR_CONST || va.tag == VAL_STR_SCRATCH || vb.tag == VAL_STR_CONST || vb.tag == VAL_STR_SCRATCH {
+                state.regs[rd] = concat_vals(prog, mut state, va, vb)
+            } else if va.tag == VAL_VEC2 || va.tag == VAL_VEC3 || va.tag == VAL_VEC4 {
+                state.regs[rd] = Val { tag: va.tag, aux: 0u32, len: 0u32, x: va.x + vb.x, y: va.y + vb.y, z: va.z + vb.z, w: va.w + vb.w }
+            } else {
+                state.regs[rd] = Val.num(val_to_num(va) + val_to_num(vb))
+            }
+            continue
+        }
+        if op == OP_SUB { state.regs[rd] = Val.num(val_to_num(state.regs[ra]) - val_to_num(state.regs[rb])); continue }
+        if op == OP_MUL { state.regs[rd] = Val.num(val_to_num(state.regs[ra]) * val_to_num(state.regs[rb])); continue }
+        if op == OP_DIV { state.regs[rd] = Val.num(val_to_num(state.regs[ra]) / val_to_num(state.regs[rb])); continue }
+        if op == OP_MOD {
+            let x = val_to_num(state.regs[ra])
+            let y = val_to_num(state.regs[rb])
+            state.regs[rd] = Val.num(if y == 0.0 { 0.0 } else { x - std.f64.trunc(x / y) * y })
+            continue
+        }
+        if op == OP_NEG { state.regs[rd] = Val.num(-val_to_num(state.regs[ra])); continue }
+        if op == OP_NOT { state.regs[rd] = Val.bool_val(!val_to_bool(state.regs[ra])); continue }
+        if op == OP_BITAND { state.regs[rd] = Val.num((val_to_num(state.regs[ra]).to_i32() & val_to_num(state.regs[rb]).to_i32()).to_f64()); continue }
+        if op == OP_BITOR { state.regs[rd] = Val.num((val_to_num(state.regs[ra]).to_i32() | val_to_num(state.regs[rb]).to_i32()).to_f64()); continue }
+        if op == OP_BITXOR { state.regs[rd] = Val.num((val_to_num(state.regs[ra]).to_i32() ^ val_to_num(state.regs[rb]).to_i32()).to_f64()); continue }
+        if op == OP_BITNOT { state.regs[rd] = Val.num((val_to_num(state.regs[ra]).to_i32() ^ -1i32).to_f64()); continue }
+        if op == OP_SHL { state.regs[rd] = Val.num((val_to_num(state.regs[ra]).to_i32() << (val_to_num(state.regs[rb]).to_i32() & 31i32)).to_f64()); continue }
+        if op == OP_SHR { state.regs[rd] = Val.num((val_to_num(state.regs[ra]).to_i32() >> (val_to_num(state.regs[rb]).to_i32() & 31i32)).to_f64()); continue }
+        if op == OP_USHR { state.regs[rd] = Val.num((val_to_num(state.regs[ra]).to_u32() >> (val_to_num(state.regs[rb]).to_u32() & 31u32)).to_f64()); continue }
+        if op == OP_EQ {
+            let va = state.regs[ra]
+            let vb = state.regs[rb]
+            let eq = if va.tag == VAL_NUM && vb.tag == VAL_NUM {
+                va.x == vb.x
+            } else if va.tag == VAL_BOOL && vb.tag == VAL_BOOL {
+                va.aux == vb.aux
+            } else if (va.tag == VAL_STR_CONST || va.tag == VAL_STR_SCRATCH) && (vb.tag == VAL_STR_CONST || vb.tag == VAL_STR_SCRATCH) {
+                bytes_eq(val_str_bytes(prog, state, va), val_str_bytes(prog, state, vb))
+            } else {
+                va.tag == vb.tag && va.aux == vb.aux
+            }
+            state.regs[rd] = Val.bool_val(eq)
+            continue
+        }
+        if op == OP_NE {
+            let va = state.regs[ra]
+            let vb = state.regs[rb]
+            let eq = if va.tag == VAL_NUM && vb.tag == VAL_NUM {
+                va.x == vb.x
+            } else if va.tag == VAL_BOOL && vb.tag == VAL_BOOL {
+                va.aux == vb.aux
+            } else if (va.tag == VAL_STR_CONST || va.tag == VAL_STR_SCRATCH) && (vb.tag == VAL_STR_CONST || vb.tag == VAL_STR_SCRATCH) {
+                bytes_eq(val_str_bytes(prog, state, va), val_str_bytes(prog, state, vb))
+            } else {
+                va.tag == vb.tag && va.aux == vb.aux
+            }
+            state.regs[rd] = Val.bool_val(!eq)
+            continue
+        }
+        if op == OP_LT { state.regs[rd] = Val.bool_val(val_to_num(state.regs[ra]) < val_to_num(state.regs[rb])); continue }
+        if op == OP_LE { state.regs[rd] = Val.bool_val(val_to_num(state.regs[ra]) <= val_to_num(state.regs[rb])); continue }
+        if op == OP_GT { state.regs[rd] = Val.bool_val(val_to_num(state.regs[ra]) > val_to_num(state.regs[rb])); continue }
+        if op == OP_GE { state.regs[rd] = Val.bool_val(val_to_num(state.regs[ra]) >= val_to_num(state.regs[rb])); continue }
+        if op == OP_JMP { pc = code[pc.to_u64()]; continue }
+        if op == OP_JMP_IF_FALSE {
+            let target = code[pc.to_u64()]
+            pc += 1u32
+            if !val_to_bool(state.regs[ra]) { pc = target }
+            continue
+        }
+        if op == OP_JMP_IF_TRUE {
+            let target = code[pc.to_u64()]
+            pc += 1u32
+            if val_to_bool(state.regs[ra]) { pc = target }
+            continue
+        }
+        if op == OP_NEW_OBJ {
+            let oid = alloc_obj(mut state)?
+            state.regs[rd] = Val.obj(oid)
+            continue
+        }
+        if op == OP_NEW_ARR {
+            let aid = alloc_arr(mut state)?
+            state.regs[rd] = Val.arr(aid)
+            continue
+        }
+        if op == OP_GET_PROP {
+            let ki = code[pc.to_u64()]
+            pc += 1u32
+            state.regs[rd] = vm_get_prop(prog, state, env, state.regs[ra], ki)
+            continue
+        }
+        if op == OP_SET_PROP {
+            let ki = code[pc.to_u64()]
+            pc += 1u32
+            let obj = state.regs[rd]
+            let val = state.regs[ra]
+            let sp = prog.str_spans[ki.to_u64()]
+            if obj.tag == VAL_OBJ {
+                obj_set_prop(mut state, obj.aux, sp.hash, sp.off, sp.len, val)?
+            } else if obj.tag == VAL_LAYER {
+                set_layer_prop(prog, state, mut env, obj.aux, span_bytes(prog, ki), val)
+            } else if obj.tag == VAL_BUILTIN && (obj.aux == BI_THIS_LAYER || obj.aux == BI_THIS_OBJECT) {
+                set_layer_prop(prog, state, mut env, env.this_layer_idx, span_bytes(prog, ki), val)
+            }
+            continue
+        }
+        if op == OP_GET_INDEX {
+            let obj = state.regs[ra]
+            let idx = val_to_num(state.regs[rb]).to_i64()
+            if obj.tag == VAL_AUDIO_VIEW {
+                let res = obj.aux >> 8
+                let ch = obj.aux & 0xFFu32
+                state.regs[rd] = Val.num(audio_sample(env, res, ch, idx))
+            } else if obj.tag == VAL_ARR {
+                let arr = state.arrs[obj.aux.to_u64()]
+                if idx >= 0i64 && idx < arr.len.to_i64() {
+                    state.regs[rd] = state.arr_items[arr.start.to_u64() + idx.to_u64()]
+                } else {
+                    state.regs[rd] = Val.undef()
+                }
+            } else {
+                state.regs[rd] = Val.undef()
+            }
+            continue
+        }
+        if op == OP_SET_INDEX {
+            let obj = state.regs[rd]
+            let idx = val_to_num(state.regs[ra]).to_i64()
+            let val = state.regs[rb]
+            if obj.tag == VAL_ARR && idx >= 0i64 {
+                let arr = state.arrs[obj.aux.to_u64()]
+                if idx < arr.cap.to_i64() {
+                    state.arr_items[arr.start.to_u64() + idx.to_u64()] = val
+                    if (idx + 1i64).to_u32() > arr.len {
+                        state.arrs[obj.aux.to_u64()].len = (idx + 1i64).to_u32()
+                    }
+                }
+            }
+            continue
+        }
+        if op == OP_NEW {
+            let argc = code[pc.to_u64()]
+            pc += 1u32
+            state.regs[rd] = construct_builtin(prog, mut state, state.regs[ra], reg_base + b.to_u32(), argc)?
+            continue
+        }
+        if op == OP_CALL_METHOD {
+            let packed = code[pc.to_u64()]
+            pc += 1u32
+            let argc = packed >> 24
+            let midx = packed & 0x00FF_FFFFu32
+            state.regs[rd] = call_method_builtin(prog, mut state, env, state.regs[ra], midx, reg_base + b.to_u32(), argc)?
+            continue
+        }
+        if op == OP_CALL {
+            let argc = code[pc.to_u64()]
+            pc += 1u32
+            let callee = state.regs[ra]
+            if callee.tag == VAL_BUILTIN {
+                state.regs[rd] = construct_builtin(prog, mut state, callee, reg_base + b.to_u32(), argc)?
+            } else if callee.tag == VAL_FUNC {
+                let fid = callee.aux
+                let cfn = prog.funcs[fid.to_u64()]
+                if sp >= state.frames.len() { fail .StackOverflow }
+                let next_base = reg_base + (if f.max_regs < b + argc.to_u8() { b.to_u32() + argc } else { f.max_regs.to_u32() })
+                if (next_base + cfn.max_regs.to_u32()).to_u64() >= state.regs.len() { fail .StackOverflow }
+                for k in 0u32..argc {
+                    if k < cfn.param_count.to_u32() {
+                        state.regs[(next_base + k).to_u64()] = state.regs[(reg_base + b.to_u32() + k).to_u64()]
+                    }
+                }
+                state.frames[sp] = CallFrame { fn_id: cur_fn, pc, reg_base, dst_reg: dst }
+                sp += 1u64
+                cur_fn = fid
+                f = cfn
+                reg_base = next_base
+                pc = cfn.code_start
+            } else {
+                state.regs[rd] = Val.undef()
+            }
+            continue
+        }
+        if op == OP_RET {
+            let retv = state.regs[ra]
+            if sp == 0u64 {
+                return retv
+            }
+            sp -= 1u64
+            let fr = state.frames[sp]
+            cur_fn = fr.fn_id
+            f = prog.funcs[cur_fn.to_u64()]
+            pc = fr.pc
+            reg_base = fr.reg_base
+            state.regs[(reg_base + fr.dst_reg.to_u32()).to_u64()] = retv
+            continue
+        }
+    }
+    Val.undef()
+}
+
+/// Runs top-level module initialization once and snapshots arena marks so subsequent `tick()` calls allocate 0 bytes.
+pub fn init_vm(prog: Program, mut env: ScriptEnv, mut state: VmState) fails { Error } {
+    state.obj_cursor = 0u32
+    state.prop_cursor = 0u32
+    state.arr_cursor = 0u32
+    state.arr_item_cursor = 0u32
+    state.fmt_cursor = 0u32
+    state.str_scratch.clear()
+    let _ = exec_func(prog, prog.init_fn, Val.undef(), false, mut env, mut state)?
+    state.base_obj_cursor = state.obj_cursor
+    state.base_prop_cursor = state.prop_cursor
+    state.base_arr_cursor = state.arr_cursor
+    state.base_arr_item_cursor = state.arr_item_cursor
+    state.base_fmt_cursor = state.fmt_cursor
+    state.base_str_len = state.str_scratch.len()
+    state.initialized = true
+}
+
+/// Zero-allocation steady-state script tick executing `export function update(value)`.
+/// Resets transient per-tick object/array/formatter/string scratch cursors back to the post-init mark.
+pub fn tick(prog: Program, dt: f64, current: Val, mut env: ScriptEnv, mut state: VmState) -> Val fails { Error } {
+    env.frametime = dt
+    env.runtime += dt
+    state.obj_cursor = state.base_obj_cursor
+    state.prop_cursor = state.base_prop_cursor
+    state.arr_cursor = state.base_arr_cursor
+    state.arr_item_cursor = state.base_arr_item_cursor
+    state.fmt_cursor = state.base_fmt_cursor
+    state.str_scratch.truncate(state.base_str_len)
+    if !prog.has_update {
+        return current
+    }
+    exec_func(prog, prog.update_fn, current, true, mut env, mut state)?
+}
+
+/// Convenience helper: runs `tick` and copies string result into `out` (zero heap allocations).
+pub fn tick_str_into(prog: Program, dt: f64, mut env: ScriptEnv, mut state: VmState, mut out: core.ScratchBuf) -> u64 fails { Error } {
+    let v = tick(prog, dt, Val.undef(), mut env, mut state)?
+    out.clear()
+    let bytes = val_str_bytes(prog, state, v)
+    out.push_bytes(bytes)
+    bytes.len()
+}
+
+/// Convenience helper: compiles JS source, creates a pre-allocated `VmState`, and runs module init.
+pub fn compile_and_init(source: [u8], mut env: ScriptEnv) -> (Program, VmState) fails { Error } {
+    let prog = compile(source)?
+    let state = VmState.new(prog.global_count)
+    init_vm(prog, mut env, mut state)?
+    (prog, state)
+}

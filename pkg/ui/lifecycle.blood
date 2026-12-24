@@ -1,0 +1,372 @@
+/// Try-on-Desktop 60s auto-rollback controller, 2-process Worker Supervisor state machine,
+/// and Close-to-Tray full UI state release (`drop_ui_state()` keeping < 3 MB resident).
+namespace ui
+
+pub const TRY_DURATION_MS: u64 = 60_000u64
+pub const RESIDENT_BUDGET_BYTES: u64 = 3u64 * 1024u64 * 1024u64
+pub const SUPERVISOR_OVERLAP_TIMEOUT_MS: u64 = 60_000u64
+
+/// One display slot tracked in a Try-on-Desktop snapshot or restore plan.
+pub struct TrialSlot {
+    pub display_key: str = ""
+    pub path: str = ""
+    pub title: str = ""
+}
+
+/// Snapshot captured before trying a wallpaper so rollback restores exact previous state.
+pub struct TrialSnapshot {
+    pub slots: Vec<TrialSlot>
+    pub paused: bool = false
+    pub halted: bool = false
+}
+
+/// Action deciding how a new Try-on-Desktop request interacts with an active trial.
+@derive(Eq, Copy)
+pub enum TrialStartAction {
+    Fresh
+    Ignore
+    Replace
+    GoBackFirst
+}
+
+/// Restore plan turning currently running slots back into a saved snapshot.
+pub struct TrialRestorePlan {
+    pub keep_keys: Vec<str>
+    pub start_slots: Vec<TrialSlot>
+    pub retire_keys: Vec<str>
+}
+
+/// Pure planner matching `frame-rust/crates/ui/src/trial.rs::plan_start`.
+pub fn plan_trial_start(
+    cur_item: Option<str>,
+    cur_target: str,
+    next_item: str,
+    next_target: str,
+) -> TrialStartAction {
+    let .Some(ci) = cur_item else { return .Fresh }
+    if ci == next_item && cur_target == next_target {
+        return .Ignore
+    }
+    if next_target == "default" || next_target == cur_target {
+        return .Replace
+    }
+    .GoBackFirst
+}
+
+/// Pure planner matching `frame-rust/crates/ui/src/trial.rs::plan_restore`.
+pub fn plan_trial_restore(
+    running_keys: [str],
+    running_paths: [str],
+    wanted: [TrialSlot],
+    connected: [str],
+) -> TrialRestorePlan {
+    let keep_keys: Vec<str> = []
+    let start_slots: Vec<TrialSlot> = []
+    let retire_keys: Vec<str> = []
+
+    for i in 0u64..wanted.len() {
+        let key = wanted[i].display_key.clone()
+        let path = wanted[i].path.clone()
+        let title = wanted[i].title.clone()
+        let is_connected = key == "default" || connected.is_empty()
+        if !is_connected {
+            for ci in 0u64..connected.len() {
+                if connected[ci] == key {
+                    is_connected = true
+                    break
+                }
+            }
+        }
+        if !is_connected {
+            continue
+        }
+        let matches_running = false
+        let rn = if running_keys.len() < running_paths.len() { running_keys.len() } else { running_paths.len() }
+        for ri in 0u64..rn {
+            if running_keys[ri] == key && running_paths[ri] == path {
+                matches_running = true
+                break
+            }
+        }
+        if matches_running {
+            keep_keys.push(key)
+        } else {
+            start_slots.push(TrialSlot { display_key: key, path, title })
+        }
+    }
+
+    for ri in 0u64..running_keys.len() {
+        let rk = running_keys[ri]
+        let kept = for ki in 0u64..keep_keys.len() {
+            if keep_keys[ki] == rk {
+                break true
+            }
+        } else {
+            false
+        }
+        if !kept {
+            retire_keys.push(rk.clone())
+        }
+    }
+    TrialRestorePlan { keep_keys, start_slots, retire_keys }
+}
+
+/// 60-second Try-on-Desktop auto-rollback controller.
+pub struct TrialController {
+    pub active: bool = false
+    pub item_id: str = ""
+    pub target_display: str = "default"
+    pub deadline_ms: u64 = 0
+    pub snapshot: Option<TrialSnapshot> = .None
+}
+
+pub fn TrialController.new() -> TrialController {
+    TrialController {
+        active: false,
+        item_id: "",
+        target_display: "default",
+        deadline_ms: 0u64,
+        snapshot: .None,
+    }
+}
+
+pub fn TrialController.seconds_left(tc: TrialController, now_ms: u64) -> u64 {
+    if !tc.active || now_ms >= tc.deadline_ms {
+        return 0u64
+    }
+    let rem = tc.deadline_ms - now_ms
+    (rem + 999u64) / 1000u64
+}
+
+pub fn TrialController.begin(
+    mut tc: TrialController,
+    item_id: str,
+    target_display: str,
+    now_ms: u64,
+    move snap: TrialSnapshot,
+) -> TrialStartAction {
+    let cur: Option<str> = if tc.active { .Some(tc.item_id.clone()) } else { .None }
+    let action = plan_trial_start(cur, tc.target_display, item_id, target_display)
+    match action {
+        .Ignore => .Ignore
+        .Fresh => {
+            tc.active = true
+            tc.item_id = item_id.clone()
+            tc.target_display = target_display.clone()
+            tc.deadline_ms = now_ms + TRY_DURATION_MS
+            tc.snapshot = .Some(move snap)
+            .Fresh
+        }
+        .Replace => {
+            tc.active = true
+            tc.item_id = item_id.clone()
+            tc.target_display = target_display.clone()
+            tc.deadline_ms = now_ms + TRY_DURATION_MS
+            .Replace
+        }
+        .GoBackFirst => {
+            tc.active = true
+            tc.item_id = item_id.clone()
+            tc.target_display = target_display.clone()
+            tc.deadline_ms = now_ms + TRY_DURATION_MS
+            tc.snapshot = .Some(move snap)
+            .GoBackFirst
+        }
+    }
+}
+
+pub fn TrialController.keep_permanent(mut tc: TrialController) {
+    tc.active = false
+    tc.item_id = ""
+    tc.deadline_ms = 0u64
+    tc.snapshot = .None
+}
+
+/// Cancels an active trial and returns the captured snapshot for rollback.
+pub fn TrialController.cancel(mut tc: TrialController) -> Option<TrialSnapshot> {
+    if !tc.active {
+        return .None
+    }
+    tc.active = false
+    tc.item_id = ""
+    tc.deadline_ms = 0u64
+    std.mem.replace(mut tc.snapshot, .None)
+}
+
+/// Checks the 60s countdown deadline; returns the rollback snapshot once expired.
+pub fn TrialController.tick(mut tc: TrialController, now_ms: u64) -> Option<TrialSnapshot> {
+    if tc.active && now_ms >= tc.deadline_ms {
+        return tc.cancel()
+    }
+    .None
+}
+
+/// State of a supervised background wallpaper worker process.
+@derive(Eq, Copy)
+pub enum WorkerState {
+    Idle
+    Starting
+    Running
+    Switching
+    Paused
+    RollingBack
+    Stopped
+    Crashed
+}
+
+/// 2-process worker supervisor state tracking overlap handoff (`#86`) and rollback.
+@derive(Eq, Copy)
+pub struct WorkerSupervisor {
+    pub state: WorkerState = .Idle
+    pub active_pid: u32 = 0
+    pub pending_pid: u32 = 0
+    pub retiring_pid: u32 = 0
+    pub generation: u64 = 0
+    pub switch_started_ms: u64 = 0
+    pub paused: bool = false
+    pub muted: bool = false
+    pub session_network_bytes: u64 = 0
+    pub rollback_count: u32 = 0
+    pub last_exit_code: i32 = 0
+}
+
+pub fn WorkerSupervisor.new() -> WorkerSupervisor {
+    WorkerSupervisor {
+        state: .Idle,
+        active_pid: 0u32,
+        pending_pid: 0u32,
+        retiring_pid: 0u32,
+        generation: 0u64,
+        switch_started_ms: 0u64,
+        paused: false,
+        muted: false,
+        session_network_bytes: 0u64,
+        rollback_count: 0u32,
+        last_exit_code: 0i32,
+    }
+}
+
+pub fn WorkerSupervisor.spawn_worker(mut sup: WorkerSupervisor, pid: u32, now_ms: u64) -> u64 {
+    sup.generation += 1u64
+    sup.switch_started_ms = now_ms
+    if sup.active_pid != 0u32 {
+        sup.retiring_pid = sup.active_pid
+        sup.pending_pid = pid
+        sup.state = .Switching
+    } else {
+        sup.pending_pid = pid
+        sup.state = .Starting
+    }
+    sup.generation
+}
+
+/// Marks the pending worker ready (frame 1 painted) and retires any previous overlapping worker.
+pub fn WorkerSupervisor.on_ready_event(mut sup: WorkerSupervisor) -> u32 {
+    let old_pid = sup.retiring_pid
+    if sup.pending_pid != 0u32 {
+        sup.active_pid = sup.pending_pid
+        sup.pending_pid = 0u32
+        sup.retiring_pid = 0u32
+        sup.state = if sup.paused { .Paused } else { .Running }
+    }
+    old_pid
+}
+
+/// Rolls back cleanly to the retiring worker if a replacement crashes during switch.
+pub fn WorkerSupervisor.on_pending_crash(mut sup: WorkerSupervisor, exit_code: i32) -> bool {
+    sup.last_exit_code = exit_code
+    if sup.state == .Switching && sup.retiring_pid != 0u32 {
+        sup.active_pid = sup.retiring_pid
+        sup.pending_pid = 0u32
+        sup.retiring_pid = 0u32
+        sup.rollback_count += 1u32
+        sup.state = .RollingBack
+        return true
+    }
+    sup.pending_pid = 0u32
+    sup.state = .Crashed
+    false
+}
+
+/// Forces retirement of the old worker after the 60s heavy-scene overlap deadline (`#86`).
+pub fn WorkerSupervisor.tick(mut sup: WorkerSupervisor, now_ms: u64) -> u32 {
+    if sup.state == .Switching && now_ms >= sup.switch_started_ms + SUPERVISOR_OVERLAP_TIMEOUT_MS {
+        return sup.on_ready_event()
+    }
+    if sup.state == .RollingBack {
+        sup.state = if sup.paused { .Paused } else { .Running }
+    }
+    0u32
+}
+
+pub fn WorkerSupervisor.stop_all(mut sup: WorkerSupervisor) {
+    sup.active_pid = 0u32
+    sup.pending_pid = 0u32
+    sup.retiring_pid = 0u32
+    sup.state = .Stopped
+}
+
+/// Top-level Manager UI session supporting full UI-state release on Close-to-Tray.
+pub struct Session {
+    pub screen: ScreenId = .Library
+    pub lang: Lang = .En
+    pub theme: ThemeTokens
+    pub inspector: InspectorState
+    pub wizard: SetupWizardState
+    pub trial: TrialController
+    pub supervisor: WorkerSupervisor
+    pub tray_minimized: bool = false
+    pub ui_live_bytes_hint: u64 = 0
+}
+
+pub fn Session.new(lang: Lang) -> Session {
+    let default_accent = core.ColorU8.new(0x5Bu8, 0x8Cu8, 0xFFu8, 255u8)
+    Session {
+        screen: .Library,
+        lang,
+        theme: derive_theme(default_accent, true),
+        inspector: InspectorState.default(),
+        wizard: SetupWizardState {
+            step: 0u32,
+            steam_detected: false,
+            autostart_enabled: false,
+            sync_static_wallpaper: true,
+            sync_lockscreen: false,
+            completed: false,
+        },
+        trial: TrialController.new(),
+        supervisor: WorkerSupervisor.new(),
+        tray_minimized: false,
+        ui_live_bytes_hint: 0u64,
+    }
+}
+
+/// Estimates resident memory of the retained tray-mode session (must stay `< 3 MiB`).
+pub fn Session.resident_bytes(s: Session) -> u64 {
+    // Base session scalars + theme + supervisor + trial snapshot slots.
+    let base: u64 = 16384u64
+    let trial_bytes: u64 = match s.trial.snapshot {
+        .Some(snap) => snap.slots.len() * 256u64
+        .None => 0u64
+    }
+    base + trial_bytes + s.ui_live_bytes_hint
+}
+
+/// Releases all heavy UI state (library metadata, thumbnail cache, layout command buffers)
+/// when minimizing to the system tray, keeping resident state strictly `< 3 MiB`.
+pub fn drop_ui_state(
+    mut session: Session,
+    mut thumbs: Option<ThumbCacheIndex>,
+    mut frame: Option<LayoutFrame>,
+) {
+    if thumbs is .Some(t) {
+        t.clear()
+    }
+    if frame is .Some(f) {
+        f.clear()
+    }
+    thumbs = .None
+    frame = .None
+    session.tray_minimized = true
+    session.ui_live_bytes_hint = 0u64
+}

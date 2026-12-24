@@ -1,0 +1,188 @@
+/// Built-in precompiled HLSL (SM 5.1/6.0) shader manifest table for core `frame-blood` passes.
+namespace shader
+
+/// Metadata describing one built-in engine shader pipeline.
+@derive(Eq)
+pub struct BuiltinShaderEntry {
+    pub id: u32
+    pub name: str
+    pub vs_entry: str
+    pub ps_entry: str
+    pub cbuffer_size: u32
+    pub texture_slots: u32
+    pub uses_skinning: bool
+    pub is_fullscreen: bool
+    pub default_combos: u64
+}
+
+pub const BUILTIN_QUAD: u32 = 0u32
+pub const BUILTIN_SPRITE: u32 = 1u32
+pub const BUILTIN_PARTICLE: u32 = 2u32
+pub const BUILTIN_PUPPET: u32 = 3u32
+pub const BUILTIN_PUPPET_CHANNELMAP: u32 = 4u32
+pub const BUILTIN_SHADOW_DEPTH: u32 = 5u32
+pub const BUILTIN_SSAO_DEPTH: u32 = 6u32
+pub const BUILTIN_SSAO_COMPUTE: u32 = 7u32
+pub const BUILTIN_NOW_PLAYING: u32 = 8u32
+pub const BUILTIN_TONE_COLOR_FLIP: u32 = 9u32
+pub const BUILTIN_COUNT: u64 = 10u64
+
+/// Returns the number of built-in shader manifest entries.
+@inline
+pub fn builtin_count() -> u64 { BUILTIN_COUNT }
+
+/// Returns the built-in shader manifest entry at `idx` without allocating.
+pub fn builtin_get(idx: u64) -> Option<BuiltinShaderEntry> {
+    match idx {
+        0u64 => .Some(BuiltinShaderEntry {
+            id: BUILTIN_QUAD,
+            name: "quad",
+            vs_entry: "vs_main",
+            ps_entry: "ps_main",
+            cbuffer_size: 80u32,
+            texture_slots: 1u32,
+            uses_skinning: false,
+            is_fullscreen: false,
+            default_combos: 0u64,
+        })
+        1u64 => .Some(BuiltinShaderEntry {
+            id: BUILTIN_SPRITE,
+            name: "sprite",
+            vs_entry: "vs_main",
+            ps_entry: "ps_main",
+            cbuffer_size: 112u32,
+            texture_slots: 1u32,
+            uses_skinning: false,
+            is_fullscreen: false,
+            default_combos: 0u64,
+        })
+        2u64 => .Some(BuiltinShaderEntry {
+            id: BUILTIN_PARTICLE,
+            name: "particle",
+            vs_entry: "vs_main",
+            ps_entry: "ps_main",
+            cbuffer_size: 128u32,
+            texture_slots: 1u32,
+            uses_skinning: false,
+            is_fullscreen: false,
+            default_combos: 0u64,
+        })
+        3u64 => .Some(BuiltinShaderEntry {
+            id: BUILTIN_PUPPET,
+            name: "puppet",
+            vs_entry: "vs_main",
+            ps_entry: "ps_main",
+            cbuffer_size: 1280u32,
+            texture_slots: 2u32,
+            uses_skinning: true,
+            is_fullscreen: false,
+            default_combos: 1u64,
+        })
+        4u64 => .Some(BuiltinShaderEntry {
+            id: BUILTIN_PUPPET_CHANNELMAP,
+            name: "puppet_channelmap",
+            vs_entry: "vs_main",
+            ps_entry: "ps_main",
+            cbuffer_size: 1280u32,
+            texture_slots: 3u32,
+            uses_skinning: true,
+            is_fullscreen: false,
+            default_combos: 3u64,
+        })
+        5u64 => .Some(BuiltinShaderEntry {
+            id: BUILTIN_SHADOW_DEPTH,
+            name: "shadow_depth",
+            vs_entry: "vs_main",
+            ps_entry: "ps_main",
+            cbuffer_size: 256u32,
+            texture_slots: 0u32,
+            uses_skinning: true,
+            is_fullscreen: false,
+            default_combos: 0u64,
+        })
+        6u64 => .Some(BuiltinShaderEntry {
+            id: BUILTIN_SSAO_DEPTH,
+            name: "ssao_depth",
+            vs_entry: "vs_main",
+            ps_entry: "ps_main",
+            cbuffer_size: 80u32,
+            texture_slots: 0u32,
+            uses_skinning: false,
+            is_fullscreen: false,
+            default_combos: 0u64,
+        })
+        7u64 => .Some(BuiltinShaderEntry {
+            id: BUILTIN_SSAO_COMPUTE,
+            name: "ssao_compute",
+            vs_entry: "vs_fullscreen",
+            ps_entry: "ps_ssao",
+            cbuffer_size: 64u32,
+            texture_slots: 1u32,
+            uses_skinning: false,
+            is_fullscreen: true,
+            default_combos: 0u64,
+        })
+        8u64 => .Some(BuiltinShaderEntry {
+            id: BUILTIN_NOW_PLAYING,
+            name: "now_playing",
+            vs_entry: "vs_fullscreen",
+            ps_entry: "ps_now_playing",
+            cbuffer_size: 256u32,
+            texture_slots: 2u32,
+            uses_skinning: false,
+            is_fullscreen: true,
+            default_combos: 0u64,
+        })
+        9u64 => .Some(BuiltinShaderEntry {
+            id: BUILTIN_TONE_COLOR_FLIP,
+            name: "tone_color_flip",
+            vs_entry: "vs_fullscreen",
+            ps_entry: "ps_tone",
+            cbuffer_size: 64u32,
+            texture_slots: 1u32,
+            uses_skinning: false,
+            is_fullscreen: true,
+            default_combos: 0u64,
+        })
+        _ => .None
+    }
+}
+
+/// Finds a built-in shader manifest entry by exact name without allocating.
+pub fn builtin_find(name: str) -> Option<BuiltinShaderEntry> {
+    for i in 0u64..BUILTIN_COUNT {
+        match builtin_get(i) {
+            .Some(entry) => {
+                if entry.name == name {
+                    return .Some(entry)
+                }
+            }
+            .None => {}
+        }
+    }
+    .None
+}
+
+/// Returns all built-in shader manifest entries as a `Vec`.
+pub fn builtin_manifest() -> Vec<BuiltinShaderEntry> {
+    let out: Vec<BuiltinShaderEntry> = Vec.with_capacity<BuiltinShaderEntry>(BUILTIN_COUNT)
+    for i in 0u64..BUILTIN_COUNT {
+        match builtin_get(i) {
+            .Some(entry) => out.push(entry)
+            .None => {}
+        }
+    }
+    out
+}
+
+/// Returns the built-in HLSL (SM 5.1/6.0) template source for core engine passes, if defined.
+pub fn builtin_hlsl_source(id: u32) -> Option<str> {
+    match id {
+        0u32 => .Some("cbuffer QuadCB : register(b0) { float4x4 g_MVP; float4 g_TintAlpha; };\nTexture2D<float4> g_Texture0 : register(t0);\nSamplerState g_Texture0_sampler : register(s0);\nstruct VSIn { float3 pos : POSITION; float2 uv : TEXCOORD0; };\nstruct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\nVSOut vs_main(VSIn i) { VSOut o; o.pos = mul(g_MVP, float4(i.pos, 1.0)); o.uv = i.uv; return o; }\nfloat4 ps_main(VSOut i) : SV_Target0 { return g_Texture0.Sample(g_Texture0_sampler, i.uv) * g_TintAlpha; }\n")
+        5u32 => .Some("cbuffer ShadowCB : register(b0) { float4x4 g_ShadowMVP; };\nstruct VSIn { float3 pos : POSITION; };\nstruct VSOut { float4 pos : SV_Position; float depth : TEXCOORD0; };\nVSOut vs_main(VSIn i) { VSOut o; float4 cp = mul(g_ShadowMVP, float4(i.pos, 1.0)); o.pos = cp; o.depth = cp.z; return o; }\nfloat4 ps_main(VSOut i) : SV_Target0 { return float4(i.depth, 0.0, 0.0, 1.0); }\n")
+        6u32 => .Some("cbuffer SsaoDepthCB : register(b0) { float4x4 g_MVP; };\nstruct VSIn { float3 pos : POSITION; };\nstruct VSOut { float4 pos : SV_Position; float viewW : TEXCOORD0; };\nVSOut vs_main(VSIn i) { VSOut o; float4 cp = mul(g_MVP, float4(i.pos, 1.0)); o.pos = cp; o.viewW = max(cp.w, 0.0001); return o; }\nfloat4 ps_main(VSOut i) : SV_Target0 { return float4(i.viewW, 0.0, 0.0, 1.0); }\n")
+        7u32 => .Some("cbuffer SsaoCB : register(b0) { float4 g_Params; float4 g_TexelSize; };\nTexture2D<float4> g_DepthTex : register(t0);\nSamplerState g_DepthTex_sampler : register(s0);\nstruct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\nVSOut vs_fullscreen(uint id : SV_VertexID) { VSOut o; float2 uv = float2((id << 1) & 2, id & 2); o.uv = uv; o.pos = float4(uv * 2.0 - 1.0, 0.0, 1.0); return o; }\nfloat4 ps_ssao(VSOut i) : SV_Target0 { float cw = max(g_DepthTex.Sample(g_DepthTex_sampler, i.uv).r, 0.0001); float range = max(cw * 0.12, 0.5); float occ = 0.0; float2 d[8] = { float2(1,0), float2(-1,0), float2(0,1), float2(0,-1), float2(0.7,0.7), float2(-0.7,0.7), float2(0.7,-0.7), float2(-0.7,-0.7) }; [unroll] for (int k = 0; k < 8; k++) { float sw = g_DepthTex.Sample(g_DepthTex_sampler, i.uv + d[k] * g_TexelSize.xy * g_Params.y).r; float diff = cw - sw; occ += (diff > g_Params.z && diff < range) ? 1.0 : 0.0; } float vis = saturate(1.0 - (occ * 0.125) * g_Params.x); return float4(vis, sqrt(cw), 0.0, 1.0); }\n")
+        9u32 => .Some("cbuffer ToneCB : register(b0) { float4 g_Tone0; float4 g_Flip; };\nTexture2D<float4> g_Texture0 : register(t0);\nSamplerState g_Texture0_sampler : register(s0);\nstruct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\nVSOut vs_fullscreen(uint id : SV_VertexID) { VSOut o; float2 uv = float2((id << 1) & 2, id & 2); o.uv = uv; o.pos = float4(uv * 2.0 - 1.0, 0.0, 1.0); return o; }\nfloat4 ps_tone(VSOut i) : SV_Target0 { float2 uv = float2(g_Flip.x > 0.5 ? 1.0 - i.uv.x : i.uv.x, g_Flip.y > 0.5 ? 1.0 - i.uv.y : i.uv.y); float4 c = g_Texture0.Sample(g_Texture0_sampler, uv); float3 rgb = (c.rgb * g_Tone0.x - 0.5) * g_Tone0.y + 0.5; float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722)); rgb = lerp(float3(luma, luma, luma), rgb, g_Tone0.z); rgb = pow(max(rgb, 0.0), g_Tone0.w); return float4(saturate(rgb), c.a); }\n")
+        _ => .None
+    }
+}

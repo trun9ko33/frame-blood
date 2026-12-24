@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 282" width="100%" height="282" data-fg="c4e4ef" style="font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background:#0f172a; border-radius:8px;">
+<text x="14" y="24" fill="#f8fafc" font-size="14" font-weight="700">frame-rust (x86-64-v3): render-particles (11 systems x 1000 frames)</text>
+<text x="14" y="42" fill="#94a3b8" font-size="11">rustc 1.100.0 -C target-cpu=x86-64-v3 thin-LTO — total Ir: 213,530,851</text>
+<g class="fg-frame" data-name="all" data-val="213530851"><title>all — 213,530,851 Ir (100.00%)</title><rect x="10.0" y="234" width="1179.5" height="17" rx="2" fill="#334155" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="247" fill="#f8fafc" font-size="10.5">all</text>
+</g>
+<g class="fg-frame" data-name="0x000000000001f530" data-val="213530851"><title>0x000000000001f530 — 213,530,851 Ir (100.00%)</title><rect x="10.0" y="216" width="1179.5" height="17" rx="2" fill="hsl(41,78%,57%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="229" fill="#f8fafc" font-size="10.5">0x000000000001f530</text>
+</g>
+<g class="fg-frame" data-name="(below main)" data-val="213530851"><title>(below main) — 213,530,851 Ir (100.00%)</title><rect x="10.0" y="198" width="1179.5" height="17" rx="2" fill="hsl(16,90%,61%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="211" fill="#f8fafc" font-size="10.5">(below main)</text>
+</g>
+<g class="fg-frame" data-name="main" data-val="213530851"><title>main — 213,530,851 Ir (100.00%)</title><rect x="10.0" y="180" width="1179.5" height="17" rx="2" fill="hsl(15,77%,53%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="193" fill="#f8fafc" font-size="10.5">main</text>
+</g>
+<g class="fg-frame" data-name="std::rt::lang_start_internal" data-val="213530851"><title>std::rt::lang_start_internal — 213,530,851 Ir (100.00%)</title><rect x="10.0" y="162" width="1179.5" height="17" rx="2" fill="hsl(21,78%,53%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="175" fill="#f8fafc" font-size="10.5">std::rt::lang_start_internal</text>
+</g>
+<g class="fg-frame" data-name="std::rt::lang_start::&lt;()&gt;::{closure#0}" data-val="213530851"><title>std::rt::lang_start::&lt;()&gt;::{closure#0} — 213,530,851 Ir (100.00%)</title><rect x="10.0" y="144" width="1179.5" height="17" rx="2" fill="hsl(20,82%,48%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="157" fill="#f8fafc" font-size="10.5">std::rt::lang_start::&lt;()&gt;::{closure#0}</text>
+</g>
+<g class="fg-frame" data-name="std::sys::backtrace::__rust_begin_short_backtrace::&lt;fn(), ()&gt;" data-val="213530851"><title>std::sys::backtrace::__rust_begin_short_backtrace::&lt;fn(), ()&gt; — 213,530,851 Ir (100.00%)</title><rect x="10.0" y="126" width="1179.5" height="17" rx="2" fill="hsl(27,86%,63%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="139" fill="#f8fafc" font-size="10.5">std::sys::backtrace::__rust_begin_short_backtrace::&lt;fn(), ()&gt;</text>
+</g>
+<g class="fg-frame" data-name="rust_harness::main" data-val="213530851"><title>rust_harness::main — 213,530,851 Ir (100.00%)</title><rect x="10.0" y="108" width="1179.5" height="17" rx="2" fill="hsl(35,93%,52%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="121" fill="#f8fafc" font-size="10.5">rust_harness::main</text>
+</g>
+<g class="fg-frame" data-name="rust_harness::run_one" data-val="213530851"><title>rust_harness::run_one — 213,530,851 Ir (100.00%)</title><rect x="10.0" y="90" width="1179.5" height="17" rx="2" fill="hsl(10,79%,48%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="103" fill="#f8fafc" font-size="10.5">rust_harness::run_one</text>
+</g>
+<g class="fg-frame" data-name="rust_harness::step_aos_systems" data-val="213530851"><title>rust_harness::step_aos_systems — 213,530,851 Ir (100.00%)</title><rect x="10.0" y="72" width="1179.5" height="17" rx="2" fill="hsl(8,74%,60%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="85" fill="#f8fafc" font-size="10.5">rust_harness::step_aos_systems</text>
+</g>
+<g class="fg-frame" data-name="__sinf_fma" data-val="26073690"><title>__sinf_fma — 26,073,690 Ir (12.21%)</title><rect x="10.0" y="54" width="143.6" height="17" rx="2" fill="hsl(31,79%,61%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="67" fill="#f8fafc" font-size="10.5">__sinf_fma</text>
+</g>
+<text x="14" y="272" fill="#64748b" font-size="10">Hover any bar for exact symbol &amp; instruction count (Valgrind Callgrind Ir).</text>
+</svg>

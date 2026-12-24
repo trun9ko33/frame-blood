@@ -1,0 +1,291 @@
+/// Unit tests and zero-allocation `@budget(max_heap_allocs: 0)` checks for `desktop`.
+namespace desktop
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    core.abs_f32(a - b) <= eps
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_pause_eval_check(
+    monitors: [MonitorPauseInput],
+    rules: [AppRule],
+    signals: PauseSignals,
+    policy: PausePolicy,
+    mut out: [PauseResult],
+) -> u64 {
+    evaluate_monitor_pause_into(monitors, rules, signals, policy, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_hotkey_check(mut router: HotkeyRouter) -> u32 {
+    let _ = router.enqueue_id(HOTKEY_ID_PAUSE)
+    let _ = router.enqueue_id(HOTKEY_ID_MUTE)
+    let _ = router.enqueue_id(HOTKEY_ID_NEXT)
+    let hits: u32 = 0u32
+    if router.pop_action() is .Some(.TogglePause) { hits += 1u32 }
+    if router.pop_action() is .Some(.ToggleMute) { hits += 1u32 }
+    if router.pop_action() is .Some(.NextWallpaper) { hits += 1u32 }
+    if router.route_chord(MOD_CONTROL | MOD_ALT, VK_P) is .Some(.TogglePause) { hits += 1u32 }
+    hits
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_handoff_check(mut hm: HandoffMachine) -> bool {
+    let d1 = hm.step(.SpawnInitial { gen: 1u64, pid: 100u32, now_ms: 0u64 })
+    let d2 = hm.step(.ReadySignaled { gen: 1u64 })
+    let d3 = hm.step(.SwitchRequested { gen: 2u64, pid: 200u32, now_ms: 1000u64 })
+    let d4 = hm.step(.ReadySignaled { gen: 2u64 })
+    let ok1 = match d1 { .WaitForReady { gen: 1u64 } => true, _ => false }
+    let ok2 = match d2 { .NotifyReady { gen: 1u64 } => true, _ => false }
+    let ok3 = match d3 { .WaitForReady { gen: 2u64 } => true, _ => false }
+    let ok4 = match d4 { .RetireOld { old_gen: 1u64, old_pid: 100u32 } => true, _ => false }
+    ok1 && ok2 && ok3 && ok4 && hm.state == .Confirmed && hm.active_gen == 2u64
+}
+
+test "topology computes per-display, clone, span rects and DPI scaling" {
+    let m1 = MonitorInfo.new(
+        "\\\\.\\DISPLAY1",
+        101i64,
+        PixelRect.new(-1920, 0, 0, 1080),
+        PixelRect.new(-1920, 0, 0, 1040),
+        96u32,
+        96u32,
+        false,
+    )
+    let m2 = MonitorInfo.new(
+        "\\\\.\\DISPLAY2",
+        202i64,
+        PixelRect.new(0, 0, 2560, 1440),
+        PixelRect.new(0, 0, 2560, 1400),
+        144u32,
+        144u32,
+        true,
+    )
+    let m1_id = m1.id
+    let m2_id = m2.id
+    assert(scale_px(100, 144u32) == 150)
+    assert(approx_eq(m2.scale_factor(), 1.5, 1e-5))
+    assert(clone_aspect_matches(1920u32, 1080u32, 2560u32, 1440u32))
+    assert(!clone_aspect_matches(1920u32, 1080u32, 3440u32, 1440u32))
+
+    let mons: [MonitorInfo; 2] = [m1, m2]
+
+    let span = compute_layout(mons, .Span)
+    assert(span.virtual_bounds == PixelRect.new(-1920, 0, 2560, 1440))
+    assert(span.shared_surface_w == 4480u32)
+    assert(span.shared_surface_h == 1440u32)
+    assert(span.slots[0u64].canvas_rect == PixelRect.new(0, 0, 1920, 1080))
+    assert(span.slots[1u64].canvas_rect == PixelRect.new(1920, 0, 4480, 1440))
+    assert(approx_eq(span.slots[0u64].uv_rect.w, 1920.0 / 4480.0, 1e-4))
+
+    let clone = compute_layout(mons, .Clone)
+    assert(clone.shared_surface_w == 2560u32)
+    assert(clone.shared_surface_h == 1440u32)
+    assert(clone.slots[0u64].shares_decoder)
+
+    let pd = compute_layout(mons, .PerDisplay)
+    assert(pd.slots[0u64].canvas_rect == PixelRect.new(0, 0, 1920, 1080))
+    assert(pd.slots[1u64].canvas_rect == PixelRect.new(0, 0, 2560, 1440))
+
+    let m2_updated = MonitorInfo.new(
+        "\\\\.\\DISPLAY2",
+        202i64,
+        PixelRect.new(0, 0, 2560, 1440),
+        PixelRect.new(0, 0, 2560, 1400),
+        120u32,
+        120u32,
+        true,
+    )
+    let m3 = MonitorInfo.new(
+        "\\\\.\\DISPLAY3",
+        303i64,
+        PixelRect.new(2560, 0, 4480, 1080),
+        PixelRect.new(2560, 0, 4480, 1040),
+        96u32,
+        96u32,
+        false,
+    )
+    let m3_id = m3.id
+    let next_mons: [MonitorInfo; 2] = [m2_updated, m3]
+    let diff = compute_topology_diff(mons, next_mons)
+    assert(diff.added.len() == 1u64 && diff.added[0u64] == m3_id)
+    assert(diff.updated.len() == 1u64 && diff.updated[0u64] == m2_id)
+    assert(diff.removed.len() == 1u64 && diff.removed[0u64] == m1_id)
+}
+
+test "pause rules evaluate zero-alloc with tool-window ignore (#49) and app overrides" {
+    let monitors: [MonitorPauseInput; 2] = [
+        MonitorPauseInput {
+            handle: 1i64,
+            bounds: PixelRect.new(0, 0, 1920, 1080),
+            has_maximized_window: false,
+            has_fullscreen_window: false,
+        },
+        MonitorPauseInput {
+            handle: 2i64,
+            bounds: PixelRect.new(1920, 0, 3840, 1080),
+            has_maximized_window: true,
+            has_fullscreen_window: false,
+        },
+    ]
+    let obs_hash = hash_exe_basename_ci("C:\\Program Files\\obs-studio\\OBS64.EXE")
+    let game_hash = hash_exe_basename_ci("/games/HeavyGame.exe")
+    let rules: [AppRule; 2] = [
+        AppRule.from_exe("obs64.exe", .KeepRunning),
+        AppRule.from_exe("heavygame.exe", .Pause),
+    ]
+    assert(obs_hash == rules[0u64].exe_hash)
+    assert(game_hash == rules[1u64].exe_hash)
+    assert(is_overlay_tool_window(WS_EX_TOOLWINDOW))
+    assert(is_overlay_tool_window(WS_EX_NOACTIVATE))
+    assert(is_overlay_tool_window(WS_EX_TRANSPARENT))
+    assert(!is_overlay_tool_window(0u32))
+    assert(is_shell_class_name("Progman"))
+    assert(is_shell_class_name("WorkerW"))
+    assert(is_shell_class_name("SHELLDLL_DefView"))
+    assert(!is_shell_class_name("Notepad"))
+
+    let policy = PausePolicy.default()
+    policy.mute_on_other_audio = true
+    let out: [PauseResult; 2] = [
+        PauseResult { reason: .Active, audio: .Active },
+        PauseResult { reason: .Active, audio: .Active },
+    ]
+
+    // Tool window (#49) covering monitor 1 must be ignored; monitor 2 still pauses for maximized.
+    let tool_sig = PauseSignals {
+        session_locked: false,
+        battery_saver_active: false,
+        on_battery_power: false,
+        exclusive_fullscreen: false,
+        other_audio_active: true,
+        fg: ForegroundWindowSnapshot {
+            present: true,
+            monitor_handle: 1i64,
+            bounds: PixelRect.new(0, 0, 1920, 1080),
+            style: 0u32,
+            ex_style: WS_EX_TOOLWINDOW,
+            cloaked: false,
+            minimized: false,
+            has_owner: false,
+            is_shell_class: false,
+            layered_alpha_flags: 0u32,
+            layered_alpha: 255u8,
+            exe_hash: 0u64,
+        },
+    }
+    let count = hot_pause_eval_check(monitors, rules, tool_sig, policy, mut out)
+    assert(count == 2u64)
+    assert(out[0u64].reason == .Active)
+    assert(out[0u64].audio == .MutedByOtherAudio)
+    assert(out[1u64].reason == .MaximizedWindow)
+
+    // KeepRunning foreground app keeps monitor 1 active even when covering monitor 1.
+    let keep_sig = tool_sig
+    keep_sig.fg.ex_style = 0u32
+    keep_sig.fg.exe_hash = obs_hash
+    let _ = hot_pause_eval_check(monitors, rules, keep_sig, policy, mut out)
+    assert(out[0u64].reason == .Active)
+
+    // Pause rule pauses all monitors.
+    let pause_sig = keep_sig
+    pause_sig.fg.exe_hash = game_hash
+    let _ = hot_pause_eval_check(monitors, rules, pause_sig, policy, mut out)
+    assert(out[0u64].reason == .AppRulePause && out[1u64].reason == .AppRulePause)
+
+    // Battery saver and lock screen pause all monitors.
+    let lock_sig = PauseSignals {
+        session_locked: true,
+        battery_saver_active: false,
+        on_battery_power: false,
+        exclusive_fullscreen: false,
+        other_audio_active: false,
+        fg: tool_sig.fg,
+    }
+    let _ = hot_pause_eval_check(monitors, rules, lock_sig, policy, mut out)
+    assert(out[0u64].reason == .SessionLocked)
+
+    let saver_sig = lock_sig
+    saver_sig.session_locked = false
+    saver_sig.battery_saver_active = true
+    let _ = hot_pause_eval_check(monitors, rules, saver_sig, policy, mut out)
+    assert(out[0u64].reason == .BatterySaver)
+}
+
+test "playlist scheduler rotates per display and deduplicates across displays (#78)" {
+    let sched = PlaylistScheduler.new()
+    sched.global_mode = .All
+    sched.global_interval_secs = 60u64
+    sched.register_monitor(1u64, 11u64)
+    sched.register_monitor(2u64, 22u64)
+    let pl_idx = sched.add_playlist(NamedPlaylist.new("chill", "Chill", [10u64, 20u64, 30u64]))
+    assert(pl_idx == 0u64)
+
+    let lib: [LibraryCandidate; 4] = [
+        LibraryCandidate { item_id: 10u64, is_favorite: true, is_hidden: false },
+        LibraryCandidate { item_id: 20u64, is_favorite: false, is_hidden: false },
+        LibraryCandidate { item_id: 30u64, is_favorite: true, is_hidden: false },
+        LibraryCandidate { item_id: 40u64, is_favorite: true, is_hidden: true },
+    ]
+
+    assert(sched.set_monitor_override(2u64, "chill", .Some(2u32)))
+    let first1 = sched.next_wallpaper(1u64, lib)
+    let first2 = sched.next_wallpaper(2u64, lib)
+    assert(first1 is .Some(10u64))
+    // Must skip 10 because monitor 1 is already showing it (#78).
+    assert(first2 is .Some(20u64))
+
+    let events: [RotationEvent; 4] = [RotationEvent { monitor_id: 0u64, item_id: 0u64, effective_mode: .Off }; 4]
+    let n1 = sched.tick_into(60u64, lib, mut events)
+    assert(n1 == 1u64 && events[0u64].monitor_id == 1u64)
+    assert(events[0u64].item_id != 20u64 && events[0u64].item_id != 40u64)
+
+    let next_pl = sched.next_playlist(1u64)
+    assert(next_pl == .Custom { index: 0u64 })
+    assert(sched.set_monitor_override(1u64, PLAYLIST_OFF, .None))
+    let off_next = sched.next_wallpaper(1u64, lib)
+    assert(off_next is .None)
+}
+
+test "hotkey router maps default chords zero-alloc and supports rebinding" {
+    let router = HotkeyRouter.default()
+    assert(hot_hotkey_check(mut router) == 4u32)
+    assert(router.rebind(.NextWallpaper, MOD_CONTROL | MOD_SHIFT, 0x52u32))
+    assert(router.route_chord(MOD_CONTROL | MOD_SHIFT, 0x52u32) is .Some(.NextWallpaper))
+    router.enabled = false
+    assert(router.route_id(HOTKEY_ID_PAUSE) is .None)
+}
+
+test "handoff state machine handles ready-event, 60s timeout (#86), and crash rollback" {
+    let hm = HandoffMachine.new()
+    assert(hot_handoff_check(mut hm))
+    let ev_name = format_ready_event_name("", 1u32, 7u64, 4242u32)
+    assert(ev_name == "Local\\frame-blood-ready-4242-1-7")
+
+    // Crash during switch rolls back to retiring worker.
+    let hm2 = HandoffMachine.new()
+    let _ = hm2.step(.SpawnInitial { gen: 1u64, pid: 10u32, now_ms: 0u64 })
+    let _ = hm2.step(.ReadySignaled { gen: 1u64 })
+    let _ = hm2.step(.SwitchRequested { gen: 2u64, pid: 20u32, now_ms: 500u64 })
+    let rb = hm2.step(.WorkerCrashed { gen: 2u64, exit_code: -1i32 })
+    assert(match rb { .RollbackToOld { old_gen: 1u64, old_pid: 10u32, exit_code: -1i32 } => true, _ => false })
+    assert(hm2.state == .RollingBack && hm2.rollback_count == 1u32)
+    let _ = hm2.step(.ReadySignaled { gen: 1u64 })
+    assert(hm2.state == .Confirmed)
+
+    // 60s heavy-scene overlap timeout (#86) retires old worker cleanly.
+    let _ = hm2.step(.SwitchRequested { gen: 3u64, pid: 30u32, now_ms: 1000u64 })
+    let wait_d = hm2.step(.Tick { now_ms: 60_999u64 })
+    assert(match wait_d { .WaitForReady { gen: 3u64 } => true, _ => false })
+    let timeout_d = hm2.step(.Tick { now_ms: 61_000u64 })
+    assert(match timeout_d { .ForceRetireOldTimeout { old_gen: 1u64, old_pid: 10u32 } => true, _ => false })
+    assert(hm2.state == .Confirmed && hm2.active_gen == 3u64 && hm2.timeout_count == 1u32)
+
+    let _ = hm2.step(.Pause)
+    assert(hm2.state == .Paused)
+    let _ = hm2.step(.Resume)
+    assert(hm2.state == .Confirmed)
+    let stop_d = hm2.step(.Stop)
+    assert(match stop_d { .StopAll => true, _ => false })
+    assert(hm2.state == .Stopped)
+}

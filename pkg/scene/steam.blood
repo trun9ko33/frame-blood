@@ -1,0 +1,154 @@
+/// Pure-Blood Steam `libraryfolders.vdf` parser and Wallpaper Engine (`431960`) path builder.
+namespace scene
+
+pub const WALLPAPER_ENGINE_APP_ID: str = "431960"
+
+/// Resolved Steam library paths for Wallpaper Engine installation and Workshop content.
+pub struct WallpaperEnginePaths {
+    pub library_root: str
+    pub install_dir: str
+    pub assets_dir: str
+    pub workshop_dir: str
+}
+
+/// Joins two path segments using `/` (or `\` if `base` already uses Windows separators).
+priv fn join_path_sep(base: str, child: str, use_backslash: bool) -> str {
+    let bb: [u8] = base
+    let out = std.bytes.Bytes.new()
+    out.push_str(base)
+    if bb.len() > 0u64 {
+        let last = bb[bb.len() - 1u64]
+        if last != 47u8 && last != 92u8 {
+            out.push_byte(if use_backslash { 92u8 } else { 47u8 })
+        }
+    }
+    out.push_str(child)
+    out.to_str() catch { std.Malformed { .. } => base }
+}
+
+priv fn uses_backslash(p: str) -> bool {
+    let b: [u8] = p
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == 92u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Constructs standard Wallpaper Engine subdirectories from a Steam library root path.
+pub fn WallpaperEnginePaths.from_library_root(library_root: str) -> WallpaperEnginePaths {
+    let bs = uses_backslash(library_root)
+    let steamapps = join_path_sep(library_root, "steamapps", bs)
+    let common = join_path_sep(steamapps, "common", bs)
+    let install_dir = join_path_sep(common, "wallpaper_engine", bs)
+    let assets_dir = join_path_sep(install_dir, "assets", bs)
+    let ws1 = join_path_sep(steamapps, "workshop", bs)
+    let ws2 = join_path_sep(ws1, "content", bs)
+    let workshop_dir = join_path_sep(ws2, WALLPAPER_ENGINE_APP_ID, bs)
+    WallpaperEnginePaths {
+        library_root: library_root.clone(),
+        install_dir,
+        assets_dir,
+        workshop_dir,
+    }
+}
+
+/// Checks if a string consists purely of ASCII decimal digits (non-empty).
+priv fn is_ascii_digits(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0u64 { return false }
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] < 48u8 || b[i] > 57u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Extracts quoted VDF tokens from a single line, unescaping `\\` -> `\` and `\"` -> `"`.
+/// Returns the number of tokens skipped due to malformed UTF-8.
+priv fn extract_vdf_tokens(line: [u8], mut tokens: Vec<str>) -> u64 {
+    tokens.clear()
+    let skipped: u64 = 0u64
+    let n = line.len()
+    let i: u64 = 0u64
+    while i < n {
+        if line[i] == 34u8 {
+            i += 1u64
+            let buf: Vec<u8> = []
+            while i < n {
+                let c = line[i]
+                if c == 34u8 {
+                    i += 1u64
+                    break
+                }
+                if c == 92u8 && n - i >= 2u64 {
+                    let nx = line[i + 1u64]
+                    if nx == 34u8 {
+                        buf.push(34u8)
+                        i += 2u64
+                        continue
+                    }
+                    if nx == 92u8 {
+                        buf.push(92u8)
+                        i += 2u64
+                        continue
+                    }
+                }
+                buf.push(c)
+                i += 1u64
+            }
+            try {
+                let s = std.text.from_utf8_slice(buf.view_of())?
+                tokens.push(s)
+            } catch {
+                std.Malformed { .. } => skipped += 1u64
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    skipped
+}
+
+/// Extracts all library folder paths from Valve's `libraryfolders.vdf`.
+/// Accepts modern `"path" "..."` entries and optionally legacy numeric-key entries (`"0" "/..."`).
+pub fn parse_steam_library_paths(vdf_content: str, allow_legacy_numeric: bool) -> Vec<str> {
+    let raw: [u8] = vdf_content
+    let n = raw.len()
+    let out: Vec<str> = []
+    let tokens: Vec<str> = []
+    let pos: u64 = 0u64
+    while pos < n {
+        let end = std.bytes.find_byte(raw, pos, n, 10u8)
+        let line = raw[pos..end]
+        let skipped = extract_vdf_tokens(line, mut tokens)
+        if skipped == 0u64 && tokens.len() >= 2u64 {
+            let k = tokens[0u64]
+            let v = tokens[1u64]
+            let vb: [u8] = v
+            let is_abs_unix = vb.len() > 0u64 && vb[0u64] == 47u8
+            let is_legacy = allow_legacy_numeric && is_ascii_digits(k) && is_abs_unix
+            if (eq_ascii_icase(k, "path") || is_legacy) && vb.len() > 0u64 {
+                out.push(v.clone())
+            }
+        }
+        pos = if end < n { end + 1u64 } else { n }
+    }
+    out
+}
+
+/// Returns `true` when `s` is a valid numeric Steam Workshop item ID.
+@inline
+pub fn is_workshop_item_id(s: str) -> bool {
+    is_ascii_digits(s)
+}
+
+/// Builds `<workshop_dir>/<item_id>` safely (returns `""` if `item_id` is not numeric).
+pub fn build_workshop_item_path(workshop_dir: str, item_id: str) -> str {
+    if !is_workshop_item_id(item_id) {
+        return ""
+    }
+    join_path_sep(workshop_dir, item_id, uses_backslash(workshop_dir))
+}

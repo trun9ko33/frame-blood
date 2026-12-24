@@ -1,0 +1,202 @@
+/// Unit, fixture, and zero-allocation budget tests for `scene`.
+namespace scene
+
+priv const FIXTURE_BASE: str = "/home/antigravity/frame-blood/bench/fixtures/data"
+
+@budget(max_heap_allocs: 0)
+priv fn jsonc_scan_zero_alloc(src: [u8]) -> u64 fails { Error } {
+    let lex = JsoncLexer.new(src)
+    let count: u64 = 0u64
+    while true {
+        let t = lex.next_token(src)?
+        if t.kind == .Eof { break }
+        count += 1u64
+    }
+    count
+}
+
+@budget(max_heap_allocs: 0)
+priv fn scene_summary_zero_alloc(src: [u8]) -> u64 fails { Error } {
+    let s = scan_scene_summary(src)?
+    s.token_count + s.object_count.to_u64() + s.effect_count.to_u64()
+}
+
+test "jsonc lexer skips BOM, line/block comments, trailing commas, and preserves comment-like strings" {
+    let raw = "\u{feff}{\n  // line comment\n  \"url\": \"https://example.com/*not_comment*/\",\n  /* block\n     comment */\n  \"arr\": [1, 2, 3, /* tail */ ],\n  \"nested\": { \"a\": \"x, }\", },\n}"
+    let b: [u8] = raw
+    let toks = jsonc_scan_zero_alloc(b)?
+    // { "url" : "..." , "arr" : [ 1 , 2 , 3 ] , "nested" : { "a" : "x, }" } } = 23 tokens
+    assert(toks == 23u64)
+
+    let lex = JsoncLexer.new(b)
+    let _lb = lex.next_token(b)?
+    let k1 = lex.next_token(b)?
+    assert(token_eq_str(b, k1, "url"))
+    let _col = lex.next_token(b)?
+    let v1 = lex.next_token(b)?
+    let url = decode_token_str(b, v1)?
+    assert(url == "https://example.com/*not_comment*/")
+
+    // Regression: block comment closing immediately before a 1-byte token at EOF.
+    let eof_bc: [u8] = "{\"a\":1/*c*/}"
+    assert(jsonc_scan_zero_alloc(eof_bc)? == 5u64)
+    let l2 = JsoncLexer.new(eof_bc)
+    assert(l2.next_token(eof_bc)?.kind == .LBrace)
+    assert(l2.next_token(eof_bc)?.kind == .String)
+    assert(l2.next_token(eof_bc)?.kind == .Colon)
+    assert(l2.next_token(eof_bc)?.kind == .Number)
+    assert(l2.next_token(eof_bc)?.kind == .RBrace)
+    assert(l2.next_token(eof_bc)?.kind == .Eof)
+
+    // Unterminated block comment safely reaches EOF.
+    let unterm: [u8] = "{\"a\":1}/*open"
+    assert(jsonc_scan_zero_alloc(unterm)? == 5u64)
+}
+
+test "project.json fixture parses with types, properties, and safe entry validation" {
+    provide { std.sys.SystemFs } {
+        let raw = std.sys.Fs.read("$FIXTURE_BASE/scene/project.json")?
+        let proj = WallpaperProject.parse(raw.view_of())?
+        assert(proj.wallpaper_type() == .Scene)
+        assert(proj.file == "scene.json")
+        assert(proj.has_safe_entry())
+        assert(proj.all_properties().len() == 4u64)
+        assert(proj.tags.len() == 3u64)
+
+        let bad = WallpaperProject.parse_str("{\"title\":\"Bad\",\"type\":\"video\",\"file\":\"../../evil.mp4\"}")?
+        assert(!bad.has_safe_entry())
+        let preset = WallpaperProject.parse_str("{\"title\":\"p\",\"dependency\":\"123\",\"preset\":{\"a\":1}}")?
+        assert(preset.wallpaper_type() == .Preset)
+        assert(preset.dependency == "123")
+        assert(preset.preset_overrides.len() == 1u64)
+    }
+}
+
+test "scene.json JSONC fixture parses all layers, effects, particles, lights, text, sound, scripts, SSAO" {
+    provide { std.sys.SystemFs } {
+        let raw = std.sys.Fs.read("$FIXTURE_BASE/scene/scene.json")?
+        let tcount = jsonc_scan_zero_alloc(raw.view_of())?
+        assert(tcount > 500u64)
+        let ssum = scene_summary_zero_alloc(raw.view_of())?
+        assert(ssum > 500u64)
+        let summary = scan_scene_summary(raw.view_of())?
+        assert(summary.text_count == 2u32)
+        assert(summary.sound_count == 2u32)
+
+        let doc = SceneDocument.parse(raw.view_of())?
+        assert(doc.objects.len() == 32u64)
+        assert(doc.general.has_ssao)
+        assert(doc.general.ssao_enabled)
+        assert(doc.general.has_ssaoradius)
+        assert(doc.general.has_ssaostrength)
+        assert(doc.general.orthogonalprojection.width == 1920u32)
+
+        let particles: u32 = 0u32
+        let lights: u32 = 0u32
+        let shadow_lights: u32 = 0u32
+        let texts: u32 = 0u32
+        let sounds: u32 = 0u32
+        let effects: u32 = 0u32
+        let scripts: u32 = 0u32
+        let i: u64 = 0u64
+        while i < doc.objects.len() {
+            let obj = doc.objects[i]
+            match obj.kind() {
+                .Particle => particles += 1u32
+                .Light => {
+                    lights += 1u32
+                    if obj.has_castshadow && obj.castshadow { shadow_lights += 1u32 }
+                }
+                .Text => texts += 1u32
+                .Sound => sounds += 1u32
+                _ => {}
+            }
+            effects += obj.effects.len().to_u32()
+            scripts += obj.script_binding_count()
+            i += 1u64
+        }
+        assert(particles == 11u32)
+        assert(lights == 4u32)
+        assert(shadow_lights == 4u32)
+        assert(texts == 2u32)
+        assert(sounds == 2u32)
+        assert(effects >= 27u32)
+        assert(scripts == 6u32)
+
+        let edge: [u8] = "{\"objects\":[{\"text\":\"hi\"},{\"text\":{\"value\":\"obj\",\"text\":\"nested\"}},{\"sound\":\"a.wav\"},{\"sound\":[\"b.wav\",\"c.wav\"]},{\"sound\":[]},{\"sound\":null},{\"instanceoverride\":{\"text\":\"ign\",\"sound\":[\"ign.wav\"]}}]}"
+        let esum = scan_scene_summary(edge)?
+        assert(esum.text_count == 2u32)
+        assert(esum.sound_count == 2u32)
+        let edoc = SceneDocument.parse(edge)?
+        let etexts: u32 = 0u32
+        let esounds: u32 = 0u32
+        let j: u64 = 0u64
+        while j < edoc.objects.len() {
+            match edoc.objects[j].kind() {
+                .Text => etexts += 1u32
+                .Sound => esounds += 1u32
+                _ => {}
+            }
+            j += 1u64
+        }
+        assert(esum.text_count == etexts)
+        assert(esum.sound_count == esounds)
+    }
+}
+
+test "material.json parses passes, combos, textures, alphawriting with JSONC comments" {
+    let raw: [u8] = "{\n  \"passes\": [\n    {\n      \"blending\": \"translucent\", // comment\n      \"alphawriting\": \"disabled\",\n      \"shader\": \"genericimage2\",\n      \"combos\": { \"MASK\": 1, },\n      \"textures\": [\"bg.tex\", null, \"http://example.invalid/keep\"],\n    },\n  ]\n}"
+    let mat = MaterialDefinition.parse(raw)?
+    assert(mat.passes.len() == 1u64)
+    let p = mat.passes[0u64]
+    assert(p.has_alphawriting && p.alphawriting == "disabled")
+    assert(p.shader == "genericimage2")
+    assert(p.combos.len() == 1u64)
+    assert(p.textures.len() == 3u64)
+}
+
+test "steam libraryfolders.vdf parser and workshop path builder" {
+    let vdf = "\"libraryfolders\"\n{\n  \"0\"\n  {\n    \"path\" \"C:\\\\Program Files (x86)\\\\Steam\"\n  }\n  \"1\"\n  {\n    \"path\" \"D:\\\\Games\\\\SteamLibrary\"\n  }\n}\n"
+    let libs = parse_steam_library_paths(vdf, false)
+    assert(libs.len() == 2u64)
+    let we = WallpaperEnginePaths.from_library_root(libs[0u64])
+    assert(we.workshop_dir.ends_with("workshop\\content\\431960"))
+    assert(we.assets_dir.ends_with("wallpaper_engine\\assets"))
+
+    let legacy = parse_steam_library_paths("\"1\" \"/mnt/Steam Library\"\n", true)
+    assert(legacy.len() == 1u64 && legacy[0u64] == "/mnt/Steam Library")
+    assert(build_workshop_item_path("/ws/431960", "1959836574") == "/ws/431960/1959836574")
+    assert(build_workshop_item_path("/ws/431960", "../bad") == "")
+}
+
+test "settings default sync_windows_wallpaper=true and round-trip JSON + CSS filter" {
+    let def = AppSettings.default()
+    assert(def.sync_windows_wallpaper)
+    assert(!def.sync_windows_lockscreen)
+    assert(def.target_fps == 30u32)
+
+    def.playlists.push(NamedPlaylist { id: "p1", name: "Chill", items: ["wp/a", "wp/b"] })
+    def.monitor_playlists.push(MonitorPlaylistConfig {
+        display_key: "DISPLAY1",
+        has_playlist_id: true,
+        playlist_id: "p1",
+        has_interval_minutes: true,
+        interval_minutes: 15u32,
+    })
+    let json = def.to_json()
+    let jb: [u8] = json
+    let parsed = AppSettings.parse(jb)?
+    assert(parsed.sync_windows_wallpaper)
+    assert(parsed.playlists.len() == 1u64 && parsed.playlists[0u64].items.len() == 2u64)
+    assert(parsed.monitor_playlists.len() == 1u64 && parsed.monitor_playlists[0u64].interval_minutes == 15u32)
+
+    let disp = WallpaperDisplayOverride.default()
+    disp.brightness = 1.2
+    disp.flip_x = true
+    assert(disp.to_css_transform() == "scaleX(-1)")
+    assert(disp.to_css_filter().starts_with("brightness("))
+    let dj = disp.to_json()
+    let djb: [u8] = dj
+    let disp2 = WallpaperDisplayOverride.parse(djb)?
+    assert(disp2.flip_x && core.abs_f32(disp2.brightness - 1.2) < 0.001)
+}

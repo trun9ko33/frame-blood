@@ -1,0 +1,392 @@
+/// Zero-copy `.pkg` (`PKGV#### >= 1`) archive index parser and path normalizer.
+/// Stores only `(offset, length)` ranges and an open-addressed FNV1a-64 hash table over
+/// normalized virtual paths — entry payloads are never copied.
+namespace pkg
+
+pub const MAX_PKG_MAGIC_LEN: u64 = 32u64
+pub const MAX_PKG_PATH_LEN: u64 = 4096u64
+pub const MAX_PKG_ENTRY_COUNT: u32 = 250000u32
+
+/// Byte range of an entry payload inside the backing `.pkg` buffer.
+@derive(Eq, Copy)
+pub struct PkgRange {
+    pub offset: u64
+    pub len: u64
+}
+
+/// Zero-copy metadata descriptor for one file packed inside a `.pkg` archive.
+@derive(Eq, Copy)
+pub struct PkgEntry {
+    pub raw_path_offset: u64
+    pub raw_path_len: u64
+    pub relative_offset: u32
+    pub data_offset: u64
+    pub data_len: u64
+    pub path_hash: u64
+    pub norm_len: u32
+}
+
+/// Parsed `.pkg` index table backed by caller-owned archive bytes (zero payload copy).
+pub struct PkgIndex {
+    pub version: u32
+    pub magic_offset: u64
+    pub magic_len: u64
+    pub data_base_offset: u64
+    pub total_len: u64
+    pub entries: Vec<PkgEntry>
+    priv slots: Vec<u32>
+    priv slots_mask: u64
+}
+
+/// Normalizes a single virtual path byte (`\` -> `/`).
+@inline
+priv fn norm_byte(b: u8) -> u8 {
+    if b == 92u8 { 47u8 } else { b }
+}
+
+/// Returns the starting index after stripping leading `./` pairs and leading `/` (treating `\` as `/`).
+@inline
+priv fn normalized_start(path: [u8]) -> u64 {
+    let n = path.len()
+    let i: u64 = 0u64
+    // Match `trim_start_matches("./")` repeatedly, then `trim_start_matches('/')`.
+    while n - i >= 2u64 && path[i] == 46u8 && norm_byte(path[i + 1u64]) == 47u8 {
+        i += 2u64
+    }
+    while i < n && norm_byte(path[i]) == 47u8 {
+        i += 1u64
+    }
+    i
+}
+
+/// Computes FNV1a-64 hash over a virtual path normalized inline (`\`->`/`, strip leading `./` and `/`).
+@inline
+@overflow(wrap)
+pub fn normalized_path_hash(path: [u8]) -> u64 {
+    let start = normalized_start(path)
+    let n = path.len()
+    let h: u64 = core.FNV64_OFFSET
+    let i: u64 = start
+    while i < n {
+        h = (h ^ norm_byte(path[i]).to_u64()) * core.FNV64_PRIME
+        i += 1u64
+    }
+    h
+}
+
+/// Compares two paths for equality after virtual path normalization without allocating.
+@inline
+pub fn normalized_path_eq(a: [u8], b: [u8]) -> bool {
+    let sa = normalized_start(a)
+    let sb = normalized_start(b)
+    let la = a.len() - sa
+    let lb = b.len() - sb
+    if la != lb {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < la {
+        if norm_byte(a[sa + i]) != norm_byte(b[sb + i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Writes a normalized virtual path into caller buffer `out` (`\`->`/`, leading `./` and `/` stripped).
+pub fn normalize_virtual_path_into(raw: [u8], mut out: Vec<u8>) {
+    out.clear()
+    let start = normalized_start(raw)
+    let n = raw.len()
+    out.reserve(n - start)
+    let i: u64 = start
+    while i < n {
+        out.push(norm_byte(raw[i]))
+        i += 1u64
+    }
+}
+
+/// Parses `"PKGV####"` (4 ASCII digits, numeric value >= 1) per `pkg.rs` (accepts all `PKGV#### >= 1`).
+@inline
+pub fn parse_pkg_version(magic: [u8]) -> u32 fails { Error } {
+    match parse_tagged_version(magic, 80u8, 75u8, 71u8, 86u8) {
+        .Some(v) => {
+            if v >= 1u32 {
+                v
+            } else {
+                fail .UnsupportedVersion { code: v }
+            }
+        }
+        .None => fail .UnsupportedMagic { code: 0x504B_4756u32 }
+    }
+}
+
+/// Validates that a raw archive entry path is safe for disk extraction:
+/// rejects empty paths, leading `/` or `\`, NUL bytes, Windows drive prefixes `[A-Za-z]:`,
+/// and any `..` path component.
+pub fn is_safe_relative_path(raw: [u8]) -> bool {
+    let n = raw.len()
+    if n == 0u64 {
+        return false
+    }
+    let first = raw[0u64]
+    if first == 47u8 || first == 92u8 {
+        return false
+    }
+    if n >= 2u64 && is_ascii_alpha(first) && raw[1u64] == 58u8 {
+        return false
+    }
+    let has_normal = false
+    let i: u64 = 0u64
+    while i < n {
+        let seg_start = i
+        while i < n {
+            let b = raw[i]
+            if b == 0u8 {
+                return false
+            }
+            if norm_byte(b) == 47u8 {
+                break
+            }
+            i += 1u64
+        }
+        let seg_len = i - seg_start
+        if seg_len == 2u64 && raw[seg_start] == 46u8 && raw[seg_start + 1u64] == 46u8 {
+            return false
+        }
+        if seg_len > 0u64 && !(seg_len == 1u64 && raw[seg_start] == 46u8) {
+            has_normal = true
+        }
+        if i < n {
+            i += 1u64
+        }
+    }
+    has_normal
+}
+
+/// Computes next power of two >= `min_cap` (at least 16).
+priv fn next_pow2_slots(entry_count: u64) -> u64 {
+    let want = if entry_count == 0u64 { 16u64 } else { entry_count * 2u64 }
+    let cap: u64 = 16u64
+    while cap < want && cap < (1u64 << 31u64) {
+        cap = cap << 1u64
+    }
+    cap
+}
+
+/// Parses a `.pkg` archive index directly from `data` without copying any entry payloads.
+@overflow(wrap)
+pub fn PkgIndex.parse(data: [u8]) -> PkgIndex fails { Error } {
+    let total_len = data.len()
+    let r = core.SliceReader.new(data)
+
+    let magic_len = r.read_u32_le() catch { e => fail map_core_error(e) }
+    let magic_len_u64 = magic_len.to_u64()
+    if magic_len_u64 > MAX_PKG_MAGIC_LEN {
+        fail .LengthLimit { len: magic_len_u64, limit: MAX_PKG_MAGIC_LEN }
+    }
+    let magic_offset = r.pos()
+    let magic_bytes = r.read_bytes(magic_len_u64) catch { e => fail map_core_error(e) }
+    let version = parse_pkg_version(magic_bytes)?
+
+    let entry_count = r.read_u32_le() catch { e => fail map_core_error(e) }
+    if entry_count > MAX_PKG_ENTRY_COUNT {
+        fail .LengthLimit { len: entry_count.to_u64(), limit: MAX_PKG_ENTRY_COUNT.to_u64() }
+    }
+
+    let ec_u64 = entry_count.to_u64()
+    let entries: Vec<PkgEntry> = Vec.with_capacity<PkgEntry>(ec_u64)
+
+    let i: u64 = 0u64
+    while i < ec_u64 {
+        let path_len_u32 = r.read_u32_le() catch { e => fail map_core_error(e) }
+        let path_len = path_len_u32.to_u64()
+        if path_len > MAX_PKG_PATH_LEN {
+            fail .LengthLimit { len: path_len, limit: MAX_PKG_PATH_LEN }
+        }
+        let path_offset = r.pos()
+        let raw_path = r.read_bytes(path_len) catch { e => fail map_core_error(e) }
+        try {
+            std.bytes.validate_utf8(raw_path)?
+        } catch {
+            std.Malformed { at } => fail .InvalidUtf8 { offset: path_offset + at }
+        }
+        let norm_s = normalized_start(raw_path)
+        let h = normalized_path_hash(raw_path)
+        let rel_off = r.read_u32_le() catch { e => fail map_core_error(e) }
+        let data_len_u32 = r.read_u32_le() catch { e => fail map_core_error(e) }
+        entries.push(PkgEntry {
+            raw_path_offset: path_offset,
+            raw_path_len: path_len,
+            relative_offset: rel_off,
+            data_offset: 0u64,
+            data_len: data_len_u32.to_u64(),
+            path_hash: h,
+            norm_len: (path_len - norm_s).to_u32(),
+        })
+        i += 1u64
+    }
+
+    let data_base_offset = r.pos()
+    let slot_cap = next_pow2_slots(ec_u64)
+    let slots_mask = slot_cap - 1u64
+    let slots: Vec<u32> = Vec.with_capacity<u32>(slot_cap)
+    let s: u64 = 0u64
+    while s < slot_cap {
+        slots.push(0u32)
+        s += 1u64
+    }
+
+    // Patch absolute offsets, bounds-check every payload range, and build open-addressed table.
+    let j: u64 = 0u64
+    while j < ec_u64 {
+        let e = entries[j]
+        let rel = e.relative_offset.to_u64()
+        if rel > total_len - data_base_offset {
+            fail .OutOfBounds {
+                offset: data_base_offset,
+                needed: rel,
+                remaining: total_len - data_base_offset,
+            }
+        }
+        let abs_off = data_base_offset + rel
+        if e.data_len > total_len - abs_off {
+            fail .OutOfBounds {
+                offset: abs_off,
+                needed: e.data_len,
+                remaining: total_len - abs_off,
+            }
+        }
+        entries[j] = PkgEntry {
+            raw_path_offset: e.raw_path_offset,
+            raw_path_len: e.raw_path_len,
+            relative_offset: e.relative_offset,
+            data_offset: abs_off,
+            data_len: e.data_len,
+            path_hash: e.path_hash,
+            norm_len: e.norm_len,
+        }
+
+        let raw_j = data[e.raw_path_offset..e.raw_path_offset + e.raw_path_len]
+        let slot = e.path_hash & slots_mask
+        while true {
+            let cur = slots[slot]
+            if cur == 0u32 {
+                slots[slot] = (j + 1u64).to_u32()
+                break
+            }
+            let prev = entries[(cur - 1u32).to_u64()]
+            if prev.path_hash == e.path_hash && prev.norm_len == e.norm_len {
+                let raw_prev = data[prev.raw_path_offset..prev.raw_path_offset + prev.raw_path_len]
+                if normalized_path_eq(raw_prev, raw_j) {
+                    // Duplicate normalized path: later entry wins, matching `HashMap::insert`.
+                    slots[slot] = (j + 1u64).to_u32()
+                    break
+                }
+            }
+            slot = (slot + 1u64) & slots_mask
+        }
+        j += 1u64
+    }
+
+    PkgIndex {
+        version,
+        magic_offset,
+        magic_len: magic_len_u64,
+        data_base_offset,
+        total_len,
+        entries,
+        slots,
+        slots_mask,
+    }
+}
+
+/// Returns the number of entries in the archive index.
+@inline
+pub fn PkgIndex.len(idx: PkgIndex) -> u64 { idx.entries.len() }
+
+/// Returns the magic byte slice (e.g. `"PKGV0002"`) from `archive`.
+@inline
+pub fn PkgIndex.magic_bytes(idx: PkgIndex, archive: [u8]) -> [u8] {
+    archive[idx.magic_offset..idx.magic_offset + idx.magic_len]
+}
+
+/// Returns the raw (unnormalized) path byte slice of `entry` inside `archive`.
+@inline
+pub fn entry_raw_path(archive: [u8], entry: PkgEntry) -> [u8] {
+    archive[entry.raw_path_offset..entry.raw_path_offset + entry.raw_path_len]
+}
+
+/// Returns the zero-copy payload byte slice for `entry` inside `archive`.
+@inline
+pub fn entry_bytes(archive: [u8], entry: PkgEntry) -> [u8] {
+    archive[entry.data_offset..entry.data_offset + entry.data_len]
+}
+
+/// Looks up an entry by raw virtual path bytes (normalizing `\`->`/`, stripping leading `./` and `/`).
+/// Zero heap allocations.
+@overflow(wrap)
+pub fn PkgIndex.find_entry_bytes(idx: PkgIndex, archive: [u8], virtual_path: [u8]) -> Option<PkgEntry> {
+    if idx.slots.len() == 0u64 {
+        return .None
+    }
+    let start = normalized_start(virtual_path)
+    let norm_len = (virtual_path.len() - start).to_u32()
+    let h = normalized_path_hash(virtual_path)
+    let mask = idx.slots_mask
+    let slot = h & mask
+    let probes: u64 = 0u64
+    let cap = idx.slots.len()
+    while probes < cap {
+        let cur = idx.slots[slot]
+        if cur == 0u32 {
+            return .None
+        }
+        let entry = idx.entries[(cur - 1u32).to_u64()]
+        if entry.path_hash == h && entry.norm_len == norm_len {
+            let raw = archive[entry.raw_path_offset..entry.raw_path_offset + entry.raw_path_len]
+            if normalized_path_eq(raw, virtual_path) {
+                return .Some(entry)
+            }
+        }
+        slot = (slot + 1u64) & mask
+        probes += 1u64
+    }
+    .None
+}
+
+/// Looks up an entry by virtual path `str` with zero heap allocations.
+@inline
+pub fn PkgIndex.find_entry(idx: PkgIndex, archive: [u8], virtual_path: str) -> Option<PkgEntry> {
+    let b: [u8] = virtual_path
+    idx.find_entry_bytes(archive, b)
+}
+
+/// Returns the `(offset, len)` byte range for `virtual_path` with zero heap allocations.
+@inline
+pub fn PkgIndex.get_range(idx: PkgIndex, archive: [u8], virtual_path: str) -> Option<PkgRange> {
+    match idx.find_entry(archive, virtual_path) {
+        .Some(e) => .Some(PkgRange { offset: e.data_offset, len: e.data_len })
+        .None => .None
+    }
+}
+
+/// Looks up and borrows an entry's payload slice zero-copy with zero heap allocations.
+@inline
+pub fn PkgIndex.get_bytes(idx: PkgIndex, archive: [u8], virtual_path: str) -> Option<[u8]> {
+    match idx.find_entry(archive, virtual_path) {
+        .Some(e) => .Some(archive[e.data_offset..e.data_offset + e.data_len])
+        .None => .None
+    }
+}
+
+/// Returns the `(offset, len)` range of the entry at `entry_i`.
+@inline
+pub fn PkgIndex.entry_range(idx: PkgIndex, entry_i: u64) -> Option<PkgRange> {
+    if entry_i >= idx.entries.len() {
+        return .None
+    }
+    let e = idx.entries[entry_i]
+    .Some(PkgRange { offset: e.data_offset, len: e.data_len })
+}

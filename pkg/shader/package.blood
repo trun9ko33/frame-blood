@@ -1,0 +1,13 @@
+/// `shader`: pure-Blood GLSL -> HLSL (SM 5.1/6.0) transpiler, reflection, binary cache, and built-in manifest.
+/// Production library has zero capabilities (`caps: []`); `test_caps: [.Fs]` is used only to load fixture files.
+Package {
+    name: "shader"
+    src: "."
+    caps: []
+    test_caps: [.Fs]
+    deps: [Dep { name: "core" }]
+    batches: [
+        Batch { name: "shader", include: ["pkg/shader/*.blood"], exclude: ["pkg/shader/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/shader/*_tests.blood"] }
+    ]
+}

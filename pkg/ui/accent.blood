@@ -1,0 +1,175 @@
+/// Zero-allocation dynamic accent color extraction from RGB/RGBA wallpaper frames
+/// and WCAG-aware theme token generation.
+namespace ui
+
+/// Complete native UI theme palette (`@repr(C)` for direct GPU constant upload).
+@repr(C)
+@derive(Eq, Copy)
+pub struct ThemeTokens {
+    pub accent: core.ColorU8
+    pub accent_hover: core.ColorU8
+    pub accent_muted: core.ColorU8
+    pub accent_text: core.ColorU8
+    pub bg_window: core.ColorU8
+    pub bg_surface: core.ColorU8
+    pub bg_card: core.ColorU8
+    pub bg_card_selected: core.ColorU8
+    pub border: core.ColorU8
+    pub text_primary: core.ColorU8
+    pub text_secondary: core.ColorU8
+    pub danger: core.ColorU8
+    pub success: core.ColorU8
+    pub warning: core.ColorU8
+    pub is_dark: bool
+}
+
+priv fn clamp_u8_f32(v: f32) -> u8 {
+    core.clamp_f32(v + 0.5, 0.0, 255.0).to_u8()
+}
+
+priv fn rgb_luma(c: core.ColorU8) -> f32 {
+    0.2126 * c.r.to_f32() + 0.7152 * c.g.to_f32() + 0.0722 * c.b.to_f32()
+}
+
+priv fn blend_u8(a: core.ColorU8, b: core.ColorU8, t: f32) -> core.ColorU8 {
+    let k = core.clamp_f32(t, 0.0, 1.0)
+    core.ColorU8.new(
+        clamp_u8_f32(a.r.to_f32() + (b.r.to_f32() - a.r.to_f32()) * k),
+        clamp_u8_f32(a.g.to_f32() + (b.g.to_f32() - a.g.to_f32()) * k),
+        clamp_u8_f32(a.b.to_f32() + (b.b.to_f32() - a.b.to_f32()) * k),
+        255u8,
+    )
+}
+
+/// Computes dominant vibrant hue bucket `[0..36)` from packed RGB (`bytes_per_px = 3`) or RGBA (`4`) bytes.
+/// Falls back to `#5B8CFF` when the buffer is empty, too dark, or purely grayscale.
+pub fn extract_accent_color(pixels: [u8], stride_bytes: u64, width: u32, height: u32, bytes_per_px: u32) -> core.ColorU8 {
+    let fallback = core.ColorU8.new(0x5Bu8, 0x8Cu8, 0xFFu8, 255u8)
+    if width == 0u32 || height == 0u32 || bytes_per_px < 3u32 {
+        return fallback
+    }
+    let min_stride = width.to_u64() * bytes_per_px.to_u64()
+    let stride = if stride_bytes >= min_stride { stride_bytes } else { min_stride }
+    let w64 = width.to_u64()
+    let h64 = height.to_u64()
+    let bpp = bytes_per_px.to_u64()
+    if stride * (h64 - 1u64) + min_stride > pixels.len() {
+        return fallback
+    }
+
+    let step_x: u64 = if w64 > 64u64 { w64 / 64u64 } else { 1u64 }
+    let step_y: u64 = if h64 > 36u64 { h64 / 36u64 } else { 1u64 }
+
+    // Fixed stack-allocated 36-bin hue histogram (10 deg/bin) — zero heap allocation.
+    let weights: [f32; 36] = [0.0; 36]
+    let sum_r: [f32; 36] = [0.0; 36]
+    let sum_g: [f32; 36] = [0.0; 36]
+    let sum_b: [f32; 36] = [0.0; 36]
+
+    let y: u64 = 0u64
+    while y < h64 {
+        let row_off = y * stride
+        let x: u64 = 0u64
+        while x < w64 {
+            let off = row_off + x * bpp
+            let r = pixels[off].to_f32() * (1.0 / 255.0)
+            let g = pixels[off + 1u64].to_f32() * (1.0 / 255.0)
+            let b = pixels[off + 2u64].to_f32() * (1.0 / 255.0)
+            let max_c = core.max_f32(r, core.max_f32(g, b))
+            let min_c = core.min_f32(r, core.min_f32(g, b))
+            let delta = max_c - min_c
+            let sat = if max_c > 1e-4 { delta / max_c } else { 0.0 }
+            let val = max_c
+            if sat >= 0.18 && val >= 0.15 && val <= 0.96 && delta > 1e-4 {
+                let hue_raw = if max_c == r {
+                    (g - b) / delta
+                } else if max_c == g {
+                    ((b - r) / delta) + 2.0
+                } else {
+                    ((r - g) / delta) + 4.0
+                }
+                let hue_norm = core.rem_euclid_f32(hue_raw * 60.0, 360.0)
+                let bin_i = (hue_norm / 10.0).to_u64()
+                let bin = if bin_i >= 36u64 { 35u64 } else { bin_i }
+                // Prefer vivid mid-brightness colors for legible UI accents.
+                let mid_val = 1.0 - core.abs_f32(val - 0.62) * 1.4
+                let w = sat * sat * core.max_f32(mid_val, 0.15)
+                weights[bin] += w
+                sum_r[bin] += r * w
+                sum_g[bin] += g * w
+                sum_b[bin] += b * w
+            }
+            x += step_x
+        }
+        y += step_y
+    }
+
+    let best_bin: u64 = 0u64
+    let best_w: f32 = 0.0
+    for i in 0u64..36u64 {
+        if weights[i] > best_w {
+            best_w = weights[i]
+            best_bin = i
+        }
+    }
+    if best_w <= 0.01 {
+        return fallback
+    }
+    let inv = 255.0 / best_w
+    core.ColorU8.new(
+        clamp_u8_f32(sum_r[best_bin] * inv),
+        clamp_u8_f32(sum_g[best_bin] * inv),
+        clamp_u8_f32(sum_b[best_bin] * inv),
+        255u8,
+    )
+}
+
+/// Derives complete dark or light theme tokens from an active wallpaper accent color.
+pub fn derive_theme(accent: core.ColorU8, is_dark: bool) -> ThemeTokens {
+    let white = core.ColorU8.new(255u8, 255u8, 255u8, 255u8)
+    let black = core.ColorU8.new(12u8, 12u8, 16u8, 255u8)
+    let accent_text = if rgb_luma(accent) >= 150.0 { black } else { white }
+    if is_dark {
+        let bg_win = core.ColorU8.new(18u8, 19u8, 24u8, 255u8)
+        let bg_surf = core.ColorU8.new(26u8, 27u8, 34u8, 255u8)
+        let bg_card = core.ColorU8.new(34u8, 36u8, 46u8, 255u8)
+        ThemeTokens {
+            accent,
+            accent_hover: blend_u8(accent, white, 0.18),
+            accent_muted: blend_u8(bg_surf, accent, 0.25),
+            accent_text,
+            bg_window: bg_win,
+            bg_surface: bg_surf,
+            bg_card,
+            bg_card_selected: blend_u8(bg_card, accent, 0.22),
+            border: core.ColorU8.new(58u8, 62u8, 76u8, 255u8),
+            text_primary: core.ColorU8.new(242u8, 244u8, 248u8, 255u8),
+            text_secondary: core.ColorU8.new(164u8, 170u8, 186u8, 255u8),
+            danger: core.ColorU8.new(235u8, 87u8, 87u8, 255u8),
+            success: core.ColorU8.new(52u8, 199u8, 123u8, 255u8),
+            warning: core.ColorU8.new(245u8, 179u8, 66u8, 255u8),
+            is_dark: true,
+        }
+    } else {
+        let bg_win = core.ColorU8.new(244u8, 245u8, 248u8, 255u8)
+        let bg_surf = core.ColorU8.new(255u8, 255u8, 255u8, 255u8)
+        let bg_card = core.ColorU8.new(236u8, 238u8, 244u8, 255u8)
+        ThemeTokens {
+            accent,
+            accent_hover: blend_u8(accent, black, 0.14),
+            accent_muted: blend_u8(bg_surf, accent, 0.16),
+            accent_text,
+            bg_window: bg_win,
+            bg_surface: bg_surf,
+            bg_card,
+            bg_card_selected: blend_u8(bg_card, accent, 0.20),
+            border: core.ColorU8.new(208u8, 212u8, 224u8, 255u8),
+            text_primary: core.ColorU8.new(22u8, 24u8, 30u8, 255u8),
+            text_secondary: core.ColorU8.new(96u8, 102u8, 118u8, 255u8),
+            danger: core.ColorU8.new(212u8, 56u8, 56u8, 255u8),
+            success: core.ColorU8.new(24u8, 154u8, 92u8, 255u8),
+            warning: core.ColorU8.new(202u8, 134u8, 18u8, 255u8),
+            is_dark: false,
+        }
+    }
+}

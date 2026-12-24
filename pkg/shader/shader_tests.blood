@@ -1,0 +1,369 @@
+/// Comprehensive tests for `shader`: all 27 fixture shader pairs, HLSL rewrite rules, cbuffer alignment,
+/// Unicode label escaping (#81), binary disk cache roundtrip, built-in manifest, and `@budget(max_heap_allocs: 0)`.
+namespace shader
+
+priv const FIXTURE_DIR: str = "/home/antigravity/frame-blood/bench/fixtures/data/shaders"
+
+priv fn load_common_includes() -> Vec<IncludeEntry> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let lighting = std.sys.Fs.read_text("$FIXTURE_DIR/common/lighting.h")?
+    let blending = std.sys.Fs.read_text("$FIXTURE_DIR/common/blending.h")?
+    let incs: Vec<IncludeEntry> = []
+    incs.push(IncludeEntry { path: "common/lighting.h", source: lighting })
+    incs.push(IncludeEntry { path: "common/blending.h", source: blending })
+    incs
+}
+
+priv fn assert_clean_hlsl(hlsl: str, stage: Stage) {
+    assert(hlsl.len() > 32u64)
+    assert(!hlsl.contains("gl_Position"))
+    assert(!hlsl.contains("gl_FragColor"))
+    assert(!hlsl.contains("texture2D("))
+    assert(!hlsl.contains("texSample2D("))
+    assert(!hlsl.contains("mix("))
+    assert(!hlsl.contains("fract("))
+    assert(!hlsl.contains("inversesqrt("))
+    assert(!hlsl.contains("dFdx("))
+    assert(!hlsl.contains("dFdy("))
+    assert(!hlsl.contains("vec2("))
+    assert(!hlsl.contains("vec3("))
+    assert(!hlsl.contains("vec4("))
+    assert(!hlsl.contains("attribute "))
+    assert(!hlsl.contains("varying "))
+    assert(hlsl.contains("cbuffer WeUniforms : register(b0)"))
+    match stage {
+        .Vertex => {
+            assert(hlsl.contains("SV_Position"))
+            assert(hlsl.contains("VSOutput main("))
+            assert(hlsl.contains("mul(g_ModelViewProjectionMatrix,"))
+        }
+        .Fragment => {
+            assert(hlsl.contains("SV_Target0"))
+            assert(hlsl.contains("Texture2D<float4> g_Texture0 : register(t0)"))
+            assert(hlsl.contains("SamplerState g_Texture0_sampler : register(s0)"))
+            assert(hlsl.contains(".Sample(g_Texture0_sampler,"))
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_cache_lookup_check(cache: ShaderMemCache, key: core.Hash128) -> u64 {
+    match cache.lookup(key) {
+        .Some(bytes) => bytes.len()
+        .None => 0u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_transpile_reuse_check(
+    src: [u8],
+    includes: [IncludeEntry],
+    combos: [ComboValue],
+    mut scratch: TranspileScratch,
+) -> u64 fails { Error } {
+    let summary = transpile_into(src, .Fragment, "genericimage4", "main", includes, combos, false, mut scratch)?
+    summary.hlsl_len + summary.cbuffer_size.to_u64()
+}
+
+test "Transpile all 27 fixture shader pairs cleanly to HLSL SM 5.1/6.0" {
+    provide { std.sys.SystemFs } {
+        let names: [str] = [
+            "genericimage4",
+            "generic4",
+            "puppettexturechannels",
+            "waterwaves",
+            "godrays",
+            "blur_precise_gaussian",
+            "bloom_downsample",
+            "bloom_combine",
+            "ssao_halfres",
+            "shadow_depth",
+            "foliagesway",
+            "clouds",
+            "shake",
+            "filmgrain",
+            "chromaticaberration",
+            "vignette",
+            "colorgrading",
+            "ripple",
+            "scroll",
+            "tint",
+            "opacity",
+            "pulse",
+            "fire",
+            "smoke",
+            "rain",
+            "sparkles",
+            "particle_sprite",
+        ]
+        let includes = load_common_includes()?
+        let scratch = TranspileScratch.new()
+        let count: u64 = 0u64
+
+        for i in 0u64..names.len() {
+            let name = names[i]
+            let vs_src = std.sys.Fs.read_text("$FIXTURE_DIR/$name.vert")?
+            let fs_src = std.sys.Fs.read_text("$FIXTURE_DIR/$name.frag")?
+            let vs_bytes: [u8] = vs_src
+            let fs_bytes: [u8] = fs_src
+
+            let vs_opts = TranspileOptions {
+                stage: .Vertex,
+                name: name.clone(),
+                entry_point: "main",
+                includes: load_common_includes()?,
+                combos: [],
+                force_alpha_opaque: false,
+            }
+            let vs_res = transpile_with_scratch(vs_bytes, vs_opts, mut scratch)?
+            assert_clean_hlsl(vs_res.hlsl, .Vertex)
+            assert(vs_res.reflection.cbuffer_size % 16u32 == 0u32)
+            assert(vs_res.reflection.inputs.len() >= 2u64)
+            assert(vs_res.reflection.outputs.len() >= 1u64)
+
+            let fs_opts = TranspileOptions {
+                stage: .Fragment,
+                name: name.clone(),
+                entry_point: "main",
+                includes: load_common_includes()?,
+                combos: [],
+                force_alpha_opaque: false,
+            }
+            let fs_res = transpile_with_scratch(fs_bytes, fs_opts, mut scratch)?
+            assert_clean_hlsl(fs_res.hlsl, .Fragment)
+            assert(fs_res.reflection.cbuffer_size % 16u32 == 0u32)
+            assert(fs_res.reflection.uses_audio)
+            assert(fs_res.reflection.samplers.len() >= 1u64)
+            count += 1u64
+        }
+        assert(count == 27u64)
+        let _ = includes
+    }
+}
+
+test "Combo overrides enable skinning, blend semantics, and channelmap texture" {
+    provide { std.sys.SystemFs } {
+        let vs_src = std.sys.Fs.read_text("$FIXTURE_DIR/generic4.vert")?
+        let fs_src = std.sys.Fs.read_text("$FIXTURE_DIR/puppettexturechannels.frag")?
+        let vs_bytes: [u8] = vs_src
+        let fs_bytes: [u8] = fs_src
+
+        let vs_skin = transpile(vs_bytes, TranspileOptions {
+            stage: .Vertex,
+            name: "generic4",
+            entry_point: "main",
+            includes: load_common_includes()?,
+            combos: [ComboValue { name: "SKINNING", value: 1i64 }],
+            force_alpha_opaque: false,
+        })?
+        assert(vs_skin.reflection.uses_skinning)
+        assert(vs_skin.hlsl.contains("BLENDINDICES"))
+        assert(vs_skin.hlsl.contains("BLENDWEIGHT"))
+
+        let vs_noskin = transpile(vs_bytes, TranspileOptions {
+            stage: .Vertex,
+            name: "generic4",
+            entry_point: "main",
+            includes: load_common_includes()?,
+            combos: [ComboValue { name: "SKINNING", value: 0i64 }],
+            force_alpha_opaque: false,
+        })?
+        assert(!vs_noskin.reflection.uses_skinning)
+        assert(!vs_noskin.hlsl.contains("BLENDINDICES"))
+
+        let fs_cm = transpile(fs_bytes, TranspileOptions {
+            stage: .Fragment,
+            name: "puppettexturechannels",
+            entry_point: "main",
+            includes: load_common_includes()?,
+            combos: [ComboValue { name: "CHANNELMAP", value: 1i64 }],
+            force_alpha_opaque: false,
+        })?
+        assert(fs_cm.reflection.samplers.len() == 2u64)
+        assert(fs_cm.hlsl.contains("g_Texture1 : register(t1)"))
+        assert(fs_cm.hlsl.contains("g_ChannelWeights"))
+    }
+}
+
+test "HLSL intrinsic mappings, vec3*=vec4 narrowing, #54 implicit fixes, and SSAO slot 8" {
+    let glsl = r"
+#define USE_FX 1
+uniform sampler2D g_Texture0;
+uniform sampler2D g_TextureSSAO;
+uniform vec4 g_Color4;
+uniform float g_Time;
+uniform float g_Arr[4];
+varying vec2 v_TexCoord;
+void main() {
+    float f = floor(g_Time);
+    float a = g_Arr[f];
+    bool flag = a > 0.5;
+    float s = flag * 2.0;
+    vec2 sample = vec2(0.25);
+    vec3 col = texture2D(g_Texture0, v_TexCoord + sample).rgb;
+    col *= g_Color4;
+    float ang = atan(v_TexCoord.y, v_TexCoord.x);
+    float d = dFdx(ang) + dFdy(ang);
+    float k = mix(fract(a), inversesqrt(max(a, 0.01)), mod(g_Time, 1.0));
+    float occ = g_TextureSSAO.r;
+    gl_FragColor = vec4(col * (s + d + k + occ), 1.0);
+}
+"
+    let gb: [u8] = glsl
+    let res = transpile(gb, TranspileOptions {
+        stage: .Fragment,
+        name: "puppet_edge",
+        entry_point: "ps_main",
+        includes: [],
+        combos: [],
+        force_alpha_opaque: true,
+    })?
+    assert(res.reflection.uses_ssao)
+    assert(res.reflection.samplers.len() == 2u64)
+    assert(res.reflection.samplers[1].slot == 8u32)
+    assert(res.hlsl.contains("register(t8)"))
+    assert(res.hlsl.contains("lerp("))
+    assert(res.hlsl.contains("frac("))
+    assert(res.hlsl.contains("rsqrt("))
+    assert(res.hlsl.contains("fmod("))
+    assert(res.hlsl.contains("atan2("))
+    assert(res.hlsl.contains("ddx("))
+    assert(res.hlsl.contains("ddy("))
+    assert(res.hlsl.contains("_we_sample"))
+    assert(res.hlsl.contains("g_Color4.rgb"))
+    assert(res.hlsl.contains("((float)(flag))"))
+    assert(res.hlsl.contains("g_Arr[(int)(f)]"))
+    assert(res.hlsl.contains("_outColor.a = 1.0;"))
+    assert(res.hlsl.contains("ps_main("))
+}
+
+test "HLSL cbuffer 16-byte packing rules" {
+    // float (0,4), float3 (4,12 -> fits 16), float (16,4), float2 (20,8 -> fits 32), float2 (28,8 -> crosses 32 -> 32,8), mat4 (48,64 -> 112)
+    let (o0, s0, c0) = pack_cbuffer_member(0u32, .Float, 1u32)
+    assert(o0 == 0u32 && s0 == 4u32 && c0 == 4u32)
+    let (o1, s1, c1) = pack_cbuffer_member(c0, .Float3, 1u32)
+    assert(o1 == 4u32 && s1 == 12u32 && c1 == 16u32)
+    let (o2, s2, c2) = pack_cbuffer_member(c1, .Float, 1u32)
+    assert(o2 == 16u32 && s2 == 4u32 && c2 == 20u32)
+    let (o3, s3, c3) = pack_cbuffer_member(c2, .Float2, 1u32)
+    assert(o3 == 20u32 && s3 == 8u32 && c3 == 28u32)
+    let (o3b, s3b, c3b) = pack_cbuffer_member(c3, .Float2, 1u32)
+    assert(o3b == 32u32 && s3b == 8u32 && c3b == 40u32)
+    let (o4, s4, c4) = pack_cbuffer_member(c3b, .Mat4, 1u32)
+    assert(o4 == 48u32 && s4 == 64u32 && c4 == 112u32)
+    // Array of 4 floats packs on 16-byte element stride (size = 3*16 + 4 = 52, next = 176)
+    let (o5, s5, c5) = pack_cbuffer_member(c4, .Float, 4u32)
+    assert(o5 == 112u32 && s5 == 52u32 && c5 == 176u32)
+}
+
+test "Non-ASCII Unicode/CJK shader labels escape cleanly for DXC (#81)" {
+    let ascii = shader_module_label("vs", "eff-sky-effects/depthparallax")
+    assert(ascii == "vs-eff-sky-effects/depthparallax")
+    let cjk = shader_module_label("fs", "eff-心-effects/水波")
+    let bytes: [u8] = cjk
+    assert(std.bytes.is_ascii(bytes))
+    assert(cjk.contains("\\u{5fc3}"))
+    assert(cjk.contains("\\u{6c34}"))
+    assert(cjk.contains("\\u{6ce2}"))
+}
+
+test "Binary disk cache serialize/deserialize roundtrip, atomic FS write, and zero-alloc warm lookup" {
+    provide { std.sys.SystemFs } {
+        let vs_src = std.sys.Fs.read_text("$FIXTURE_DIR/genericimage4.vert")?
+        let vb: [u8] = vs_src
+        let res = transpile(vb, TranspileOptions {
+            stage: .Vertex,
+            name: "genericimage4",
+            entry_point: "main",
+            includes: load_common_includes()?,
+            combos: [],
+            force_alpha_opaque: false,
+        })?
+
+        let buf = core.ScratchBuf.with_capacity(8192u64)
+        cache_serialize(res, mut buf)
+        let raw = buf.view_of()
+
+        // Roundtrip in memory
+        let back = cache_deserialize(raw)?
+        assert(back.cache_key == res.cache_key)
+        assert(back.hlsl == res.hlsl)
+        assert(back.reflection.cbuffer_size == res.reflection.cbuffer_size)
+        assert(back.reflection.uniforms.len() == res.reflection.uniforms.len())
+        assert(back.reflection.inputs.len() == res.reflection.inputs.len())
+        assert(back.reflection.outputs.len() == res.reflection.outputs.len())
+        assert(back.reflection.combos.len() == res.reflection.combos.len())
+
+        // Corrupt checksum rejected
+        let bad = core.ScratchBuf.with_capacity(raw.len())
+        bad.push_bytes(raw)
+        let last = bad.len() - 1u64
+        bad.data[last] = bad.data[last] ^ 0xFFu8
+        let failed = try {
+            let _ = cache_deserialize(bad.view_of())?
+            false
+        } catch {
+            Error.CacheCorrupt { .. } => true
+            other => fail other
+        }
+        assert(failed)
+
+        // Atomic write/read via std.r#test.TempDir.new_in (needs only .Fs)
+        let tmp = std.r#test.TempDir.new_in("/tmp", "fb-shader-cache-")?
+        defer { let _ = try tmp.close() }
+        let fname = cache_filename(res.cache_key, .Vertex)
+        assert(fname.starts_with("fb-hlsl-v1_vs_"))
+        let full = std.path.join(tmp.path(), fname)
+        std.sys.Fs.write_atomic(full, raw)?
+        let loaded = std.sys.Fs.read(full)?
+        let disk_back = cache_deserialize(loaded.view_of())?
+        assert(disk_back.hlsl == res.hlsl)
+
+        // Zero-alloc warm memory cache lookup
+        let mc = ShaderMemCache.new()
+        mc.insert(res.cache_key, raw)
+        let hit_len = hot_cache_lookup_check(mc, res.cache_key)
+        assert(hit_len == raw.len())
+        let miss_len = hot_cache_lookup_check(mc, core.Hash128 { lo: 1u64, hi: 2u64 })
+        assert(miss_len == 0u64)
+    }
+}
+
+test "Built-in precompiled shader manifest covers all 10 required passes" {
+    let m = builtin_manifest()
+    assert(m.len() == 10u64)
+    let required: [str] = [
+        "quad",
+        "sprite",
+        "particle",
+        "puppet",
+        "puppet_channelmap",
+        "shadow_depth",
+        "ssao_depth",
+        "ssao_compute",
+        "now_playing",
+        "tone_color_flip",
+    ]
+    for i in 0u64..required.len() {
+        let entry = builtin_find(required[i])
+        assert(entry.is_some())
+    }
+    let q = builtin_hlsl_source(BUILTIN_QUAD)
+    assert(q.is_some())
+    let s = builtin_hlsl_source(BUILTIN_SSAO_COMPUTE)
+    assert(s.is_some())
+}
+
+test "Zero-allocation steady-state transpile_into with reused TranspileScratch" {
+    provide { std.sys.SystemFs } {
+        let fs_src = std.sys.Fs.read_text("$FIXTURE_DIR/genericimage4.frag")?
+        let fs_bytes: [u8] = fs_src
+        let incs = load_common_includes()?
+        let combos: Vec<ComboValue> = []
+        let scratch = TranspileScratch.new()
+        // Warm-up run ensures all scratch vectors have sufficient capacity.
+        let _ = transpile_into(fs_bytes, .Fragment, "genericimage4", "main", incs.view_of(), combos.view_of(), false, mut scratch)?
+        // Budgeted steady-state repeat run must allocate zero heap bytes.
+        let metric = hot_transpile_reuse_check(fs_bytes, incs.view_of(), combos.view_of(), mut scratch)?
+        assert(metric > 100u64)
+    }
+}

@@ -1,0 +1,555 @@
+/// Lenient schema helpers, space-separated vector parsing, raw spans, and `DynamicValue` bindings.
+namespace scene
+
+/// Zero-copy raw byte span inside a parsed JSONC source buffer.
+@derive(Eq, Copy)
+pub struct RawSpan {
+    pub start: u64 = 0u64
+    pub end: u64 = 0u64
+}
+
+@inline
+pub fn RawSpan.is_empty(s: RawSpan) -> bool {
+    s.end <= s.start
+}
+
+@inline
+pub fn RawSpan.slice(s: RawSpan, src: [u8]) -> [u8] {
+    src[s.start..s.end]
+}
+
+/// String key paired with a raw JSON value string (used for `combos`, `constantshadervalues`, etc.).
+pub struct KeyValueRaw {
+    pub key: str
+    pub value_raw: str
+}
+
+/// User property binding inside a `DynamicValue`.
+pub struct UserPropertyBinding {
+    pub name: str
+    pub has_condition: bool
+    pub condition_raw: str
+}
+
+/// Scene property value: either a literal JSON value or `{ value, user, script, scriptproperties, animation }`.
+pub struct DynamicValue {
+    pub is_bound: bool
+    pub has_value: bool
+    pub value_raw: str
+    pub has_user: bool
+    pub user: UserPropertyBinding
+    pub has_script: bool
+    pub script: str
+    pub has_script_properties: bool
+    pub script_properties_raw: str
+    pub has_animation: bool
+    pub animation_raw: str
+    pub unknown_count: u32
+}
+
+pub fn DynamicValue.empty() -> DynamicValue {
+    DynamicValue {
+        is_bound: false,
+        has_value: false,
+        value_raw: "",
+        has_user: false,
+        user: UserPropertyBinding { name: "", has_condition: false, condition_raw: "" },
+        has_script: false,
+        script: "",
+        has_script_properties: false,
+        script_properties_raw: "",
+        has_animation: false,
+        animation_raw: "",
+        unknown_count: 0u32,
+    }
+}
+
+/// Checks if a byte is ASCII whitespace (`' '`, `\t`, `\r`, `\n`).
+@inline
+pub fn is_ascii_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
+}
+
+/// Parses a space-separated 2D vector byte slice (`"1920 1080"` -> `Vec2`). Zero heap alloc.
+pub fn parse_vec2_bytes(bytes: [u8]) -> Option<core.Vec2> {
+    let n = bytes.len()
+    let i: u64 = 0u64
+    while i < n && is_ascii_space(bytes[i]) { i += 1u64 }
+    let s0 = i
+    while i < n && !is_ascii_space(bytes[i]) { i += 1u64 }
+    if i == s0 { return .None }
+    let x = std.num.parse_f32_bytes(bytes[s0..i]) catch { std.Malformed { .. } => return .None }
+
+    while i < n && is_ascii_space(bytes[i]) { i += 1u64 }
+    let s1 = i
+    while i < n && !is_ascii_space(bytes[i]) { i += 1u64 }
+    if i == s1 { return .None }
+    let y = std.num.parse_f32_bytes(bytes[s1..i]) catch { std.Malformed { .. } => return .None }
+    .Some(core.Vec2.new(x, y))
+}
+
+/// Parses a space-separated 3D vector byte slice (`"960 540 0"` -> `Vec3`). Zero heap alloc.
+pub fn parse_vec3_bytes(bytes: [u8]) -> Option<core.Vec3> {
+    let n = bytes.len()
+    let i: u64 = 0u64
+    while i < n && is_ascii_space(bytes[i]) { i += 1u64 }
+    let s0 = i
+    while i < n && !is_ascii_space(bytes[i]) { i += 1u64 }
+    if i == s0 { return .None }
+    let x = std.num.parse_f32_bytes(bytes[s0..i]) catch { std.Malformed { .. } => return .None }
+
+    while i < n && is_ascii_space(bytes[i]) { i += 1u64 }
+    let s1 = i
+    while i < n && !is_ascii_space(bytes[i]) { i += 1u64 }
+    if i == s1 { return .None }
+    let y = std.num.parse_f32_bytes(bytes[s1..i]) catch { std.Malformed { .. } => return .None }
+
+    while i < n && is_ascii_space(bytes[i]) { i += 1u64 }
+    let s2 = i
+    while i < n && !is_ascii_space(bytes[i]) { i += 1u64 }
+    if i == s2 { return .None }
+    let z = std.num.parse_f32_bytes(bytes[s2..i]) catch { std.Malformed { .. } => return .None }
+    .Some(core.Vec3.new(x, y, z))
+}
+
+/// Parses a space-separated 2D vector string.
+@inline
+pub fn parse_vec2_str(s: str) -> Option<core.Vec2> {
+    let b: [u8] = s
+    parse_vec2_bytes(b)
+}
+
+/// Parses a space-separated 3D vector string.
+@inline
+pub fn parse_vec3_str(s: str) -> Option<core.Vec3> {
+    let b: [u8] = s
+    parse_vec3_bytes(b)
+}
+
+/// Compares two stringified JSON property values ASCII case-insensitively after trimming/unquoting.
+pub fn condition_values_match(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let as0 = trim_ws_and_quotes_start(ab)
+    let ae0 = trim_ws_and_quotes_end(ab, as0)
+    let bs0 = trim_ws_and_quotes_start(bb)
+    let be0 = trim_ws_and_quotes_end(bb, bs0)
+    let la = ae0 - as0
+    let lb = be0 - bs0
+    if la != lb {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < la {
+        let ca = ab[as0 + i]
+        let cb = bb[bs0 + i]
+        let la_c = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        let lb_c = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+        if la_c != lb_c {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn trim_ws_and_quotes_start(b: [u8]) -> u64 {
+    let i: u64 = 0u64
+    let n = b.len()
+    while i < n && (is_ascii_space(b[i]) || b[i] == 34u8) { i += 1u64 }
+    i
+}
+
+priv fn trim_ws_and_quotes_end(b: [u8], start: u64) -> u64 {
+    let j = b.len()
+    while j > start && (is_ascii_space(b[j - 1u64]) || b[j - 1u64] == 34u8) { j -= 1u64 }
+    j
+}
+
+/// ASCII case-insensitive equality check between two strings without allocating.
+@inline
+pub fn eq_ascii_icase(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len() != bb.len() { return false }
+    let i: u64 = 0u64
+    while i < ab.len() {
+        let ca = ab[i]
+        let cb = bb[i]
+        let la = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        let lb = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+        if la != lb { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Checks if a string ends with an ASCII suffix case-insensitively.
+pub fn ends_with_ascii_icase(s: str, suffix: str) -> bool {
+    let sb: [u8] = s
+    let xb: [u8] = suffix
+    if xb.len() > sb.len() { return false }
+    let off = sb.len() - xb.len()
+    let i: u64 = 0u64
+    while i < xb.len() {
+        let ca = sb[off + i]
+        let cb = xb[i]
+        let la = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        let lb = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+        if la != lb { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Captures a token's raw JSON representation as an owned `str` (advancing `lex` past containers).
+pub fn read_raw_json_str(mut lex: JsoncLexer, src: [u8], first: Token) -> str fails { Error } {
+    let (s, e) = lex.capture_value_span(src, first)?
+    try {
+        std.text.from_utf8_slice(src[s..e])?
+    } catch {
+        std.Malformed { at } => fail .InvalidUtf8 { offset: s + at }
+    }
+}
+
+/// Parses a lenient string (returns `""` on null or non-string after skipping value).
+pub fn read_lenient_string(mut lex: JsoncLexer, src: [u8], first: Token) -> str fails { Error } {
+    match first.kind {
+        .String => decode_token_str(src, first)?
+        .Number => {
+            try {
+                std.text.from_utf8_slice(token_bytes(src, first))?
+            } catch {
+                std.Malformed { at } => fail .InvalidUtf8 { offset: first.start + at }
+            }
+        }
+        .True => "true"
+        .False => "false"
+        _ => {
+            lex.skip_value(src, first)?
+            ""
+        }
+    }
+}
+
+/// Parses a lenient `Option<bool>` (accepts bool, numeric `0`/`!=0`, or `"true"`/`"false"`/`"1"`/`"0"`).
+pub fn read_lenient_opt_bool(mut lex: JsoncLexer, src: [u8], first: Token) -> Option<bool> fails { Error } {
+    match first.kind {
+        .True => .Some(true)
+        .False => .Some(false)
+        .Number => {
+            let v = parse_token_f64(src, first)?
+            .Some(v != 0.0)
+        }
+        .String => {
+            let s = decode_token_str(src, first)?
+            if eq_ascii_icase(s, "true") || s == "1" {
+                .Some(true)
+            } else if eq_ascii_icase(s, "false") || s == "0" {
+                .Some(false)
+            } else {
+                .None
+            }
+        }
+        _ => {
+            lex.skip_value(src, first)?
+            .None
+        }
+    }
+}
+
+/// Parses a lenient `Option<f32>` (accepts number or numeric string).
+pub fn read_lenient_opt_f32(mut lex: JsoncLexer, src: [u8], first: Token) -> Option<f32> fails { Error } {
+    match first.kind {
+        .Number => .Some(parse_token_f32(src, first)?)
+        .String => {
+            let raw = token_bytes(src, first)
+            try {
+                .Some(std.num.parse_f32_bytes(raw)?)
+            } catch {
+                std.Malformed { .. } => .None
+            }
+        }
+        _ => {
+            lex.skip_value(src, first)?
+            .None
+        }
+    }
+}
+
+/// Parses a lenient `Option<f64>` (accepts number or numeric string).
+pub fn read_lenient_opt_f64(mut lex: JsoncLexer, src: [u8], first: Token) -> Option<f64> fails { Error } {
+    match first.kind {
+        .Number => .Some(parse_token_f64(src, first)?)
+        .String => {
+            let raw = token_bytes(src, first)
+            try {
+                .Some(std.num.parse_f64_bytes(raw)?)
+            } catch {
+                std.Malformed { .. } => .None
+            }
+        }
+        _ => {
+            lex.skip_value(src, first)?
+            .None
+        }
+    }
+}
+
+/// Parses a lenient `Option<u64>`.
+pub fn read_lenient_opt_u64(mut lex: JsoncLexer, src: [u8], first: Token) -> Option<u64> fails { Error } {
+    match first.kind {
+        .Number => {
+            let v = parse_token_f64(src, first)?
+            if v >= 0.0 { .Some(v.to_u64()) } else { .None }
+        }
+        .String => {
+            let s = decode_token_str(src, first)?
+            let b: [u8] = s
+            try {
+                let v = std.num.parse_f64_bytes(b)?
+                if v >= 0.0 { .Some(v.to_u64()) } else { .None }
+            } catch {
+                std.Malformed { .. } => .None
+            }
+        }
+        _ => {
+            lex.skip_value(src, first)?
+            .None
+        }
+    }
+}
+
+/// Parses a lenient `Option<i32>`.
+pub fn read_lenient_opt_i32(mut lex: JsoncLexer, src: [u8], first: Token) -> Option<i32> fails { Error } {
+    match first.kind {
+        .Number => {
+            let v = parse_token_f64(src, first)?
+            .Some(v.to_i32())
+        }
+        .String => {
+            let s = decode_token_str(src, first)?
+            let b: [u8] = s
+            try {
+                .Some(std.num.parse_f64_bytes(b)?.to_i32())
+            } catch {
+                std.Malformed { .. } => .None
+            }
+        }
+        _ => {
+            lex.skip_value(src, first)?
+            .None
+        }
+    }
+}
+
+/// Parses a single string or string array into `out` (lenient: skips malformed items).
+pub fn read_string_or_vec(mut lex: JsoncLexer, src: [u8], first: Token, mut out: Vec<str>) fails { Error } {
+    if first.kind == .String {
+        out.push(decode_token_str(src, first)?)
+        return
+    }
+    if first.kind != .LBracket {
+        lex.skip_value(src, first)?
+        return
+    }
+    while true {
+        let t = lex.next_token(src)?
+        if t.kind == .RBracket {
+            break
+        }
+        if t.kind == .Comma {
+            continue
+        }
+        if t.kind == .String {
+            out.push(decode_token_str(src, t)?)
+        } else {
+            lex.skip_value(src, t)?
+        }
+    }
+}
+
+/// Parses an array of optional strings (`[null, "masks/a.tex"]`) into `out`.
+pub fn read_opt_string_vec(mut lex: JsoncLexer, src: [u8], first: Token, mut out: Vec<Option<str>>) fails { Error } {
+    if first.kind != .LBracket {
+        lex.skip_value(src, first)?
+        return
+    }
+    while true {
+        let t = lex.next_token(src)?
+        if t.kind == .RBracket {
+            break
+        }
+        if t.kind == .Comma {
+            continue
+        }
+        if t.kind == .String {
+            out.push(.Some(decode_token_str(src, t)?))
+        } else if t.kind == .Null {
+            out.push(.None)
+        } else {
+            lex.skip_value(src, t)?
+            out.push(.None)
+        }
+    }
+}
+
+/// Parses a JSON object into a flat `Vec<KeyValueRaw>` preserving raw value text.
+pub fn read_kv_object(mut lex: JsoncLexer, src: [u8], first: Token, mut out: Vec<KeyValueRaw>) fails { Error } {
+    if first.kind != .LBrace {
+        lex.skip_value(src, first)?
+        return
+    }
+    while true {
+        let k = lex.next_token(src)?
+        if k.kind == .RBrace {
+            break
+        }
+        if k.kind == .Comma {
+            continue
+        }
+        if k.kind != .String {
+            fail .InvalidSyntax { offset: k.start, code: 34u32 }
+        }
+        let colon = lex.next_token(src)?
+        if colon.kind != .Colon {
+            fail .InvalidSyntax { offset: colon.start, code: 58u32 }
+        }
+        let vtok = lex.next_token(src)?
+        let key = decode_token_str(src, k)?
+        let val = read_raw_json_str(mut lex, src, vtok)?
+        out.push(KeyValueRaw { key, value_raw: val })
+    }
+}
+
+/// Parses a `DynamicValue` (either literal JSON value or bound object with `value`/`user`/`script`/`animation`).
+pub fn read_dynamic_value(mut lex: JsoncLexer, src: [u8], first: Token) -> DynamicValue fails { Error } {
+    if first.kind != .LBrace {
+        let raw = read_raw_json_str(mut lex, src, first)?
+        return DynamicValue {
+            is_bound: false,
+            has_value: first.kind != .Null,
+            value_raw: raw,
+            has_user: false,
+            user: UserPropertyBinding { name: "", has_condition: false, condition_raw: "" },
+            has_script: false,
+            script: "",
+            has_script_properties: false,
+            script_properties_raw: "",
+            has_animation: false,
+            animation_raw: "",
+            unknown_count: 0u32,
+        }
+    }
+    let dv = DynamicValue.empty()
+    dv.is_bound = true
+    while true {
+        let k = lex.next_token(src)?
+        if k.kind == .RBrace {
+            break
+        }
+        if k.kind == .Comma {
+            continue
+        }
+        if k.kind != .String {
+            fail .InvalidSyntax { offset: k.start, code: 34u32 }
+        }
+        let colon = lex.next_token(src)?
+        if colon.kind != .Colon {
+            fail .InvalidSyntax { offset: colon.start, code: 58u32 }
+        }
+        let v = lex.next_token(src)?
+        if token_eq_str(src, k, "value") {
+            dv.has_value = v.kind != .Null
+            dv.value_raw = read_raw_json_str(mut lex, src, v)?
+        } else if token_eq_str(src, k, "user") {
+            if v.kind == .String {
+                dv.has_user = true
+                dv.user = UserPropertyBinding {
+                    name: decode_token_str(src, v)?,
+                    has_condition: false,
+                    condition_raw: "",
+                }
+            } else if v.kind == .LBrace {
+                let name = ""
+                let has_cond = false
+                let cond_raw = ""
+                while true {
+                    let uk = lex.next_token(src)?
+                    if uk.kind == .RBrace { break }
+                    if uk.kind == .Comma { continue }
+                    if uk.kind != .String { fail .InvalidSyntax { offset: uk.start, code: 34u32 } }
+                    let uc = lex.next_token(src)?
+                    if uc.kind != .Colon { fail .InvalidSyntax { offset: uc.start, code: 58u32 } }
+                    let uv = lex.next_token(src)?
+                    if token_eq_str(src, uk, "name") {
+                        name = read_lenient_string(mut lex, src, uv)?
+                    } else if token_eq_str(src, uk, "condition") {
+                        has_cond = uv.kind != .Null
+                        cond_raw = read_raw_json_str(mut lex, src, uv)?
+                    } else {
+                        lex.skip_value(src, uv)?
+                    }
+                }
+                dv.has_user = true
+                dv.user = UserPropertyBinding { name, has_condition: has_cond, condition_raw: cond_raw }
+            } else {
+                lex.skip_value(src, v)?
+            }
+        } else if token_eq_str(src, k, "script") {
+            if v.kind == .String {
+                dv.has_script = true
+                dv.script = decode_token_str(src, v)?
+            } else {
+                lex.skip_value(src, v)?
+            }
+        } else if token_eq_str(src, k, "scriptproperties") {
+            dv.has_script_properties = v.kind != .Null
+            dv.script_properties_raw = read_raw_json_str(mut lex, src, v)?
+        } else if token_eq_str(src, k, "animation") {
+            dv.has_animation = v.kind != .Null
+            dv.animation_raw = read_raw_json_str(mut lex, src, v)?
+        } else {
+            lex.skip_value(src, v)?
+            dv.unknown_count += 1u32
+        }
+    }
+    dv
+}
+
+/// Validates that a relative JSON path is safe (no `..`, no leading `/` or `\`, no drive prefix).
+pub fn is_safe_entry_path(path: str) -> bool {
+    let b: [u8] = path
+    let n = b.len()
+    let s: u64 = 0u64
+    let e: u64 = n
+    while s < e && is_ascii_space(b[s]) { s += 1u64 }
+    while e > s && is_ascii_space(b[e - 1u64]) { e -= 1u64 }
+    if e <= s {
+        return false
+    }
+    let first = b[s]
+    if first == 47u8 || first == 92u8 {
+        return false
+    }
+    if e - s >= 2u64
+        && ((first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8))
+        && b[s + 1u64] == 58u8
+    {
+        return false
+    }
+    let i: u64 = s
+    while i < e {
+        let seg_start = i
+        while i < e && b[i] != 47u8 && b[i] != 92u8 {
+            if b[i] == 0u8 { return false }
+            i += 1u64
+        }
+        let seg_len = i - seg_start
+        if seg_len == 2u64 && b[seg_start] == 46u8 && b[seg_start + 1u64] == 46u8 {
+            return false
+        }
+        if i < e { i += 1u64 }
+    }
+    true
+}

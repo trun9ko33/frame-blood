@@ -1,0 +1,238 @@
+/// Pure-Blood high-performance raw LZ4 block decoder with wide `u64`/`u8x32` copy fast paths,
+/// exact RLE/overlapping match handling, full bounds checking, and zero heap allocation on reuse.
+namespace pkg
+
+/// Copies `len` non-overlapping bytes from `src[src_off..]` to `dst[dst_off..]`.
+/// Uses `u8x32` for runs >= 64 bytes, wide `u64` words for >= 8 bytes, and scalar tail.
+@inline
+@overflow(wrap)
+priv fn copy_literals(src: [u8], src_off: u64, mut dst: [u8], dst_off: u64, len: u64) {
+    let i: u64 = 0u64
+    if len >= 64u64 {
+        let end64 = len - 64u64
+        while i <= end64 {
+            let v0 = std.simd.u8x32.load(src, src_off + i)
+            let v1 = std.simd.u8x32.load(src, src_off + i + 32u64)
+            std.simd.u8x32.store(v0, mut dst, dst_off + i)
+            std.simd.u8x32.store(v1, mut dst, dst_off + i + 32u64)
+            i += 64u64
+        }
+    }
+    if len - i >= 32u64 {
+        let v = std.simd.u8x32.load(src, src_off + i)
+        std.simd.u8x32.store(v, mut dst, dst_off + i)
+        i += 32u64
+    }
+    while len - i >= 8u64 {
+        let w = std.bytes.load_u64_le(src, src_off + i)
+        std.bytes.store_u64_le_slice(mut dst, dst_off + i, w)
+        i += 8u64
+    }
+    if len - i >= 4u64 {
+        let d = std.bytes.load_u32_le(src, src_off + i)
+        std.bytes.store_u32_le_slice(mut dst, dst_off + i, d)
+        i += 4u64
+    }
+    while i < len {
+        dst[dst_off + i] = src[src_off + i]
+        i += 1u64
+    }
+}
+
+/// Copies `len` match bytes inside `dst` from `dst[op - offset..]` to `dst[op..]`.
+/// Fast paths cover non-overlapping `u8x32`/`u64` copies and RLE broadcasts for offsets 1, 2, 4.
+@inline
+@overflow(wrap)
+priv fn copy_match(mut dst: [u8], op: u64, offset: u64, len: u64) {
+    let mp = op - offset
+    let i: u64 = 0u64
+    if offset >= 32u64 && len >= 64u64 {
+        let end64 = len - 64u64
+        while i <= end64 {
+            let v0 = std.simd.u8x32.load(dst, mp + i)
+            let v1 = std.simd.u8x32.load(dst, mp + i + 32u64)
+            std.simd.u8x32.store(v0, mut dst, op + i)
+            std.simd.u8x32.store(v1, mut dst, op + i + 32u64)
+            i += 64u64
+        }
+    }
+    if offset >= 32u64 && len - i >= 32u64 {
+        let v = std.simd.u8x32.load(dst, mp + i)
+        std.simd.u8x32.store(v, mut dst, op + i)
+        i += 32u64
+    }
+    if offset >= 8u64 {
+        while len - i >= 8u64 {
+            let w = std.bytes.load_u64_le(dst, mp + i)
+            std.bytes.store_u64_le_slice(mut dst, op + i, w)
+            i += 8u64
+        }
+        if len - i >= 4u64 {
+            let d = std.bytes.load_u32_le(dst, mp + i)
+            std.bytes.store_u32_le_slice(mut dst, op + i, d)
+            i += 4u64
+        }
+        while i < len {
+            dst[op + i] = dst[mp + i]
+            i += 1u64
+        }
+        return
+    }
+    if offset == 1u64 {
+        let b = dst[mp].to_u64()
+        let rep = b * 0x0101_0101_0101_0101u64
+        if len >= 32u64 {
+            let v = std.simd.u8x32.splat(dst[mp])
+            while len - i >= 32u64 {
+                std.simd.u8x32.store(v, mut dst, op + i)
+                i += 32u64
+            }
+        }
+        while len - i >= 8u64 {
+            std.bytes.store_u64_le_slice(mut dst, op + i, rep)
+            i += 8u64
+        }
+        let b8 = dst[mp]
+        while i < len {
+            dst[op + i] = b8
+            i += 1u64
+        }
+        return
+    }
+    if offset == 2u64 {
+        let w16 = std.bytes.load_u16_le(dst, mp).to_u64()
+        let rep = w16 * 0x0001_0001_0001_0001u64
+        while len - i >= 8u64 {
+            std.bytes.store_u64_le_slice(mut dst, op + i, rep)
+            i += 8u64
+        }
+        while i < len {
+            dst[op + i] = dst[mp + i]
+            i += 1u64
+        }
+        return
+    }
+    if offset == 4u64 {
+        let w32 = std.bytes.load_u32_le(dst, mp).to_u64()
+        let rep = w32 | (w32 << 32u64)
+        while len - i >= 8u64 {
+            std.bytes.store_u64_le_slice(mut dst, op + i, rep)
+            i += 8u64
+        }
+        while i < len {
+            dst[op + i] = dst[mp + i]
+            i += 1u64
+        }
+        return
+    }
+    // Offsets 3, 5, 6, 7: exact sequential byte-by-byte overlapping repeat.
+    while i < len {
+        dst[op + i] = dst[mp + i]
+        i += 1u64
+    }
+}
+
+/// Decodes a raw LZ4 block from `src` into the caller-provided slice `dst`.
+/// Performs zero heap allocations and returns the exact number of bytes written.
+pub fn lz4_decompress_into(src: [u8], mut dst: [u8]) -> u64 fails { Error } {
+    let src_len = src.len()
+    let dst_len = dst.len()
+    let ip: u64 = 0u64
+    let op: u64 = 0u64
+
+    if src_len == 0u64 {
+        return 0u64
+    }
+
+    while true {
+        if ip >= src_len {
+            fail .Lz4Corrupt { offset: ip, code: 1u32 }
+        }
+        let token = src[ip].to_u64()
+        ip += 1u64
+
+        // Literal length.
+        let lit_len = token >> 4u64
+        if lit_len == 15u64 {
+            while true {
+                if ip >= src_len {
+                    fail .Lz4Corrupt { offset: ip, code: 2u32 }
+                }
+                let ext = src[ip].to_u64()
+                ip += 1u64
+                if ext > std.u64.MAX - lit_len {
+                    fail .Overflow
+                }
+                lit_len += ext
+                if ext != 255u64 {
+                    break
+                }
+            }
+        }
+
+        if lit_len > src_len - ip {
+            fail .Lz4Corrupt { offset: ip, code: 3u32 }
+        }
+        if lit_len > dst_len - op {
+            fail .OutOfBounds { offset: op, needed: lit_len, remaining: dst_len - op }
+        }
+
+        copy_literals(src, ip, mut dst, op, lit_len)
+        ip += lit_len
+        op += lit_len
+
+        // End of block: last sequence carries literals only.
+        if ip >= src_len {
+            break
+        }
+
+        // Match offset (little-endian u16, must be 1..=op).
+        if src_len - ip < 2u64 {
+            fail .Lz4Corrupt { offset: ip, code: 4u32 }
+        }
+        let offset = std.bytes.load_u16_le(src, ip).to_u64()
+        ip += 2u64
+        if offset == 0u64 || offset > op {
+            fail .Lz4Corrupt { offset: ip, code: 5u32 }
+        }
+
+        // Match length (base 4 + low nibble + optional 255-extended bytes).
+        let match_len = (token & 15u64) + 4u64
+        if (token & 15u64) == 15u64 {
+            while true {
+                if ip >= src_len {
+                    fail .Lz4Corrupt { offset: ip, code: 6u32 }
+                }
+                let ext = src[ip].to_u64()
+                ip += 1u64
+                if ext > std.u64.MAX - match_len {
+                    fail .Overflow
+                }
+                match_len += ext
+                if ext != 255u64 {
+                    break
+                }
+            }
+        }
+
+        if match_len > dst_len - op {
+            fail .OutOfBounds { offset: op, needed: match_len, remaining: dst_len - op }
+        }
+
+        copy_match(mut dst, op, offset, match_len)
+        op += match_len
+    }
+
+    op
+}
+
+/// Decodes a raw LZ4 block into a caller-owned reusable `Vec<u8>`.
+/// When `out.len() >= expected_len`, performs zero heap allocations and zero pre-zeroing.
+pub fn lz4_decompress_vec_into(src: [u8], expected_len: u64, mut out: Vec<u8>) -> u64 fails { Error } {
+    if out.len() < expected_len {
+        std.Vec.resize_u8(mut out, expected_len, 0u8)
+    }
+    let written = lz4_decompress_into(src, mut out.items.slice_mut(0u64, expected_len))?
+    out.truncate(written)
+    written
+}

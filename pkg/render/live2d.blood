@@ -1,0 +1,976 @@
+/// Pure-Blood clean-room Live2D Cubism 3/4/5 `.moc3` parser and zero-alloc runtime.
+///
+/// Features:
+/// - Validates magic `"MOC3"`, Cubism version (`3`, `4`, `5`), endianness (`0` = LE), and 64-byte
+///   aligned `SectionOffsetTable` offsets matching public `moc3.hexpat` and `sample.moc3`.
+/// - Parses CanvasInfo, Parts, Warp/Rotation Deformers, ArtMeshes, Parameters, KeyformPositions,
+///   UVs, triangle indices, DrawableFlags (blend mode, double-sided, inverted mask), DrawOrderGroups.
+/// - Runtime evaluates auto eye-blinking, breath oscillation, idle motion curves, cursor tracking
+///   (`LookAt`), multi-substep spring pendulum physics (`physics3`), warp + rotation deformer tree
+///   with SIMD `f32x4` vertex transforms, draw-order sorting, hit-area point testing, and 4-channel
+///   RGBA clipping mask atlas planning (`1024x1024` for `<= 36` masks, `2048x2048` for `> 36`).
+/// - Steady-state `update(dt)` performs zero heap allocations.
+namespace render
+
+pub const MOC3_MIN_HEADER_BYTES: u64 = 0x2C0u64
+pub const MOC3_OFFSET_TABLE_START: u64 = 0x40u64
+pub const MOC3_BASE_OFFSET_COUNT: u64 = 101u64
+pub const MOC3_V42_OFFSET_COUNT: u64 = 117u64
+pub const LIVE2D_ID_STRIDE: u64 = 64u64
+pub const MASK_ATLAS_SMALL: u32 = 1024u32
+pub const MASK_ATLAS_LARGE: u32 = 2048u32
+pub const MASK_ATLAS_THRESHOLD: u32 = 36u32
+
+/// Live2D ArtMesh blend modes matching `Moc3DrawableBlendMode`.
+@derive(Eq, Copy)
+pub enum Live2DBlend {
+    Normal
+    Additive
+    Multiply
+}
+
+/// Deformer type stored in `DeformerOffsets.deformer_type`.
+@derive(Eq, Copy)
+pub enum DeformerKind {
+    Warp
+    Rotation
+}
+
+/// Canvas metadata extracted from `CanvasInfo`.
+@derive(Copy)
+pub struct Live2DCanvas {
+    pub pixels_per_unit: f32 = 100.0
+    pub origin_x: f32 = 0.0
+    pub origin_y: f32 = 0.0
+    pub width: f32 = 1024.0
+    pub height: f32 = 1024.0
+    pub flags: u8 = 0u8
+}
+
+/// Parsed Live2D part descriptor.
+pub struct Live2DPart {
+    pub id: str
+    pub parent_part: i32 = -1i32
+    pub is_visible: bool = true
+    pub is_enabled: bool = true
+    pub draw_order: f32 = 0.0
+}
+
+/// Parsed Live2D warp or rotation deformer descriptor.
+pub struct Live2DDeformer {
+    pub id: str
+    pub kind: DeformerKind = .Warp
+    pub parent_part: i32 = -1i32
+    pub parent_deformer: i32 = -1i32
+    pub specific_index: i32 = 0i32
+    pub is_visible: bool = true
+    pub is_enabled: bool = true
+    // Warp fields
+    pub rows: u32 = 1u32
+    pub cols: u32 = 1u32
+    pub vertex_count: u32 = 0u32
+    pub keyform_pos_offset: u32 = 0u32
+    // Rotation fields
+    pub base_angle_deg: f32 = 0.0
+    pub angle_deg: f32 = 0.0
+    pub origin_x: f32 = 0.0
+    pub origin_y: f32 = 0.0
+    pub scale: f32 = 1.0
+}
+
+/// Parsed Live2D ArtMesh drawable descriptor.
+pub struct Live2DArtMesh {
+    pub id: str
+    pub parent_part: i32 = -1i32
+    pub parent_deformer: i32 = -1i32
+    pub texture_no: u32 = 0u32
+    pub blend: Live2DBlend = .Normal
+    pub double_sided: bool = false
+    pub inverted_mask: bool = false
+    pub is_visible: bool = true
+    pub is_enabled: bool = true
+    pub vertex_count: u32 = 0u32
+    pub uv_offset: u32 = 0u32
+    pub index_offset: u32 = 0u32
+    pub index_count: u32 = 0u32
+    pub mask_offset: u32 = 0u32
+    pub mask_count: u32 = 0u32
+    pub keyform_pos_offset: u32 = 0u32
+    pub base_opacity: f32 = 1.0
+    pub base_draw_order: f32 = 0.0
+}
+
+/// Parsed Live2D parameter definition.
+pub struct Live2DParameter {
+    pub id: str
+    pub min_val: f32 = -30.0
+    pub max_val: f32 = 30.0
+    pub default_val: f32 = 0.0
+    pub is_repeat: bool = false
+    pub decimal_places: u32 = 2u32
+}
+
+/// Parsed `.moc3` model container (Cubism 3/4/5 little-endian).
+pub struct Moc3Model {
+    pub version: u8 = 4u8
+    pub endianness: u8 = 0u8
+    pub canvas: Live2DCanvas
+    pub parts: Vec<Live2DPart>
+    pub deformers: Vec<Live2DDeformer>
+    pub meshes: Vec<Live2DArtMesh>
+    pub parameters: Vec<Live2DParameter>
+    pub keyform_positions: Vec<f32>
+    pub uvs: Vec<f32>
+    pub indices: Vec<u16>
+    pub drawable_masks: Vec<i32>
+    pub draw_order_group_count: u32 = 0u32
+    pub total_mask_contexts: u32 = 0u32
+}
+
+/// Clipping mask atlas layout plan (4-channel RGBA packing matching `live2d.rs`).
+@derive(Copy)
+pub struct MaskAtlasPlan {
+    pub enabled: bool = false
+    pub atlas_size: u32 = 0u32
+    pub context_count: u32 = 0u32
+    pub grid_dim: u32 = 0u32
+    pub tile_px: u32 = 0u32
+}
+
+/// Plans the shared 4-channel RGBA clipping mask atlas (`1024` <= 36 contexts, `2048` > 36).
+pub fn plan_mask_atlas(context_count: u32) -> MaskAtlasPlan {
+    if context_count == 0u32 {
+        return MaskAtlasPlan { enabled: false, atlas_size: 0u32, context_count: 0u32, grid_dim: 0u32, tile_px: 0u32 }
+    }
+    let size = if context_count > MASK_ATLAS_THRESHOLD { MASK_ATLAS_LARGE } else { MASK_ATLAS_SMALL }
+    // Pack up to 4 contexts per RGBA tile (R, G, B, A).
+    let tiles_needed = (context_count + 3u32) / 4u32
+    let grid: u32 = 1u32
+    while grid * grid < tiles_needed {
+        grid += 1u32
+    }
+    MaskAtlasPlan {
+        enabled: true,
+        atlas_size: size,
+        context_count,
+        grid_dim: grid,
+        tile_px: size / grid,
+    }
+}
+
+priv fn checked_aligned_offset(data: [u8], table_idx: u64, required_bytes: u64) -> u64 fails { Error } {
+    let tab_pos = MOC3_OFFSET_TABLE_START + table_idx * 4u64
+    if tab_pos + 4u64 > data.len() {
+        fail .UnexpectedEof { offset: tab_pos }
+    }
+    let sr = core.SliceReader.new(data)
+    try { sr.seek(tab_pos)? } catch { e => fail map_core_err(e) }
+    let off = read_u32_le(mut sr)?.to_u64()
+    if off % 64u64 != 0u64 {
+        fail .InvalidAlignment { offset: off }
+    }
+    if off > data.len() || required_bytes > data.len() - off {
+        fail .OutOfBounds { offset: off, needed: required_bytes, remaining: if off <= data.len() { data.len() - off } else { 0u64 } }
+    }
+    off
+}
+
+priv fn read_id_64(data: [u8], base_off: u64, index: u64) -> str fails { Error } {
+    let start = base_off + index * LIVE2D_ID_STRIDE
+    if start + LIVE2D_ID_STRIDE > data.len() {
+        fail .OutOfBounds { offset: start, needed: LIVE2D_ID_STRIDE, remaining: if start <= data.len() { data.len() - start } else { 0u64 } }
+    }
+    let end = start + LIVE2D_ID_STRIDE
+    let nul = std.bytes.find_byte(data, start, end, 0u8)
+    let slice = data[start..nul]
+    try {
+        std.text.from_utf8_slice(slice)?
+    } catch {
+        std.Malformed { at } => fail .InvalidUtf8 { offset: start + at }
+    }
+}
+
+priv fn read_f32_at(data: [u8], off: u64) -> f32 fails { Error } {
+    if off + 4u64 > data.len() {
+        fail .UnexpectedEof { offset: off }
+    }
+    std.f32.from_bits(std.bytes.load_u32_le(data, off))
+}
+
+priv fn read_u32_at(data: [u8], off: u64) -> u32 fails { Error } {
+    if off + 4u64 > data.len() {
+        fail .UnexpectedEof { offset: off }
+    }
+    std.bytes.load_u32_le(data, off)
+}
+
+priv fn read_i32_at(data: [u8], off: u64) -> i32 fails { Error } {
+    read_u32_at(data, off)?.to_i32()
+}
+
+priv fn read_i16_at(data: [u8], off: u64) -> i16 fails { Error } {
+    if off + 2u64 > data.len() {
+        fail .UnexpectedEof { offset: off }
+    }
+    let b0 = data[off].to_u16()
+    let b1 = data[off + 1u64].to_u16()
+    (b0 | (b1 << 8)).to_i16()
+}
+
+/// Parses a clean-room Cubism 3/4/5 little-endian `.moc3` binary buffer.
+pub fn parse_moc3(data: [u8]) -> Moc3Model fails { Error } {
+    if data.len() < MOC3_MIN_HEADER_BYTES {
+        fail .UnexpectedEof { offset: data.len() }
+    }
+    // Validate magic "MOC3".
+    if data[0u64] != 77u8 || data[1u64] != 79u8 || data[2u64] != 67u8 || data[3u64] != 51u8 {
+        fail .InvalidMagic
+    }
+    let version = data[4u64]
+    if version < 1u8 || version > 5u8 {
+        fail .UnsupportedVersion { version: version.to_u32() }
+    }
+    let endian = data[5u64]
+    if endian != 0u8 {
+        fail .UnsupportedEndianness { flag: endian }
+    }
+
+    // 1. CountInfoTable (128 B reserved + 23 u32 base counts).
+    let off_count = checked_aligned_offset(data, 0u64, 128u64 + 23u64 * 4u64)?
+    let cb = off_count + 128u64
+    let n_parts = read_u32_at(data, cb + 0u64 * 4u64)?.to_u64()
+    let n_def = read_u32_at(data, cb + 1u64 * 4u64)?.to_u64()
+    let n_warp = read_u32_at(data, cb + 2u64 * 4u64)?.to_u64()
+    let n_rot = read_u32_at(data, cb + 3u64 * 4u64)?.to_u64()
+    let n_mesh = read_u32_at(data, cb + 4u64 * 4u64)?.to_u64()
+    let n_param = read_u32_at(data, cb + 5u64 * 4u64)?.to_u64()
+    let n_part_kf = read_u32_at(data, cb + 6u64 * 4u64)?.to_u64()
+    let n_warp_kf = read_u32_at(data, cb + 7u64 * 4u64)?.to_u64()
+    let n_rot_kf = read_u32_at(data, cb + 8u64 * 4u64)?.to_u64()
+    let n_mesh_kf = read_u32_at(data, cb + 9u64 * 4u64)?.to_u64()
+    let n_kpos = read_u32_at(data, cb + 10u64 * 4u64)?.to_u64()
+    let n_uvs = read_u32_at(data, cb + 15u64 * 4u64)?.to_u64()
+    let n_idx = read_u32_at(data, cb + 16u64 * 4u64)?.to_u64()
+    let n_masks = read_u32_at(data, cb + 17u64 * 4u64)?.to_u64()
+    let n_dog = read_u32_at(data, cb + 18u64 * 4u64)?.to_u64()
+
+    // Safety limits matching clean-room parser budgets.
+    if n_parts > 4096u64 || n_def > 16384u64 || n_mesh > 16384u64 || n_param > 4096u64 {
+        fail .InvalidCount { count: n_mesh, limit: 16384u64 }
+    }
+    if n_kpos > 4194304u64 || n_uvs > 4194304u64 || n_idx > 4194304u64 {
+        fail .InvalidCount { count: n_kpos, limit: 4194304u64 }
+    }
+
+    // 2. CanvasInfo.
+    let off_canvas = checked_aligned_offset(data, 1u64, 21u64)?
+    let canvas = Live2DCanvas {
+        pixels_per_unit: read_f32_at(data, off_canvas + 0u64)?,
+        origin_x: read_f32_at(data, off_canvas + 4u64)?,
+        origin_y: read_f32_at(data, off_canvas + 8u64)?,
+        width: read_f32_at(data, off_canvas + 12u64)?,
+        height: read_f32_at(data, off_canvas + 16u64)?,
+        flags: data[off_canvas + 20u64],
+    }
+
+    // 3. Validate all table pointers (base 101, or 117 for V4.2+).
+    let table_len = if version >= 4u8 { MOC3_V42_OFFSET_COUNT } else { MOC3_BASE_OFFSET_COUNT }
+    for ti in 0u64..table_len {
+        let _ = checked_aligned_offset(data, ti, 0u64)?
+    }
+
+    // 4. Parts.
+    let off_part_ids = checked_aligned_offset(data, 3u64, n_parts * LIVE2D_ID_STRIDE)?
+    let off_part_vis = checked_aligned_offset(data, 7u64, n_parts * 4u64)?
+    let off_part_en = checked_aligned_offset(data, 8u64, n_parts * 4u64)?
+    let off_part_par = checked_aligned_offset(data, 9u64, n_parts * 4u64)?
+    let off_part_do = checked_aligned_offset(data, 58u64, n_part_kf * 4u64)?
+    let parts: Vec<Live2DPart> = Vec.with_capacity<Live2DPart>(n_parts)
+    for i in 0u64..n_parts {
+        let id = read_id_64(data, off_part_ids, i)?
+        let draw_order = if i < n_part_kf { read_f32_at(data, off_part_do + i * 4u64)? } else { 0.0 }
+        parts.push(Live2DPart {
+            id,
+            parent_part: read_i32_at(data, off_part_par + i * 4u64)?,
+            is_visible: read_u32_at(data, off_part_vis + i * 4u64)? != 0u32,
+            is_enabled: read_u32_at(data, off_part_en + i * 4u64)? != 0u32,
+            draw_order,
+        })
+    }
+
+    // 5. Deformers (Warp + Rotation).
+    let off_def_ids = checked_aligned_offset(data, 11u64, n_def * LIVE2D_ID_STRIDE)?
+    let off_def_vis = checked_aligned_offset(data, 13u64, n_def * 4u64)?
+    let off_def_en = checked_aligned_offset(data, 14u64, n_def * 4u64)?
+    let off_def_pp = checked_aligned_offset(data, 15u64, n_def * 4u64)?
+    let off_def_pd = checked_aligned_offset(data, 16u64, n_def * 4u64)?
+    let off_def_type = checked_aligned_offset(data, 17u64, n_def * 4u64)?
+    let off_def_spec = checked_aligned_offset(data, 18u64, n_def * 4u64)?
+
+    let off_w_vc = checked_aligned_offset(data, 22u64, n_warp * 4u64)?
+    let off_w_rows = checked_aligned_offset(data, 23u64, n_warp * 4u64)?
+    let off_w_cols = checked_aligned_offset(data, 24u64, n_warp * 4u64)?
+    let off_wkf_pos = checked_aligned_offset(data, 60u64, n_warp_kf * 4u64)?
+
+    let off_r_base = checked_aligned_offset(data, 28u64, n_rot * 4u64)?
+    let off_rkf_ang = checked_aligned_offset(data, 62u64, n_rot_kf * 4u64)?
+    let off_rkf_ox = checked_aligned_offset(data, 63u64, n_rot_kf * 4u64)?
+    let off_rkf_oy = checked_aligned_offset(data, 64u64, n_rot_kf * 4u64)?
+    let off_rkf_sc = checked_aligned_offset(data, 65u64, n_rot_kf * 4u64)?
+
+    let deformers: Vec<Live2DDeformer> = Vec.with_capacity<Live2DDeformer>(n_def)
+    for i in 0u64..n_def {
+        let id = read_id_64(data, off_def_ids, i)?
+        let ty = read_u32_at(data, off_def_type + i * 4u64)?
+        let spec = read_i32_at(data, off_def_spec + i * 4u64)?
+        let kind: DeformerKind = if ty == 1u32 { .Rotation } else { .Warp }
+        let rows: u32 = 1u32
+        let cols: u32 = 1u32
+        let vcnt: u32 = 0u32
+        let kpos_off: u32 = 0u32
+        let base_ang: f32 = 0.0
+        let ang: f32 = 0.0
+        let ox: f32 = 0.0
+        let oy: f32 = 0.0
+        let sc: f32 = 1.0
+        if kind == .Warp && spec >= 0i32 && spec.to_u64() < n_warp {
+            let wi = spec.to_u64()
+            vcnt = read_u32_at(data, off_w_vc + wi * 4u64)?
+            rows = read_u32_at(data, off_w_rows + wi * 4u64)?
+            cols = read_u32_at(data, off_w_cols + wi * 4u64)?
+            if wi < n_warp_kf {
+                kpos_off = read_u32_at(data, off_wkf_pos + wi * 4u64)?
+            }
+        } else if kind == .Rotation && spec >= 0i32 && spec.to_u64() < n_rot {
+            let ri = spec.to_u64()
+            base_ang = read_f32_at(data, off_r_base + ri * 4u64)?
+            if ri < n_rot_kf {
+                ang = read_f32_at(data, off_rkf_ang + ri * 4u64)?
+                ox = read_f32_at(data, off_rkf_ox + ri * 4u64)?
+                oy = read_f32_at(data, off_rkf_oy + ri * 4u64)?
+                sc = read_f32_at(data, off_rkf_sc + ri * 4u64)?
+            }
+        }
+        deformers.push(Live2DDeformer {
+            id,
+            kind,
+            parent_part: read_i32_at(data, off_def_pp + i * 4u64)?,
+            parent_deformer: read_i32_at(data, off_def_pd + i * 4u64)?,
+            specific_index: spec,
+            is_visible: read_u32_at(data, off_def_vis + i * 4u64)? != 0u32,
+            is_enabled: read_u32_at(data, off_def_en + i * 4u64)? != 0u32,
+            rows,
+            cols,
+            vertex_count: vcnt,
+            keyform_pos_offset: kpos_off,
+            base_angle_deg: base_ang,
+            angle_deg: ang,
+            origin_x: ox,
+            origin_y: oy,
+            scale: sc,
+        })
+    }
+
+    // 6. ArtMeshes.
+    let off_m_ids = checked_aligned_offset(data, 33u64, n_mesh * LIVE2D_ID_STRIDE)?
+    let off_m_vis = checked_aligned_offset(data, 37u64, n_mesh * 4u64)?
+    let off_m_en = checked_aligned_offset(data, 38u64, n_mesh * 4u64)?
+    let off_m_pp = checked_aligned_offset(data, 39u64, n_mesh * 4u64)?
+    let off_m_pd = checked_aligned_offset(data, 40u64, n_mesh * 4u64)?
+    let off_m_tex = checked_aligned_offset(data, 41u64, n_mesh * 4u64)?
+    let off_m_flg = checked_aligned_offset(data, 42u64, n_mesh)?
+    let off_m_vc = checked_aligned_offset(data, 43u64, n_mesh * 4u64)?
+    let off_m_uv = checked_aligned_offset(data, 44u64, n_mesh * 4u64)?
+    let off_m_isrc = checked_aligned_offset(data, 45u64, n_mesh * 4u64)?
+    let off_m_icnt = checked_aligned_offset(data, 46u64, n_mesh * 4u64)?
+    let off_m_msrc = checked_aligned_offset(data, 47u64, n_mesh * 4u64)?
+    let off_m_mcnt = checked_aligned_offset(data, 48u64, n_mesh * 4u64)?
+    let off_mkf_op = checked_aligned_offset(data, 68u64, n_mesh_kf * 4u64)?
+    let off_mkf_do = checked_aligned_offset(data, 69u64, n_mesh_kf * 4u64)?
+    let off_mkf_pos = checked_aligned_offset(data, 70u64, n_mesh_kf * 4u64)?
+
+    let meshes: Vec<Live2DArtMesh> = Vec.with_capacity<Live2DArtMesh>(n_mesh)
+    let mask_ctx_count: u32 = 0u32
+    for i in 0u64..n_mesh {
+        let id = read_id_64(data, off_m_ids, i)?
+        let flg = data[off_m_flg + i]
+        let bm = flg & 0x03u8
+        let blend: Live2DBlend = if bm == 1u8 { .Additive } else if bm == 2u8 { .Multiply } else { .Normal }
+        let dbl = (flg & 0x04u8) != 0u8
+        let inv_m = (flg & 0x08u8) != 0u8
+        let mcnt = read_u32_at(data, off_m_mcnt + i * 4u64)?
+        if mcnt > 0u32 { mask_ctx_count += 1u32 }
+        let op = if i < n_mesh_kf { read_f32_at(data, off_mkf_op + i * 4u64)? } else { 1.0 }
+        let draw_o = if i < n_mesh_kf { read_f32_at(data, off_mkf_do + i * 4u64)? } else { i.to_f32() }
+        let kpos_off = if i < n_mesh_kf { read_u32_at(data, off_mkf_pos + i * 4u64)? } else { 0u32 }
+        meshes.push(Live2DArtMesh {
+            id,
+            parent_part: read_i32_at(data, off_m_pp + i * 4u64)?,
+            parent_deformer: read_i32_at(data, off_m_pd + i * 4u64)?,
+            texture_no: read_u32_at(data, off_m_tex + i * 4u64)?,
+            blend,
+            double_sided: dbl,
+            inverted_mask: inv_m,
+            is_visible: read_u32_at(data, off_m_vis + i * 4u64)? != 0u32,
+            is_enabled: read_u32_at(data, off_m_en + i * 4u64)? != 0u32,
+            vertex_count: read_u32_at(data, off_m_vc + i * 4u64)?,
+            uv_offset: read_u32_at(data, off_m_uv + i * 4u64)?,
+            index_offset: read_u32_at(data, off_m_isrc + i * 4u64)?,
+            index_count: read_u32_at(data, off_m_icnt + i * 4u64)?,
+            mask_offset: read_u32_at(data, off_m_msrc + i * 4u64)?,
+            mask_count: mcnt,
+            keyform_pos_offset: kpos_off,
+            base_opacity: op,
+            base_draw_order: draw_o,
+        })
+    }
+
+    // 7. Parameters.
+    let off_p_ids = checked_aligned_offset(data, 50u64, n_param * LIVE2D_ID_STRIDE)?
+    let off_p_max = checked_aligned_offset(data, 51u64, n_param * 4u64)?
+    let off_p_min = checked_aligned_offset(data, 52u64, n_param * 4u64)?
+    let off_p_def = checked_aligned_offset(data, 53u64, n_param * 4u64)?
+    let off_p_rep = checked_aligned_offset(data, 54u64, n_param * 4u64)?
+    let off_p_dec = checked_aligned_offset(data, 55u64, n_param * 4u64)?
+    let parameters: Vec<Live2DParameter> = Vec.with_capacity<Live2DParameter>(n_param)
+    for i in 0u64..n_param {
+        parameters.push(Live2DParameter {
+            id: read_id_64(data, off_p_ids, i)?,
+            max_val: read_f32_at(data, off_p_max + i * 4u64)?,
+            min_val: read_f32_at(data, off_p_min + i * 4u64)?,
+            default_val: read_f32_at(data, off_p_def + i * 4u64)?,
+            is_repeat: read_u32_at(data, off_p_rep + i * 4u64)? != 0u32,
+            decimal_places: read_u32_at(data, off_p_dec + i * 4u64)?,
+        })
+    }
+
+    // 8. KeyformPositions, UVs, PositionIndices, DrawableMasks.
+    let off_kpos = checked_aligned_offset(data, 71u64, n_kpos * 4u64)?
+    let keyform_positions: Vec<f32> = Vec.with_capacity<f32>(n_kpos)
+    for i in 0u64..n_kpos {
+        keyform_positions.push(read_f32_at(data, off_kpos + i * 4u64)?)
+    }
+    let off_uv = checked_aligned_offset(data, 78u64, n_uvs * 4u64)?
+    let uvs: Vec<f32> = Vec.with_capacity<f32>(n_uvs)
+    for i in 0u64..n_uvs {
+        uvs.push(read_f32_at(data, off_uv + i * 4u64)?)
+    }
+    let off_idx = checked_aligned_offset(data, 79u64, n_idx * 2u64)?
+    let indices: Vec<u16> = Vec.with_capacity<u16>(n_idx)
+    for i in 0u64..n_idx {
+        let v = read_i16_at(data, off_idx + i * 2u64)?
+        indices.push(if v < 0i16 { 0u16 } else { v.to_u16() })
+    }
+    let off_masks = checked_aligned_offset(data, 80u64, n_masks * 4u64)?
+    let drawable_masks: Vec<i32> = Vec.with_capacity<i32>(n_masks)
+    for i in 0u64..n_masks {
+        drawable_masks.push(read_i32_at(data, off_masks + i * 4u64)?)
+    }
+
+    Moc3Model {
+        version,
+        endianness: endian,
+        canvas,
+        parts,
+        deformers,
+        meshes,
+        parameters,
+        keyform_positions,
+        uvs,
+        indices,
+        drawable_masks,
+        draw_order_group_count: n_dog.to_u32(),
+        total_mask_contexts: mask_ctx_count,
+    }
+}
+
+/// Spring physics pendulum node matching `physics3.json`.
+@derive(Copy)
+pub struct PhysicsParticle {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub last_x: f32 = 0.0
+    pub last_y: f32 = 0.0
+    pub vel_x: f32 = 0.0
+    pub vel_y: f32 = 0.0
+    pub mobility: f32 = 0.9
+    pub delay: f32 = 0.8
+    pub acceleration: f32 = 1.0
+    pub radius: f32 = 1.0
+}
+
+/// Clean-room `physics3` rig mapping input head/body parameters to spring output parameters.
+@derive(Copy)
+pub struct Physics3Config {
+    pub input_param_x: i32 = 0i32
+    pub input_param_y: i32 = 1i32
+    pub output_param_x: i32 = -1i32
+    pub output_param_y: i32 = -1i32
+    pub gravity_x: f32 = 0.0
+    pub gravity_y: f32 = -1.0
+    pub wind_x: f32 = 0.0
+    pub wind_y: f32 = 0.0
+    pub input_scale: f32 = 0.05
+    pub output_scale: f32 = 15.0
+    pub substeps: u32 = 2u32
+}
+
+/// Auto eye-blink state machine (smooth closing -> closed -> opening -> open interval).
+@derive(Copy)
+pub struct EyeBlinkState {
+    pub param_left: i32 = -1i32
+    pub param_right: i32 = -1i32
+    pub interval_sec: f32 = 4.0
+    pub closing_sec: f32 = 0.1
+    pub closed_sec: f32 = 0.05
+    pub opening_sec: f32 = 0.15
+    pub timer: f32 = 0.0
+    pub openness: f32 = 1.0
+}
+
+/// Idle sinusoidal motion curve driving one parameter.
+@derive(Copy)
+pub struct IdleMotionCurve {
+    pub param_index: i32 = -1i32
+    pub amplitude: f32 = 0.0
+    pub frequency_hz: f32 = 0.25
+    pub phase_rad: f32 = 0.0
+    pub offset: f32 = 0.0
+}
+
+/// Hit-area rectangle/circle bound to an ArtMesh for cursor tap testing.
+@derive(Copy)
+pub struct HitArea {
+    pub mesh_index: u32 = 0u32
+    pub area_id: u32 = 0u32
+}
+
+/// Pre-allocated Live2D runtime with zero-alloc steady-state `update(dt)`.
+pub struct Live2DRuntime {
+    pub model: Moc3Model
+    pub time: f32 = 0.0
+    pub param_values: Vec<f32>
+    pub param_targets: Vec<f32>
+    pub part_opacities: Vec<f32>
+    pub deformer_mats: Vec<core.Mat4>
+    pub mesh_draw_orders: Vec<f32>
+    pub sorted_mesh_indices: Vec<u32>
+    pub base_verts_x: Vec<f32>
+    pub base_verts_y: Vec<f32>
+    pub out_verts_x: Vec<f32>
+    pub out_verts_y: Vec<f32>
+    pub mesh_vert_starts: Vec<u64>
+    pub total_verts: u64 = 0u64
+    pub simd_verts: u64 = 0u64
+
+    // Animation subsystems
+    pub eye_blink: EyeBlinkState
+    pub breath_param: i32 = -1i32
+    pub breath_cycle_sec: f32 = 3.2
+    pub cursor_x: f32 = 0.0
+    pub cursor_y: f32 = 0.0
+    pub look_param_x: i32 = -1i32
+    pub look_param_y: i32 = -1i32
+    pub look_param_z: i32 = -1i32
+    pub look_smooth: f32 = 6.0
+    pub idle_curves: Vec<IdleMotionCurve>
+    pub physics_cfg: Physics3Config
+    pub physics_nodes: Vec<PhysicsParticle>
+    pub hit_areas: Vec<HitArea>
+    pub mask_plan: MaskAtlasPlan
+}
+
+priv fn find_param_index(model: Moc3Model, name: str) -> i32 {
+    for i in 0u64..model.parameters.len() {
+        let .Some(p) = model.parameters.get_view(i) else { continue }
+        if p.id == name {
+            return i.to_i32()
+        }
+    }
+    -1i32
+}
+
+/// Initializes a zero-alloc `Live2DRuntime` from a parsed `Moc3Model`.
+pub fn Live2DRuntime.new(move model: Moc3Model) -> Live2DRuntime {
+    let np = model.parameters.len()
+    let npart = model.parts.len()
+    let ndef = model.deformers.len()
+    let nmesh = model.meshes.len()
+
+    let pvals: Vec<f32> = Vec.with_capacity<f32>(np)
+    let ptgts: Vec<f32> = Vec.with_capacity<f32>(np)
+    for i in 0u64..np {
+        let d = model.parameters[i].default_val
+        pvals.push(d)
+        ptgts.push(d)
+    }
+    let part_ops: Vec<f32> = Vec.filled<f32>(npart, 1.0)
+    let def_mats: Vec<core.Mat4> = Vec.filled<core.Mat4>(ndef, core.Mat4.IDENTITY)
+    let m_do: Vec<f32> = Vec.with_capacity<f32>(nmesh)
+    let sorted: Vec<u32> = Vec.with_capacity<u32>(nmesh)
+    let starts: Vec<u64> = Vec.with_capacity<u64>(nmesh)
+    let total_v: u64 = 0u64
+    for i in 0u64..nmesh {
+        m_do.push(model.meshes[i].base_draw_order)
+        sorted.push(i.to_u32())
+        starts.push(total_v)
+        total_v += model.meshes[i].vertex_count.to_u64()
+    }
+    let sv = pad_simd4(total_v)
+    let bvx: Vec<f32> = Vec.filled<f32>(sv, 0.0)
+    let bvy: Vec<f32> = Vec.filled<f32>(sv, 0.0)
+    let ovx: Vec<f32> = Vec.filled<f32>(sv, 0.0)
+    let ovy: Vec<f32> = Vec.filled<f32>(sv, 0.0)
+
+    // Populate rest-pose mesh vertex arrays from KeyformPositions.
+    let kpos_len = model.keyform_positions.len()
+    let bvx_s = bvx.items.slice_mut(0u64, sv)
+    let bvy_s = bvy.items.slice_mut(0u64, sv)
+    for mi in 0u64..nmesh {
+        let .Some(m) = model.meshes.get_view(mi) else { continue }
+        let vs = starts[mi]
+        let vc = m.vertex_count.to_u64()
+        let src = m.keyform_pos_offset.to_u64()
+        for vi in 0u64..vc {
+            let fx = src + vi * 2u64
+            let fy = fx + 1u64
+            if fy < kpos_len {
+                bvx_s[vs + vi] = model.keyform_positions[fx]
+                bvy_s[vs + vi] = model.keyform_positions[fy]
+            }
+        }
+    }
+
+    let eye_l = find_param_index(model, "ParamEyeLOpen")
+    let eye_r = find_param_index(model, "ParamEyeROpen")
+    let breath = find_param_index(model, "ParamBreath")
+    let ax = find_param_index(model, "ParamAngleX")
+    let ay = find_param_index(model, "ParamAngleY")
+    let az = find_param_index(model, "ParamAngleZ")
+
+    let phys_nodes: Vec<PhysicsParticle> = Vec.with_capacity<PhysicsParticle>(2u64)
+    phys_nodes.push(PhysicsParticle { x: 0.0, y: 0.0, last_x: 0.0, last_y: 0.0, vel_x: 0.0, vel_y: 0.0, mobility: 0.9, delay: 0.8, acceleration: 1.0, radius: 1.0 })
+    phys_nodes.push(PhysicsParticle { x: 0.0, y: -1.0, last_x: 0.0, last_y: -1.0, vel_x: 0.0, vel_y: 0.0, mobility: 0.85, delay: 0.75, acceleration: 1.0, radius: 1.0 })
+
+    let mask_plan = plan_mask_atlas(model.total_mask_contexts)
+
+    Live2DRuntime {
+        model,
+        time: 0.0,
+        param_values: pvals,
+        param_targets: ptgts,
+        part_opacities: part_ops,
+        deformer_mats: def_mats,
+        mesh_draw_orders: m_do,
+        sorted_mesh_indices: sorted,
+        base_verts_x: bvx,
+        base_verts_y: bvy,
+        out_verts_x: ovx,
+        out_verts_y: ovy,
+        mesh_vert_starts: starts,
+        total_verts: total_v,
+        simd_verts: sv,
+        eye_blink: EyeBlinkState {
+            param_left: eye_l,
+            param_right: eye_r,
+            interval_sec: 4.0,
+            closing_sec: 0.1,
+            closed_sec: 0.05,
+            opening_sec: 0.15,
+            timer: 0.0,
+            openness: 1.0,
+        },
+        breath_param: breath,
+        breath_cycle_sec: 3.2,
+        cursor_x: 0.0,
+        cursor_y: 0.0,
+        look_param_x: ax,
+        look_param_y: ay,
+        look_param_z: az,
+        look_smooth: 6.0,
+        idle_curves: [],
+        physics_cfg: Physics3Config {
+            input_param_x: ax,
+            input_param_y: ay,
+            output_param_x: -1i32,
+            output_param_y: -1i32,
+            gravity_x: 0.0,
+            gravity_y: -1.0,
+            wind_x: 0.0,
+            wind_y: 0.0,
+            input_scale: 0.05,
+            output_scale: 15.0,
+            substeps: 2u32,
+        },
+        physics_nodes: phys_nodes,
+        hit_areas: [],
+        mask_plan,
+    }
+}
+
+/// Sets normalized cursor look-at coordinates in `[-1.0, 1.0]`.
+@inline
+pub fn Live2DRuntime.set_cursor(mut rt: Live2DRuntime, nx: f32, ny: f32) {
+    rt.cursor_x = core.clamp_f32(nx, -1.0, 1.0)
+    rt.cursor_y = core.clamp_f32(ny, -1.0, 1.0)
+}
+
+/// Sets a parameter value directly (clamped to `[min_val, max_val]`).
+pub fn Live2DRuntime.set_param(mut rt: Live2DRuntime, idx: u64, value: f32) {
+    if idx >= rt.param_values.len() { return }
+    let p = rt.model.parameters.get_view(idx)
+    let .Some(pm) = p else { return }
+    let clamped = core.clamp_f32(value, pm.min_val, pm.max_val)
+    let pv = rt.param_values.items.slice_mut(0u64, rt.param_values.len())
+    pv[idx] = clamped
+}
+
+/// Advances eye blink, breath, idle curves, cursor tracking, spring physics, deformers,
+/// SIMD `f32x4` vertex transforms, and draw-order sorting with zero heap allocations.
+pub fn Live2DRuntime.update(mut rt: Live2DRuntime, dt_in: f32) {
+    let dt = core.clamp_f32(dt_in, 0.0, 0.1)
+    if dt <= 0.0 { return }
+    rt.time += dt
+
+    let np = rt.param_values.len()
+    let pv = rt.param_values.items.slice_mut(0u64, np)
+
+    // 1. Auto eye blinking.
+    if rt.eye_blink.param_left >= 0i32 || rt.eye_blink.param_right >= 0i32 {
+        let eb = rt.eye_blink
+        let total = eb.interval_sec + eb.closing_sec + eb.closed_sec + eb.opening_sec
+        eb.timer += dt
+        if eb.timer >= total && total > 0.0 {
+            eb.timer -= total
+        }
+        let op: f32 = 1.0
+        if eb.timer > eb.interval_sec {
+            let bt = eb.timer - eb.interval_sec
+            if bt < eb.closing_sec && eb.closing_sec > 1e-4 {
+                op = 1.0 - (bt / eb.closing_sec)
+            } else if bt < eb.closing_sec + eb.closed_sec {
+                op = 0.0
+            } else if eb.opening_sec > 1e-4 {
+                op = clamp01((bt - eb.closing_sec - eb.closed_sec) / eb.opening_sec)
+            }
+        }
+        eb.openness = op
+        rt.eye_blink = eb
+        if eb.param_left >= 0i32 && eb.param_left.to_u64() < np {
+            pv[eb.param_left.to_u64()] = op
+        }
+        if eb.param_right >= 0i32 && eb.param_right.to_u64() < np {
+            pv[eb.param_right.to_u64()] = op
+        }
+    }
+
+    // 2. Breath oscillation.
+    if rt.breath_param >= 0i32 && rt.breath_param.to_u64() < np && rt.breath_cycle_sec > 0.1 {
+        let ph = (rt.time / rt.breath_cycle_sec) * core.TAU
+        pv[rt.breath_param.to_u64()] = 0.5 + 0.5 * core.sin_f32(ph)
+    }
+
+    // 3. Cursor tracking (LookAt smooth damping).
+    let alpha = clamp01(dt * rt.look_smooth)
+    if rt.look_param_x >= 0i32 && rt.look_param_x.to_u64() < np {
+        let ix = rt.look_param_x.to_u64()
+        pv[ix] = core.lerp_f32(pv[ix], rt.cursor_x * 30.0, alpha)
+    }
+    if rt.look_param_y >= 0i32 && rt.look_param_y.to_u64() < np {
+        let iy = rt.look_param_y.to_u64()
+        pv[iy] = core.lerp_f32(pv[iy], rt.cursor_y * 30.0, alpha)
+    }
+    if rt.look_param_z >= 0i32 && rt.look_param_z.to_u64() < np {
+        let iz = rt.look_param_z.to_u64()
+        pv[iz] = core.lerp_f32(pv[iz], -rt.cursor_x * rt.cursor_y * 20.0, alpha)
+    }
+
+    // 4. Idle motion curves.
+    for ci in 0u64..rt.idle_curves.len() {
+        let curve = rt.idle_curves[ci]
+        if curve.param_index >= 0i32 && curve.param_index.to_u64() < np {
+            let v = curve.offset + curve.amplitude * core.sin_f32(rt.time * curve.frequency_hz * core.TAU + curve.phase_rad)
+            pv[curve.param_index.to_u64()] = v
+        }
+    }
+
+    // Clamp all parameters to their declared bounds.
+    for pi in 0u64..np {
+        let .Some(pm) = rt.model.parameters.get_view(pi) else { continue }
+        pv[pi] = core.clamp_f32(pv[pi], pm.min_val, pm.max_val)
+    }
+
+    // 5. Pendulum spring physics (`physics3`).
+    let phys_n = rt.physics_nodes.len()
+    if phys_n >= 2u64 {
+        let cfg = rt.physics_cfg
+        let in_x = if cfg.input_param_x >= 0i32 && cfg.input_param_x.to_u64() < np { pv[cfg.input_param_x.to_u64()] * cfg.input_scale } else { 0.0 }
+        let in_y = if cfg.input_param_y >= 0i32 && cfg.input_param_y.to_u64() < np { pv[cfg.input_param_y.to_u64()] * cfg.input_scale } else { 0.0 }
+        let steps = if cfg.substeps == 0u32 { 1u32 } else { cfg.substeps }
+        let sub_dt = dt / steps.to_f32()
+        let nodes = rt.physics_nodes.items.slice_mut(0u64, phys_n)
+        for _s in 0u32..steps {
+            nodes[0u64].x = in_x
+            nodes[0u64].y = in_y
+            for ni in 1u64..phys_n {
+                let prev = nodes[ni - 1u64]
+                let cur = nodes[ni]
+                let ax = cfg.gravity_x + cfg.wind_x
+                let ay = cfg.gravity_y + cfg.wind_y
+                let damp = core.clamp_f32(cur.delay, 0.1, 0.995)
+                let vx = (cur.vel_x + ax * cur.acceleration * sub_dt) * damp
+                let vy = (cur.vel_y + ay * cur.acceleration * sub_dt) * damp
+                let nx = cur.x + vx * sub_dt * cur.mobility
+                let ny = cur.y + vy * sub_dt * cur.mobility
+                // Constrain segment length to `cur.radius`.
+                let dx = nx - prev.x
+                let dy = ny - prev.y
+                let d = core.sqrt_f32(dx * dx + dy * dy)
+                if d > core.EPSILON {
+                    let inv = cur.radius / d
+                    nx = prev.x + dx * inv
+                    ny = prev.y + dy * inv
+                } else {
+                    nx = prev.x
+                    ny = prev.y - cur.radius
+                }
+                cur.vel_x = (nx - cur.x) / core.max_f32(1e-4, sub_dt)
+                cur.vel_y = (ny - cur.y) / core.max_f32(1e-4, sub_dt)
+                cur.last_x = cur.x
+                cur.last_y = cur.y
+                cur.x = nx
+                cur.y = ny
+                nodes[ni] = cur
+            }
+        }
+        let tip = nodes[phys_n - 1u64]
+        let root = nodes[0u64]
+        if cfg.output_param_x >= 0i32 && cfg.output_param_x.to_u64() < np {
+            pv[cfg.output_param_x.to_u64()] = (tip.x - root.x) * cfg.output_scale
+        }
+        if cfg.output_param_y >= 0i32 && cfg.output_param_y.to_u64() < np {
+            pv[cfg.output_param_y.to_u64()] = (tip.y - root.y) * cfg.output_scale
+        }
+    }
+
+    // 6. Evaluate deformer hierarchy (Warp sway + Rotation head-turn angle).
+    let ndef = rt.deformer_mats.len()
+    let dm = rt.deformer_mats.items.slice_mut(0u64, ndef)
+    let angle_x = if rt.look_param_x >= 0i32 && rt.look_param_x.to_u64() < np { pv[rt.look_param_x.to_u64()] } else { 0.0 }
+    let angle_y = if rt.look_param_y >= 0i32 && rt.look_param_y.to_u64() < np { pv[rt.look_param_y.to_u64()] } else { 0.0 }
+    let angle_z = if rt.look_param_z >= 0i32 && rt.look_param_z.to_u64() < np { pv[rt.look_param_z.to_u64()] } else { 0.0 }
+    let breath_v = if rt.breath_param >= 0i32 && rt.breath_param.to_u64() < np { pv[rt.breath_param.to_u64()] } else { 0.0 }
+
+    for di in 0u64..ndef {
+        let .Some(def) = rt.model.deformers.get_view(di) else { continue }
+        let local = if def.kind == .Rotation {
+            let rad = (def.base_angle_deg + def.angle_deg + angle_z * 0.35) * core.DEG_TO_RAD
+            let t_in = core.Mat4.translation(-def.origin_x, -def.origin_y, 0.0)
+            let rz = core.Mat4.rotation_z(rad)
+            let sc = core.Mat4.scale(def.scale, def.scale, 1.0)
+            let t_out = core.Mat4.translation(def.origin_x + angle_x * 0.002, def.origin_y + angle_y * 0.002, 0.0)
+            core.mul_mat4_mat4(t_out, core.mul_mat4_mat4(rz, core.mul_mat4_mat4(sc, t_in)))
+        } else {
+            // Warp deformer root parallax + breathing scale.
+            let bs = 1.0 + breath_v * 0.015
+            let t_m = core.Mat4.translation(angle_x * 0.001, angle_y * 0.001, 0.0)
+            core.mul_mat4_mat4(t_m, core.Mat4.scale(1.0, bs, 1.0))
+        }
+        if def.parent_deformer >= 0i32 && def.parent_deformer.to_u64() < di {
+            dm[di] = core.mul_mat4_mat4(dm[def.parent_deformer.to_u64()], local)
+        } else {
+            dm[di] = local
+        }
+    }
+
+    // 7. Transform ArtMesh vertices in 4-wide SIMD `f32x4` lanes.
+    let nmesh = rt.model.meshes.len()
+    let sv = rt.simd_verts
+    let bvx = rt.base_verts_x.view_of()
+    let bvy = rt.base_verts_y.view_of()
+    let ovx = rt.out_verts_x.items.slice_mut(0u64, sv)
+    let ovy = rt.out_verts_y.items.slice_mut(0u64, sv)
+
+    for mi in 0u64..nmesh {
+        let .Some(m) = rt.model.meshes.get_view(mi) else { continue }
+        let vs = rt.mesh_vert_starts[mi]
+        let vc = m.vertex_count.to_u64()
+        let mat = if m.parent_deformer >= 0i32 && m.parent_deformer.to_u64() < ndef {
+            dm[m.parent_deformer.to_u64()]
+        } else {
+            core.Mat4.IDENTITY
+        }
+        let vm00 = std.simd.f32x4.splat(mat.c0.x)
+        let vm01 = std.simd.f32x4.splat(mat.c1.x)
+        let vm03 = std.simd.f32x4.splat(mat.c3.x)
+        let vm10 = std.simd.f32x4.splat(mat.c0.y)
+        let vm11 = std.simd.f32x4.splat(mat.c1.y)
+        let vm13 = std.simd.f32x4.splat(mat.c3.y)
+
+        let k: u64 = 0u64
+        while k + 4u64 <= vc {
+            let off = vs + k
+            let vx = std.simd.f32x4.load_slice(bvx, off)
+            let vy = std.simd.f32x4.load_slice(bvy, off)
+            let ox = std.simd.f32x4.fma(vy, vm01, std.simd.f32x4.fma(vx, vm00, vm03))
+            let oy = std.simd.f32x4.fma(vy, vm11, std.simd.f32x4.fma(vx, vm10, vm13))
+            ox.store_slice(mut ovx, off)
+            oy.store_slice(mut ovy, off)
+            k += 4u64
+        }
+        while k < vc {
+            let off = vs + k
+            let vx = bvx[off]
+            let vy = bvy[off]
+            ovx[off] = mat.c0.x * vx + mat.c1.x * vy + mat.c3.x
+            ovy[off] = mat.c0.y * vx + mat.c1.y * vy + mat.c3.y
+            k += 1u64
+        }
+    }
+
+    // 8. Insertion sort `sorted_mesh_indices` by `mesh_draw_orders` (O(N) steady state, 0 alloc).
+    let ord = rt.sorted_mesh_indices.items.slice_mut(0u64, nmesh)
+    let mdo = rt.mesh_draw_orders.view_of()
+    let si: u64 = 1u64
+    while si < nmesh {
+        let key_idx = ord[si]
+        let key_do = mdo[key_idx.to_u64()]
+        let j = si
+        while j > 0u64 && mdo[ord[j - 1u64].to_u64()] > key_do {
+            ord[j] = ord[j - 1u64]
+            j -= 1u64
+        }
+        ord[j] = key_idx
+        si += 1u64
+    }
+}
+
+/// Tests whether `(px, py)` in model space falls inside any ArtMesh bounding box (returns mesh index).
+pub fn Live2DRuntime.hit_test_point(rt: Live2DRuntime, px: f32, py: f32) -> Option<u32> {
+    let nmesh = rt.model.meshes.len()
+    let si = nmesh
+    while si > 0u64 {
+        si -= 1u64
+        let mi = rt.sorted_mesh_indices[si].to_u64()
+        let .Some(m) = rt.model.meshes.get_view(mi) else { continue }
+        if !m.is_visible || m.vertex_count == 0u32 { continue }
+        let vs = rt.mesh_vert_starts[mi]
+        let vc = m.vertex_count.to_u64()
+        let min_x = rt.out_verts_x[vs]
+        let max_x = min_x
+        let min_y = rt.out_verts_y[vs]
+        let max_y = min_y
+        for vi in 1u64..vc {
+            let x = rt.out_verts_x[vs + vi]
+            let y = rt.out_verts_y[vs + vi]
+            if x < min_x { min_x = x }
+            if x > max_x { max_x = x }
+            if y < min_y { min_y = y }
+            if y > max_y { max_y = y }
+        }
+        if px >= min_x && px <= max_x && py >= min_y && py <= max_y {
+            return .Some(mi.to_u32())
+        }
+    }
+    .None
+}

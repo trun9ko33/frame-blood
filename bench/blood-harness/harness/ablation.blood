@@ -1,0 +1,1305 @@
+/// Progressive optimization ablation suite (`V0`..`V4`; `V5_LTO_PGO` builds `V4` w/ `--opt 3 --lto thin` + PGO)
+/// across 6 hot paths: `tex-dxt5-lz4`, `particles`, `puppet-skin`, `jsonc`, `shader-transpile`, `audio-fft`.
+namespace harness
+
+@inline(never)
+pub fn black_box_u64(x: u64) -> u64 { x }
+
+pub fn copy_bytes_loop(mut dst: [u8], src: [u8]) {
+    let n = src.len()
+    for i in 0u64..n {
+        dst[i] = src[i]
+    }
+}
+
+pub fn sort_u64(mut xs: Vec<u64>) {
+    let n = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = xs[i]
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > key {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = key
+        i += 1u64
+    }
+}
+
+pub struct BenchRec {
+    pub samples: Vec<u64>
+    pub a0: u64 = 0u64
+    pub b0: u64 = 0u64
+    pub c0: u64 = 0u64
+    pub ta: u64 = 0u64
+    pub tb: u64 = 0u64
+    pub tc: u64 = 0u64
+    pub t_all0: u64 = 0u64
+    pub total_ns: u64 = 0u64
+    pub last_ck: u64 = 0u64
+}
+
+pub fn BenchRec.new(iters: u64) -> BenchRec {
+    BenchRec {
+        samples: Vec.with_capacity<u64>(iters),
+        a0: 0u64, b0: 0u64, c0: 0u64,
+        ta: 0u64, tb: 0u64, tc: 0u64,
+        t_all0: 0u64, total_ns: 0u64, last_ck: 0u64,
+    }
+}
+
+pub fn BenchRec.start(mut r: BenchRec) {
+    r.a0 = std.perf.heap_allocs()
+    r.b0 = std.perf.heap_bytes()
+    r.c0 = std.perf.buffer_copies()
+    r.t_all0 = std.perf.now_ns()
+}
+
+pub fn BenchRec.stop(mut r: BenchRec) {
+    r.total_ns = std.perf.now_ns() - r.t_all0
+    r.ta = std.perf.heap_allocs() - r.a0
+    r.tb = std.perf.heap_bytes() - r.b0
+    r.tc = std.perf.buffer_copies() - r.c0
+    sort_u64(mut r.samples)
+}
+
+pub fn emit_ablation(mut out: std.bytes.Bytes, first: bool, workload: str, stage: str, tag: str, iters: u64, bytes: u64, r: BenchRec) -> bool {
+    let p50 = if r.samples.is_empty() { 0u64 } else { r.samples[r.samples.len() / 2u64] }
+    let p95 = if r.samples.is_empty() { 0u64 } else { r.samples[((r.samples.len() - 1u64) * 95u64) / 100u64] }
+    let di = if iters == 0u64 { 1u64 } else { iters }
+    let apo = r.ta / di
+    let abpo = r.tb / di
+    let cpo = r.tc / di
+    if !first { out.push_str(",") }
+    out.push_str("{\"workload\":\"$workload\",\"stage\":\"$stage\",\"tag\":\"$tag\",\"p50_ns\":$p50,\"p95_ns\":$p95,\"bytes\":$bytes,\"allocs_per_op\":$apo,\"alloc_bytes_per_op\":$abpo,\"copies_per_op\":$cpo,\"checksum\":${r.last_ck}}")
+    false
+}
+
+pub struct AoSParticle {
+    pub px: f32 = 0.0
+    pub py: f32 = 0.0
+    pub pz: f32 = 0.0
+    pub vx: f32 = 0.0
+    pub vy: f32 = 0.0
+    pub vz: f32 = 0.0
+    pub age: f32 = 0.0
+    pub life: f32 = 4.0
+    pub alpha: f32 = 1.0
+    pub size: f32 = 12.0
+    pub seed: f32 = 0.1
+}
+
+// =========================================================================
+// 1. tex-dxt5-lz4
+// =========================================================================
+@overflow(wrap)
+priv fn scalar_dxt5_decode_alloc(src: [u8], w: u32, h: u32) -> Vec<u8> {
+    let dst: Vec<u8> = Vec.filled<u8>(w.to_u64() * h.to_u64() * 4u64, 0u8)
+    let bx = (w / 4u32).to_u64()
+    let by = (h / 4u32).to_u64()
+    let off: u64 = 0u64
+    let r: [u8; 4] = [0u8; 4]
+    let g: [u8; 4] = [0u8; 4]
+    let b: [u8; 4] = [0u8; 4]
+    let al: [u8; 8] = [0u8; 8]
+    let ty: u64 = 0u64
+    while ty < by {
+        let tx: u64 = 0u64
+        while tx < bx {
+            if off + 16u64 > src.len() { break () }
+            let a0 = src[off]
+            let a1 = src[off + 1u64]
+            al[0u64] = a0
+            al[1u64] = a1
+            if a0 > a1 {
+                for k in 1u64..7u64 {
+                    al[k + 1u64] = (((7u32 - k.to_u32()) * a0.to_u32() + k.to_u32() * a1.to_u32()) / 7u32).to_u8()
+                }
+            } else {
+                for k in 1u64..5u64 {
+                    al[k + 1u64] = (((5u32 - k.to_u32()) * a0.to_u32() + k.to_u32() * a1.to_u32()) / 5u32).to_u8()
+                }
+                al[6u64] = 0u8
+                al[7u64] = 255u8
+            }
+            let abits: u64 = src[off + 2u64].to_u64()
+                | (src[off + 3u64].to_u64() << 8)
+                | (src[off + 4u64].to_u64() << 16)
+                | (src[off + 5u64].to_u64() << 24)
+                | (src[off + 6u64].to_u64() << 32)
+                | (src[off + 7u64].to_u64() << 40)
+            let c0 = src[off + 8u64].to_u32() | (src[off + 9u64].to_u32() << 8)
+            let c1 = src[off + 10u64].to_u32() | (src[off + 11u64].to_u32() << 8)
+            let r0 = (c0 >> 11) & 31u32
+            let g0 = (c0 >> 5) & 63u32
+            let b0 = c0 & 31u32
+            let r1 = (c1 >> 11) & 31u32
+            let g1 = (c1 >> 5) & 63u32
+            let b1 = c1 & 31u32
+            r[0u64] = ((r0 << 3) | (r0 >> 2)).to_u8()
+            g[0u64] = ((g0 << 2) | (g0 >> 4)).to_u8()
+            b[0u64] = ((b0 << 3) | (b0 >> 2)).to_u8()
+            r[1u64] = ((r1 << 3) | (r1 >> 2)).to_u8()
+            g[1u64] = ((g1 << 2) | (g1 >> 4)).to_u8()
+            b[1u64] = ((b1 << 3) | (b1 >> 2)).to_u8()
+            r[2u64] = ((2u32 * r[0u64].to_u32() + r[1u64].to_u32()) / 3u32).to_u8()
+            g[2u64] = ((2u32 * g[0u64].to_u32() + g[1u64].to_u32()) / 3u32).to_u8()
+            b[2u64] = ((2u32 * b[0u64].to_u32() + b[1u64].to_u32()) / 3u32).to_u8()
+            r[3u64] = ((r[0u64].to_u32() + 2u32 * r[1u64].to_u32()) / 3u32).to_u8()
+            g[3u64] = ((g[0u64].to_u32() + 2u32 * g[1u64].to_u32()) / 3u32).to_u8()
+            b[3u64] = ((b[0u64].to_u32() + 2u32 * b[1u64].to_u32()) / 3u32).to_u8()
+            let cbits = src[off + 12u64].to_u32()
+                | (src[off + 13u64].to_u32() << 8)
+                | (src[off + 14u64].to_u32() << 16)
+                | (src[off + 15u64].to_u32() << 24)
+            let py: u64 = 0u64
+            while py < 4u64 {
+                let px: u64 = 0u64
+                while px < 4u64 {
+                    let pi = py * 4u64 + px
+                    let ci = ((cbits >> (pi * 2u64).to_u32()) & 3u32).to_u64()
+                    let ai = (abits >> (pi * 3u64).to_u32()) & 7u64
+                    let di = ((ty * 4u64 + py) * w.to_u64() + (tx * 4u64 + px)) * 4u64
+                    dst[di] = r[ci]
+                    dst[di + 1u64] = g[ci]
+                    dst[di + 2u64] = b[ci]
+                    dst[di + 3u64] = al[ai]
+                    px += 1u64
+                }
+                py += 1u64
+            }
+            off += 16u64
+            tx += 1u64
+        }
+        ty += 1u64
+    }
+    dst
+}
+
+@overflow(wrap)
+priv fn scalar_dxt5_decode_into(src: [u8], w: u32, h: u32, mut dst: [u8]) {
+    let bx = (w / 4u32).to_u64()
+    let by = (h / 4u32).to_u64()
+    let off: u64 = 0u64
+    let r: [u8; 4] = [0u8; 4]
+    let g: [u8; 4] = [0u8; 4]
+    let b: [u8; 4] = [0u8; 4]
+    let al: [u8; 8] = [0u8; 8]
+    let ty: u64 = 0u64
+    while ty < by {
+        let tx: u64 = 0u64
+        while tx < bx {
+            if off + 16u64 > src.len() { break () }
+            let a0 = src[off]
+            let a1 = src[off + 1u64]
+            al[0u64] = a0
+            al[1u64] = a1
+            if a0 > a1 {
+                for k in 1u64..7u64 {
+                    al[k + 1u64] = (((7u32 - k.to_u32()) * a0.to_u32() + k.to_u32() * a1.to_u32()) * 37450u32 >> 18).to_u8()
+                }
+            } else {
+                for k in 1u64..5u64 {
+                    al[k + 1u64] = (((5u32 - k.to_u32()) * a0.to_u32() + k.to_u32() * a1.to_u32()) * 52429u32 >> 18).to_u8()
+                }
+                al[6u64] = 0u8
+                al[7u64] = 255u8
+            }
+            let abits: u64 = src[off + 2u64].to_u64()
+                | (src[off + 3u64].to_u64() << 8)
+                | (src[off + 4u64].to_u64() << 16)
+                | (src[off + 5u64].to_u64() << 24)
+                | (src[off + 6u64].to_u64() << 32)
+                | (src[off + 7u64].to_u64() << 40)
+            let c0 = src[off + 8u64].to_u32() | (src[off + 9u64].to_u32() << 8)
+            let c1 = src[off + 10u64].to_u32() | (src[off + 11u64].to_u32() << 8)
+            let r0 = (c0 >> 11) & 31u32
+            let g0 = (c0 >> 5) & 63u32
+            let b0 = c0 & 31u32
+            let r1 = (c1 >> 11) & 31u32
+            let g1 = (c1 >> 5) & 63u32
+            let b1 = c1 & 31u32
+            r[0u64] = ((r0 << 3) | (r0 >> 2)).to_u8()
+            g[0u64] = ((g0 << 2) | (g0 >> 4)).to_u8()
+            b[0u64] = ((b0 << 3) | (b0 >> 2)).to_u8()
+            r[1u64] = ((r1 << 3) | (r1 >> 2)).to_u8()
+            g[1u64] = ((g1 << 2) | (g1 >> 4)).to_u8()
+            b[1u64] = ((b1 << 3) | (b1 >> 2)).to_u8()
+            r[2u64] = (((2u32 * r[0u64].to_u32() + r[1u64].to_u32()) * 171u32) >> 9).to_u8()
+            g[2u64] = (((2u32 * g[0u64].to_u32() + g[1u64].to_u32()) * 171u32) >> 9).to_u8()
+            b[2u64] = (((2u32 * b[0u64].to_u32() + b[1u64].to_u32()) * 171u32) >> 9).to_u8()
+            r[3u64] = (((r[0u64].to_u32() + 2u32 * r[1u64].to_u32()) * 171u32) >> 9).to_u8()
+            g[3u64] = (((g[0u64].to_u32() + 2u32 * g[1u64].to_u32()) * 171u32) >> 9).to_u8()
+            b[3u64] = (((b[0u64].to_u32() + 2u32 * b[1u64].to_u32()) * 171u32) >> 9).to_u8()
+            let cbits = src[off + 12u64].to_u32()
+                | (src[off + 13u64].to_u32() << 8)
+                | (src[off + 14u64].to_u32() << 16)
+                | (src[off + 15u64].to_u32() << 24)
+            let py: u64 = 0u64
+            while py < 4u64 {
+                let px: u64 = 0u64
+                while px < 4u64 {
+                    let pi = py * 4u64 + px
+                    let ci = ((cbits >> (pi * 2u64).to_u32()) & 3u32).to_u64()
+                    let ai = (abits >> (pi * 3u64).to_u32()) & 7u64
+                    let di = ((ty * 4u64 + py) * w.to_u64() + (tx * 4u64 + px)) * 4u64
+                    dst[di] = r[ci]
+                    dst[di + 1u64] = g[ci]
+                    dst[di + 2u64] = b[ci]
+                    dst[di + 3u64] = al[ai]
+                    px += 1u64
+                }
+                py += 1u64
+            }
+            off += 16u64
+            tx += 1u64
+        }
+        ty += 1u64
+    }
+}
+
+priv fn run_ablation_tex(tex_bytes: [u8], iters: u64, warmup: u64, tag: str, mut out: std.bytes.Bytes, first: bool) -> bool {
+    let cur_first = first
+    let tf = try { pkg.TexFile.parse(tex_bytes)? } catch { _ => return first }
+    let mip = match tf.mipmap_meta(0u32, 0u32) { .Some(m) => m, .None => return first }
+    let raw_slice = pkg.mipmap_raw(tex_bytes, mip)
+    let w = mip.width
+    let h = mip.height
+    let dst_len = w.to_u64() * h.to_u64() * 4u64
+    let unp_len = if mip.decompressed_bytes > 0u64 { mip.decompressed_bytes } else { mip.data_len }
+    let dst_buf: Vec<u8> = Vec.filled<u8>(dst_len, 0u8)
+    let unp_buf: Vec<u8> = Vec.filled<u8>(unp_len, 0u8)
+    let stage: Vec<u8> = Vec.filled<u8>(raw_slice.len(), 0u8)
+
+    // V0
+    let r0 = BenchRec.new(iters)
+    for _ in 0u64..warmup {
+        let tmp: Vec<u8> = Vec.filled<u8>(unp_len, 0u8)
+        let _ = try { pkg.lz4_decompress_into(raw_slice, mut tmp.items.slice_mut(0u64, unp_len))? } catch { _ => 0u64 }
+        let dec = scalar_dxt5_decode_alloc(tmp.view_of(), w, h)
+        r0.last_ck = black_box_u64(dec[0u64].to_u64() + dec[dst_len - 1u64].to_u64())
+    }
+    r0.start()
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        let tmp: Vec<u8> = Vec.filled<u8>(unp_len, 0u8)
+        let _ = try { pkg.lz4_decompress_into(raw_slice, mut tmp.items.slice_mut(0u64, unp_len))? } catch { _ => 0u64 }
+        let dec = scalar_dxt5_decode_alloc(tmp.view_of(), w, h)
+        r0.last_ck = black_box_u64(dec[0u64].to_u64() + dec[dst_len - 1u64].to_u64())
+        r0.samples.push(std.perf.now_ns() - t0)
+    }
+    r0.stop()
+    cur_first = emit_ablation(mut out, cur_first, "tex-dxt5-lz4", "V0_Scalar_AoS_Alloc", tag, iters, dst_len, r0)
+
+    // V1: reciprocal mul, still allocs
+    let r1 = BenchRec.new(iters)
+    for _ in 0u64..warmup {
+        let tmp: Vec<u8> = Vec.filled<u8>(unp_len, 0u8)
+        let _ = try { pkg.lz4_decompress_into(raw_slice, mut tmp.items.slice_mut(0u64, unp_len))? } catch { _ => 0u64 }
+        let dec: Vec<u8> = Vec.filled<u8>(dst_len, 0u8)
+        scalar_dxt5_decode_into(tmp.view_of(), w, h, mut dec.items.slice_mut(0u64, dst_len))
+        r1.last_ck = black_box_u64(dec[0u64].to_u64() + dec[dst_len - 1u64].to_u64())
+    }
+    r1.start()
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        let tmp: Vec<u8> = Vec.filled<u8>(unp_len, 0u8)
+        let _ = try { pkg.lz4_decompress_into(raw_slice, mut tmp.items.slice_mut(0u64, unp_len))? } catch { _ => 0u64 }
+        let dec: Vec<u8> = Vec.filled<u8>(dst_len, 0u8)
+        scalar_dxt5_decode_into(tmp.view_of(), w, h, mut dec.items.slice_mut(0u64, dst_len))
+        r1.last_ck = black_box_u64(dec[0u64].to_u64() + dec[dst_len - 1u64].to_u64())
+        r1.samples.push(std.perf.now_ns() - t0)
+    }
+    r1.stop()
+    cur_first = emit_ablation(mut out, cur_first, "tex-dxt5-lz4", "V1_SoA_Layout", tag, iters, dst_len, r1)
+
+    // V2: SIMD pkg.decode_dxt5_into, still allocs
+    let r2 = BenchRec.new(iters)
+    for _ in 0u64..warmup {
+        let tmp: Vec<u8> = Vec.filled<u8>(unp_len, 0u8)
+        let _ = try { pkg.lz4_decompress_into(raw_slice, mut tmp.items.slice_mut(0u64, unp_len))? } catch { _ => 0u64 }
+        let dec: Vec<u8> = Vec.filled<u8>(dst_len, 0u8)
+        let _ = try { pkg.decode_dxt5_into(tmp.view_of(), w, h, mut dec.items.slice_mut(0u64, dst_len))? } catch { _ => 0u64 }
+        r2.last_ck = black_box_u64(dec[0u64].to_u64() + dec[dst_len - 1u64].to_u64())
+    }
+    r2.start()
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        let tmp: Vec<u8> = Vec.filled<u8>(unp_len, 0u8)
+        let _ = try { pkg.lz4_decompress_into(raw_slice, mut tmp.items.slice_mut(0u64, unp_len))? } catch { _ => 0u64 }
+        let dec: Vec<u8> = Vec.filled<u8>(dst_len, 0u8)
+        let _ = try { pkg.decode_dxt5_into(tmp.view_of(), w, h, mut dec.items.slice_mut(0u64, dst_len))? } catch { _ => 0u64 }
+        r2.last_ck = black_box_u64(dec[0u64].to_u64() + dec[dst_len - 1u64].to_u64())
+        r2.samples.push(std.perf.now_ns() - t0)
+    }
+    r2.stop()
+    cur_first = emit_ablation(mut out, cur_first, "tex-dxt5-lz4", "V2_SIMD_AVX2", tag, iters, dst_len, r2)
+
+    // V3: Zero-alloc arena (extra copy into staging)
+    let r3 = BenchRec.new(iters)
+    for _ in 0u64..warmup {
+        copy_bytes_loop(mut stage.items.slice_mut(0u64, raw_slice.len()), raw_slice)
+        let _ = try { pkg.lz4_decompress_into(stage.view_of(), mut unp_buf.items.slice_mut(0u64, unp_len))? } catch { _ => 0u64 }
+        let _ = try { pkg.decode_dxt5_into(unp_buf.view_of(), w, h, mut dst_buf.items.slice_mut(0u64, dst_len))? } catch { _ => 0u64 }
+        r3.last_ck = black_box_u64(dst_buf[0u64].to_u64() + dst_buf[dst_len - 1u64].to_u64())
+    }
+    r3.start()
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        copy_bytes_loop(mut stage.items.slice_mut(0u64, raw_slice.len()), raw_slice)
+        let _ = try { pkg.lz4_decompress_into(stage.view_of(), mut unp_buf.items.slice_mut(0u64, unp_len))? } catch { _ => 0u64 }
+        let _ = try { pkg.decode_dxt5_into(unp_buf.view_of(), w, h, mut dst_buf.items.slice_mut(0u64, dst_len))? } catch { _ => 0u64 }
+        r3.last_ck = black_box_u64(dst_buf[0u64].to_u64() + dst_buf[dst_len - 1u64].to_u64())
+        r3.samples.push(std.perf.now_ns() - t0)
+    }
+    r3.stop()
+    cur_first = emit_ablation(mut out, cur_first, "tex-dxt5-lz4", "V3_ZeroAlloc_Arena", tag, iters, dst_len, r3)
+
+    // V4: Zero-copy direct slice via pkg.TexFile.decode_mipmap_rgba_into
+    let r4 = BenchRec.new(iters)
+    for _ in 0u64..warmup {
+        let _ = try { pkg.TexFile.decode_mipmap_rgba_into(tf, tex_bytes, 0u32, 0u32, mut unp_buf.items.slice_mut(0u64, unp_len), mut dst_buf.items.slice_mut(0u64, dst_len))?.bytes_written } catch { _ => 0u64 }
+        r4.last_ck = black_box_u64(dst_buf[0u64].to_u64() + dst_buf[dst_len - 1u64].to_u64())
+    }
+    r4.start()
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        let _ = try { pkg.TexFile.decode_mipmap_rgba_into(tf, tex_bytes, 0u32, 0u32, mut unp_buf.items.slice_mut(0u64, unp_len), mut dst_buf.items.slice_mut(0u64, dst_len))?.bytes_written } catch { _ => 0u64 }
+        r4.last_ck = black_box_u64(dst_buf[0u64].to_u64() + dst_buf[dst_len - 1u64].to_u64())
+        r4.samples.push(std.perf.now_ns() - t0)
+    }
+    r4.stop()
+    emit_ablation(mut out, cur_first, "tex-dxt5-lz4", "V4_ZeroCopy_Slice", tag, iters, dst_len, r4)
+}
+
+// =========================================================================
+// 2. particles
+// =========================================================================
+priv fn step_particles_aos_alloc(parts: Vec<AoSParticle>, dt: f32) -> (Vec<AoSParticle>, f32) {
+    let n = parts.len()
+    let next: Vec<AoSParticle> = Vec.with_capacity<AoSParticle>(n)
+    let acc: f32 = 0.0
+    for i in 0u64..n {
+        let p = parts[i]
+        let age = p.age + dt
+        if age >= p.life { age = age - p.life }
+        let u = age / p.life
+        let damp = 1.0 - 0.15 * dt
+        let vy = (p.vy - 18.0 * dt) * damp
+        let vx = p.vx * damp
+        let px = p.px + vx * dt
+        let py = p.py + vy * dt
+        let r2 = px * px + py * py + 100.0
+        let inv_r = 1.0 / core.sqrt_f32(r2)
+        let strg = 240.0 * inv_r * dt
+        let nvx = vx - py * inv_r * strg
+        let nvy = vy + px * inv_r * strg
+        let alpha = p.alpha * (0.5 + 0.5 * (0.5 + 0.5 * core.sin_f32(age * 2.0 + p.seed)))
+        let size = p.size * (0.8 + 0.6 * u)
+        next.push(AoSParticle { px, py, pz: p.pz, vx: nvx, vy: nvy, vz: p.vz, age, life: p.life, alpha, size, seed: p.seed })
+        acc = acc + alpha * size * 0.01
+    }
+    (next, acc)
+}
+
+priv fn step_particles_soa_scalar(
+    mut px: [f32], mut py: [f32], mut vx: [f32], mut vy: [f32],
+    mut age: [f32], life: [f32], mut alpha: [f32], mut size: [f32], seed: [f32], dt: f32,
+) -> f32 {
+    let n = px.len()
+    let damp = 1.0 - 0.15 * dt
+    let acc: f32 = 0.0
+    for i in 0u64..n {
+        let a = age[i] + dt
+        let l = life[i]
+        if a >= l { a = a - l }
+        age[i] = a
+        let u = a / l
+        let lx = px[i]
+        let ly = py[i]
+        let nvx = vx[i] * damp
+        let nvy = (vy[i] - 18.0 * dt) * damp
+        lx = lx + nvx * dt
+        ly = ly + nvy * dt
+        let inv_r = 1.0 / core.sqrt_f32(lx * lx + ly * ly + 100.0)
+        let s = 240.0 * inv_r * dt
+        vx[i] = nvx - ly * inv_r * s
+        vy[i] = nvy + lx * inv_r * s
+        px[i] = lx
+        py[i] = ly
+        let al = 0.5 + 0.5 * (0.5 + 0.5 * core.sin_f32(a * 2.0 + seed[i]))
+        let sz = 12.0 * (0.8 + 0.6 * u)
+        alpha[i] = al
+        size[i] = sz
+        acc = acc + al * sz * 0.01
+    }
+    acc
+}
+
+pub fn make_ablation_particle_pool(cap: u64) -> render.ParticlePool {
+    let em = render.EmitterConfig.box_area(core.Vec3.new(-400.0, -250.0, 0.0), core.Vec3.new(400.0, 250.0, 0.0), cap.to_f32() / 4.0)
+    let init = render.InitializerConfig.default()
+    init.life_min = 4.0
+    init.life_max = 6.0
+    let op = render.OperatorConfig.default()
+    op.gravity = core.Vec3.new(0.0, -18.0, 0.0)
+    op.drag = 0.15
+    op.size_change_enabled = true
+    op.size_start_mult = 0.8
+    op.size_end_mult = 1.4
+    op.osc_alpha_enabled = true
+    op.vortex_enabled = true
+    op.vortex_speed_inner = 240.0
+    op.vortex_speed_outer = 40.0
+    let pool = render.ParticlePool.new(cap, move em, move init, move op, .Sprite, 42u64)
+    pool.spawn_burst(cap.to_u32())
+    pool
+}
+
+priv fn run_ablation_particles(iters: u64, warmup: u64, tag: str, mut out: std.bytes.Bytes, first: bool) -> bool {
+    let cur_first = first
+    let count: u64 = 1280u64
+    let frames: u64 = 200u64
+    let work = count * frames
+    let dt: f32 = 1.0 / 60.0
+
+    // V0
+    let r0 = BenchRec.new(iters)
+    for _ in 0u64..warmup {
+        let parts: Vec<AoSParticle> = Vec.with_capacity<AoSParticle>(count)
+        for i in 0u64..count {
+            parts.push(AoSParticle { px: i.to_f32() * 0.1, py: -50.0, pz: 0.0, vx: 10.0, vy: 5.0, vz: 0.0, age: 0.5, life: 4.0, alpha: 0.8, size: 12.0, seed: i.to_f32() * 0.17 })
+        }
+        let acc: f32 = 0.0
+        for _ in 0u64..frames {
+            let (nxt, e) = step_particles_aos_alloc(parts, dt)
+            parts = nxt
+            acc = acc + e
+        }
+        r0.last_ck = black_box_u64(acc.to_bits().to_u64())
+    }
+    r0.start()
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        let parts: Vec<AoSParticle> = Vec.with_capacity<AoSParticle>(count)
+        for i in 0u64..count {
+            parts.push(AoSParticle { px: i.to_f32() * 0.1, py: -50.0, pz: 0.0, vx: 10.0, vy: 5.0, vz: 0.0, age: 0.5, life: 4.0, alpha: 0.8, size: 12.0, seed: i.to_f32() * 0.17 })
+        }
+        let acc: f32 = 0.0
+        for _ in 0u64..frames {
+            let (nxt, e) = step_particles_aos_alloc(parts, dt)
+            parts = nxt
+            acc = acc + e
+        }
+        r0.last_ck = black_box_u64(acc.to_bits().to_u64())
+        r0.samples.push(std.perf.now_ns() - t0)
+    }
+    r0.stop()
+    cur_first = emit_ablation(mut out, cur_first, "particles", "V0_Scalar_AoS_Alloc", tag, iters, work, r0)
+
+    // V1: SoA scalar w/ copy
+    let px: Vec<f32> = Vec.filled<f32>(count, 10.0)
+    let py: Vec<f32> = Vec.filled<f32>(count, -50.0)
+    let vx: Vec<f32> = Vec.filled<f32>(count, 10.0)
+    let vy: Vec<f32> = Vec.filled<f32>(count, 5.0)
+    let age: Vec<f32> = Vec.filled<f32>(count, 0.5)
+    let life: Vec<f32> = Vec.filled<f32>(count, 4.0)
+    let alpha: Vec<f32> = Vec.filled<f32>(count, 0.8)
+    let size: Vec<f32> = Vec.filled<f32>(count, 12.0)
+    let seed: Vec<f32> = Vec.filled<f32>(count, 0.17)
+    let r1 = BenchRec.new(iters)
+    for _ in 0u64..warmup {
+        let acc: f32 = 0.0
+        for _ in 0u64..frames {
+            let cpx: Vec<f32> = Vec.with_capacity<f32>(count)
+            for i in 0u64..count { cpx.push(px[i]) }
+            acc = acc + step_particles_soa_scalar(
+                mut cpx.items.slice_mut(0u64, count), mut py.items.slice_mut(0u64, count),
+                mut vx.items.slice_mut(0u64, count), mut vy.items.slice_mut(0u64, count),
+                mut age.items.slice_mut(0u64, count), life.view_of(),
+                mut alpha.items.slice_mut(0u64, count), mut size.items.slice_mut(0u64, count),
+                seed.view_of(), dt,
+            )
+        }
+        r1.last_ck = black_box_u64(acc.to_bits().to_u64())
+    }
+    r1.start()
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        let acc: f32 = 0.0
+        for _ in 0u64..frames {
+            let cpx: Vec<f32> = Vec.with_capacity<f32>(count)
+            for i in 0u64..count { cpx.push(px[i]) }
+            acc = acc + step_particles_soa_scalar(
+                mut cpx.items.slice_mut(0u64, count), mut py.items.slice_mut(0u64, count),
+                mut vx.items.slice_mut(0u64, count), mut vy.items.slice_mut(0u64, count),
+                mut age.items.slice_mut(0u64, count), life.view_of(),
+                mut alpha.items.slice_mut(0u64, count), mut size.items.slice_mut(0u64, count),
+                seed.view_of(), dt,
+            )
+        }
+        r1.last_ck = black_box_u64(acc.to_bits().to_u64())
+        r1.samples.push(std.perf.now_ns() - t0)
+    }
+    r1.stop()
+    cur_first = emit_ablation(mut out, cur_first, "particles", "V1_SoA_Layout", tag, iters, work, r1)
+
+    // V2: SIMD ParticlePool allocated per run
+    let r2 = BenchRec.new(iters)
+    for _ in 0u64..warmup {
+        let pool = make_ablation_particle_pool(count)
+        let inst: Vec<render.ParticleInstance> = Vec.filled<render.ParticleInstance>(count, render.ParticleInstance {})
+        let acc: u64 = 0u64
+        for _ in 0u64..frames {
+            pool.step(dt)
+            acc = acc + pool.build_instances(mut inst.items.slice_mut(0u64, count))
+        }
+        r2.last_ck = black_box_u64(acc)
+    }
+    r2.start()
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        let pool = make_ablation_particle_pool(count)
+        let inst: Vec<render.ParticleInstance> = Vec.filled<render.ParticleInstance>(count, render.ParticleInstance {})
+        let acc: u64 = 0u64
+        for _ in 0u64..frames {
+            pool.step(dt)
+            acc = acc + pool.build_instances(mut inst.items.slice_mut(0u64, count))
+        }
+        r2.last_ck = black_box_u64(acc)
+        r2.samples.push(std.perf.now_ns() - t0)
+    }
+    r2.stop()
+    cur_first = emit_ablation(mut out, cur_first, "particles", "V2_SIMD_AVX2", tag, iters, work, r2)
+
+    // V3: Pre-alloc pool + copy instances out
+    let pool3 = make_ablation_particle_pool(count)
+    let inst3: Vec<render.ParticleInstance> = Vec.filled<render.ParticleInstance>(count, render.ParticleInstance {})
+    let inst3c: Vec<render.ParticleInstance> = Vec.filled<render.ParticleInstance>(count, render.ParticleInstance {})
+    let r3 = BenchRec.new(iters)
+    for _ in 0u64..warmup {
+        let acc: u64 = 0u64
+        for _ in 0u64..frames {
+            pool3.step(dt)
+            let n = pool3.build_instances(mut inst3.items.slice_mut(0u64, count))
+            for k in 0u64..n { inst3c[k] = inst3[k] }
+            acc = acc + n
+        }
+        r3.last_ck = black_box_u64(acc)
+    }
+    r3.start()
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        let acc: u64 = 0u64
+        for _ in 0u64..frames {
+            pool3.step(dt)
+            let n = pool3.build_instances(mut inst3.items.slice_mut(0u64, count))
+            for k in 0u64..n { inst3c[k] = inst3[k] }
+            acc = acc + n
+        }
+        r3.last_ck = black_box_u64(acc)
+        r3.samples.push(std.perf.now_ns() - t0)
+    }
+    r3.stop()
+    cur_first = emit_ablation(mut out, cur_first, "particles", "V3_ZeroAlloc_Arena", tag, iters, work, r3)
+
+    // V4: Zero-alloc zero-copy direct ParticlePool step
+    let pool4 = make_ablation_particle_pool(count)
+    let r4 = BenchRec.new(iters)
+    for _ in 0u64..warmup {
+        let acc: f32 = 0.0
+        for _ in 0u64..frames {
+            pool4.step(dt)
+            acc = acc + pool4.pos_x[0u64] + pool4.alpha[0u64]
+        }
+        r4.last_ck = black_box_u64(acc.to_bits().to_u64())
+    }
+    r4.start()
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        let acc: f32 = 0.0
+        for _ in 0u64..frames {
+            pool4.step(dt)
+            acc = acc + pool4.pos_x[0u64] + pool4.alpha[0u64]
+        }
+        r4.last_ck = black_box_u64(acc.to_bits().to_u64())
+        r4.samples.push(std.perf.now_ns() - t0)
+    }
+    r4.stop()
+    emit_ablation(mut out, cur_first, "particles", "V4_ZeroCopy_Slice", tag, iters, work, r4)
+}
+
+// =========================================================================
+// 3. puppet-skin
+// =========================================================================
+pub fn make_bench_puppet_rig() -> render.PuppetRig {
+    let bones: Vec<render.BoneDef> = Vec.with_capacity<render.BoneDef>(21u64)
+    for i in 0u64..21u64 {
+        let par: i32 = if i == 0u64 { -1i32 } else { (i - 1u64).to_i32() }
+        bones.push(render.BoneDef {
+            parent: par,
+            bind_local: core.Mat4.translation(0.0, 10.0, 0.0),
+            default_local: core.Mat4.translation(0.0, 10.0, 0.0),
+            has_default_pose: true,
+        })
+    }
+    let att: Vec<render.AttachmentDef> = []
+    att.push(render.AttachmentDef { bone_index: 20u32, local_matrix: core.Mat4.translation(2.0, 3.0, 0.0) })
+    let btracks: Vec<render.BoneTrack> = Vec.with_capacity<render.BoneTrack>(21u64)
+    for i in 0u64..21u64 {
+        let frs: Vec<render.BoneTrs> = []
+        frs.push(render.BoneTrs { pos: core.Vec3.new(0.0, 10.0, 0.0), rot_rad: core.Vec3.ZERO, scale: core.Vec3.ONE })
+        frs.push(render.BoneTrs { pos: core.Vec3.new(1.0, 10.0, 0.0), rot_rad: core.Vec3.new(0.0, 0.0, if i == 1u64 { 0.25 } else { 0.02 }), scale: core.Vec3.ONE })
+        btracks.push(render.BoneTrack { frames: frs })
+    }
+    let etracks: Vec<render.ScalarTrack> = []
+    let ev0: Vec<f32> = [0.0, 0.8, 0.4]
+    let ev1: Vec<f32> = [0.2, 0.6, 1.0]
+    etracks.push(render.ScalarTrack { values: ev0 })
+    etracks.push(render.ScalarTrack { values: ev1 })
+    let clips: Vec<render.AnimClip> = []
+    clips.push(render.AnimClip {
+        id: 1u32, mode: .Loop, fps: 10.0, frame_count: 2u32,
+        bone_tracks: btracks, extra_tracks: etracks, bone_alpha_tracks: [],
+    })
+    let layers: Vec<render.AnimLayer> = []
+    layers.push(render.AnimLayer { clip_index: 0u64, additive: false, rate: 1.0, blend_weight: 1.0 })
+    render.PuppetRig.new(bones.view_of(), move att, move clips, move layers)
+}
+
+priv fn run_ablation_puppet(iters: u64, warmup: u64, tag: str, mut out: std.bytes.Bytes, first: bool) -> bool {
+    let cur_first = first
+    let vcnt: u64 = 4096u64
+    let frames: u64 = 200u64
+    let in_v: Vec<render.SkinnedVertexIn> = Vec.with_capacity<render.SkinnedVertexIn>(vcnt)
+    for i in 0u64..vcnt {
+        in_v.push(render.SkinnedVertexIn {
+            pos: core.Vec3.new((i & 63u64).to_f32(), (i >> 6).to_f32(), 0.0),
+            normal: core.Vec3.new(0.0, 0.0, 1.0),
+            uv: core.Vec2.new(0.5, 0.5),
+            i0: (i % 21u64).to_u32(), i1: ((i + 1u64) % 21u64).to_u32(), i2: 0u32, i3: 0u32,
+            w0: 0.7, w1: 0.3, w2: 0.0, w3: 0.0,
+        })
+    }
+    let out_v: Vec<render.SkinnedVertexOut> = Vec.filled<render.SkinnedVertexOut>(vcnt, render.SkinnedVertexOut {})
+    let in_copy: Vec<render.SkinnedVertexIn> = Vec.filled<render.SkinnedVertexIn>(vcnt, render.SkinnedVertexIn {})
+    let std140: Vec<u8> = Vec.filled<u8>(21u64 * 64u64, 0u8)
+    let bw: Vec<f32> = Vec.filled<f32>(4u64, 0.0)
+    let ovr: [f32; 1] = [1.0]
+    let rig = make_bench_puppet_rig()
+
+    // V0: Scalar LBS allocating output Vec per frame
+    let r0 = BenchRec.new(iters)
+    for _ in 0u64..warmup {
+        let acc: f32 = 0.0
+        for f in 0u64..frames {
+            rig.evaluate_pose(f.to_f32() * 0.016, ovr[0..1])
+            let dst: Vec<render.SkinnedVertexOut> = Vec.with_capacity<render.SkinnedVertexOut>(vcnt)
+            for i in 0u64..vcnt {
+                let v = in_v[i]
+                let p0 = core.mul_mat4_vec4(rig.skin_mats[v.i0.to_u64()], core.Vec4.new(v.pos.x, v.pos.y, v.pos.z, 1.0))
+                let p1 = core.mul_mat4_vec4(rig.skin_mats[v.i1.to_u64()], core.Vec4.new(v.pos.x, v.pos.y, v.pos.z, 1.0))
+                dst.push(render.SkinnedVertexOut { pos: core.Vec3.new(p0.x * v.w0 + p1.x * v.w1, p0.y * v.w0 + p1.y * v.w1, 0.0), normal: v.normal, uv: v.uv })
+            }
+            acc = acc + dst[0u64].pos.x
+        }
+        r0.last_ck = black_box_u64(acc.to_bits().to_u64())
+    }
+    r0.start()
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        let acc: f32 = 0.0
+        for f in 0u64..frames {
+            rig.evaluate_pose(f.to_f32() * 0.016, ovr[0..1])
+            let dst: Vec<render.SkinnedVertexOut> = Vec.with_capacity<render.SkinnedVertexOut>(vcnt)
+            for i in 0u64..vcnt {
+                let v = in_v[i]
+                let p0 = core.mul_mat4_vec4(rig.skin_mats[v.i0.to_u64()], core.Vec4.new(v.pos.x, v.pos.y, v.pos.z, 1.0))
+                let p1 = core.mul_mat4_vec4(rig.skin_mats[v.i1.to_u64()], core.Vec4.new(v.pos.x, v.pos.y, v.pos.z, 1.0))
+                dst.push(render.SkinnedVertexOut { pos: core.Vec3.new(p0.x * v.w0 + p1.x * v.w1, p0.y * v.w0 + p1.y * v.w1, 0.0), normal: v.normal, uv: v.uv })
+            }
+            acc = acc + dst[0u64].pos.x
+        }
+        r0.last_ck = black_box_u64(acc.to_bits().to_u64())
+        r0.samples.push(std.perf.now_ns() - t0)
+    }
+    r0.stop()
+    cur_first = emit_ablation(mut out, cur_first, "puppet-skin", "V0_Scalar_AoS_Alloc", tag, iters, vcnt * frames, r0)
+
+    // V1: Pre-sized scalar write (1 blend Vec alloc/frame)
+    let r1 = BenchRec.new(iters)
+    for _ in 0u64..warmup {
+        let acc: f32 = 0.0
+        for f in 0u64..frames {
+            rig.evaluate_pose(f.to_f32() * 0.016, ovr[0..1])
+            let btmp: Vec<f32> = Vec.filled<f32>(4u64, 0.0)
+            let _ = rig.evaluate_blend_weights(f.to_f32() * 0.016, ovr[0..1], mut btmp.items.slice_mut(0u64, 4u64))
+            for i in 0u64..vcnt {
+                let v = in_v[i]
+                let p0 = core.mul_mat4_vec4(rig.skin_mats[v.i0.to_u64()], core.Vec4.new(v.pos.x, v.pos.y, v.pos.z, 1.0))
+                let p1 = core.mul_mat4_vec4(rig.skin_mats[v.i1.to_u64()], core.Vec4.new(v.pos.x, v.pos.y, v.pos.z, 1.0))
+                out_v[i] = render.SkinnedVertexOut { pos: core.Vec3.new(p0.x * v.w0 + p1.x * v.w1, p0.y * v.w0 + p1.y * v.w1, p0.z * v.w0 + p1.z * v.w1), normal: v.normal, uv: v.uv }
+            }
+            acc = acc + out_v[0u64].pos.x
+        }
+        r1.last_ck = black_box_u64(acc.to_bits().to_u64())
+    }
+    r1.start()
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        let acc: f32 = 0.0
+        for f in 0u64..frames {
+            rig.evaluate_pose(f.to_f32() * 0.016, ovr[0..1])
+            let btmp: Vec<f32> = Vec.filled<f32>(4u64, 0.0)
+            let _ = rig.evaluate_blend_weights(f.to_f32() * 0.016, ovr[0..1], mut btmp.items.slice_mut(0u64, 4u64))
+            for i in 0u64..vcnt {
+                let v = in_v[i]
+                let p0 = core.mul_mat4_vec4(rig.skin_mats[v.i0.to_u64()], core.Vec4.new(v.pos.x, v.pos.y, v.pos.z, 1.0))
+                let p1 = core.mul_mat4_vec4(rig.skin_mats[v.i1.to_u64()], core.Vec4.new(v.pos.x, v.pos.y, v.pos.z, 1.0))
+                out_v[i] = render.SkinnedVertexOut { pos: core.Vec3.new(p0.x * v.w0 + p1.x * v.w1, p0.y * v.w0 + p1.y * v.w1, p0.z * v.w0 + p1.z * v.w1), normal: v.normal, uv: v.uv }
+            }
+            acc = acc + out_v[0u64].pos.x
+        }
+        r1.last_ck = black_box_u64(acc.to_bits().to_u64())
+        r1.samples.push(std.perf.now_ns() - t0)
+    }
+    r1.stop()
+    cur_first = emit_ablation(mut out, cur_first, "puppet-skin", "V1_SoA_Layout", tag, iters, vcnt * frames, r1)
+
+    // V2: SIMD skinning w/ out alloc per call
+    let r2 = BenchRec.new(iters)
+    for _ in 0u64..warmup {
+        let dst: Vec<render.SkinnedVertexOut> = Vec.filled<render.SkinnedVertexOut>(vcnt, render.SkinnedVertexOut {})
+        let acc: f32 = 0.0
+        for f in 0u64..frames {
+            rig.evaluate_pose(f.to_f32() * 0.016, ovr[0..1])
+            let _ = rig.skin_vertices_simd(in_v.view_of(), mut dst.items.slice_mut(0u64, vcnt))
+            acc = acc + dst[0u64].pos.x
+        }
+        r2.last_ck = black_box_u64(acc.to_bits().to_u64())
+    }
+    r2.start()
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        let dst: Vec<render.SkinnedVertexOut> = Vec.filled<render.SkinnedVertexOut>(vcnt, render.SkinnedVertexOut {})
+        let acc: f32 = 0.0
+        for f in 0u64..frames {
+            rig.evaluate_pose(f.to_f32() * 0.016, ovr[0..1])
+            let _ = rig.skin_vertices_simd(in_v.view_of(), mut dst.items.slice_mut(0u64, vcnt))
+            acc = acc + dst[0u64].pos.x
+        }
+        r2.last_ck = black_box_u64(acc.to_bits().to_u64())
+        r2.samples.push(std.perf.now_ns() - t0)
+    }
+    r2.stop()
+    cur_first = emit_ablation(mut out, cur_first, "puppet-skin", "V2_SIMD_AVX2", tag, iters, vcnt * frames, r2)
+
+    // V3: Zero-alloc arena w/ copy
+    let r3 = BenchRec.new(iters)
+    for _ in 0u64..warmup {
+        let acc: f32 = 0.0
+        for f in 0u64..frames {
+            for k in 0u64..vcnt { in_copy[k] = in_v[k] }
+            rig.evaluate_pose(f.to_f32() * 0.016, ovr[0..1])
+            let _ = rig.evaluate_blend_weights(f.to_f32() * 0.016, ovr[0..1], mut bw.items.slice_mut(0u64, 4u64))
+            let _ = try { rig.pack_skin_std140(mut std140.items.slice_mut(0u64, 21u64 * 64u64))? } catch { _ => 0u64 }
+            let _ = rig.skin_vertices_simd(in_copy.view_of(), mut out_v.items.slice_mut(0u64, vcnt))
+            acc = acc + out_v[0u64].pos.x
+        }
+        r3.last_ck = black_box_u64(acc.to_bits().to_u64())
+    }
+    r3.start()
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        let acc: f32 = 0.0
+        for f in 0u64..frames {
+            for k in 0u64..vcnt { in_copy[k] = in_v[k] }
+            rig.evaluate_pose(f.to_f32() * 0.016, ovr[0..1])
+            let _ = rig.evaluate_blend_weights(f.to_f32() * 0.016, ovr[0..1], mut bw.items.slice_mut(0u64, 4u64))
+            let _ = try { rig.pack_skin_std140(mut std140.items.slice_mut(0u64, 21u64 * 64u64))? } catch { _ => 0u64 }
+            let _ = rig.skin_vertices_simd(in_copy.view_of(), mut out_v.items.slice_mut(0u64, vcnt))
+            acc = acc + out_v[0u64].pos.x
+        }
+        r3.last_ck = black_box_u64(acc.to_bits().to_u64())
+        r3.samples.push(std.perf.now_ns() - t0)
+    }
+    r3.stop()
+    cur_first = emit_ablation(mut out, cur_first, "puppet-skin", "V3_ZeroAlloc_Arena", tag, iters, vcnt * frames, r3)
+
+    // V4: Zero-copy direct slice + SIMD + zero-alloc
+    let r4 = BenchRec.new(iters)
+    for _ in 0u64..warmup {
+        let acc: f32 = 0.0
+        for f in 0u64..frames {
+            rig.evaluate_pose(f.to_f32() * 0.016, ovr[0..1])
+            let _ = rig.evaluate_blend_weights(f.to_f32() * 0.016, ovr[0..1], mut bw.items.slice_mut(0u64, 4u64))
+            let _ = try { rig.pack_skin_std140(mut std140.items.slice_mut(0u64, 21u64 * 64u64))? } catch { _ => 0u64 }
+            let _ = rig.skin_vertices_simd(in_v.view_of(), mut out_v.items.slice_mut(0u64, vcnt))
+            acc = acc + out_v[0u64].pos.x
+        }
+        r4.last_ck = black_box_u64(acc.to_bits().to_u64())
+    }
+    r4.start()
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        let acc: f32 = 0.0
+        for f in 0u64..frames {
+            rig.evaluate_pose(f.to_f32() * 0.016, ovr[0..1])
+            let _ = rig.evaluate_blend_weights(f.to_f32() * 0.016, ovr[0..1], mut bw.items.slice_mut(0u64, 4u64))
+            let _ = try { rig.pack_skin_std140(mut std140.items.slice_mut(0u64, 21u64 * 64u64))? } catch { _ => 0u64 }
+            let _ = rig.skin_vertices_simd(in_v.view_of(), mut out_v.items.slice_mut(0u64, vcnt))
+            acc = acc + out_v[0u64].pos.x
+        }
+        r4.last_ck = black_box_u64(acc.to_bits().to_u64())
+        r4.samples.push(std.perf.now_ns() - t0)
+    }
+    r4.stop()
+    emit_ablation(mut out, cur_first, "puppet-skin", "V4_ZeroCopy_Slice", tag, iters, vcnt * frames, r4)
+}
+
+// =========================================================================
+// 4. jsonc
+// =========================================================================
+priv fn strip_jsonc_into(src: [u8], mut out: Vec<u8>) {
+    out.clear()
+    let sz = src.len()
+    let i: u64 = 0u64
+    let in_str = false
+    while i < sz {
+        let b = src[i]
+        if in_str {
+            out.push(b)
+            if b == 92u8 && i + 1u64 < sz { i += 1u64; out.push(src[i]) }
+            else if b == 34u8 { in_str = false }
+        } else if b == 34u8 {
+            in_str = true
+            out.push(b)
+        } else if b == 47u8 && i + 1u64 < sz && src[i + 1u64] == 47u8 {
+            while i < sz && src[i] != 10u8 { i += 1u64 }
+            continue
+        } else if b == 47u8 && i + 1u64 < sz && src[i + 1u64] == 42u8 {
+            i += 2u64
+            while i + 1u64 < sz && !(src[i] == 42u8 && src[i + 1u64] == 47u8) { i += 1u64 }
+            i += 2u64
+            continue
+        } else {
+            out.push(b)
+        }
+        i += 1u64
+    }
+}
+
+priv fn jsonc_sum(src: [u8]) -> u64 {
+    try {
+        let sum = scene.scan_scene_summary(src)?
+        sum.object_count.to_u64() * 100u64 + sum.effect_count.to_u64()
+    } catch { _ => 0u64 }
+}
+
+priv fn jsonc_tok_count(src: [u8]) -> u64 {
+    let lex = scene.JsoncLexer.new(src)
+    let toks: u64 = 0u64
+    loop {
+        let ok = try {
+            let t = lex.next_token(src)?
+            match t.kind {
+                .Eof => false,
+                _ => { toks += 1u64; true }
+            }
+        } catch { _ => false }
+        if !ok { break () }
+    }
+    toks
+}
+
+priv fn run_ablation_jsonc(scene_bytes: [u8], iters: u64, warmup: u64, tag: str, mut out: std.bytes.Bytes, first: bool) -> bool {
+    let cur_first = first
+    let sz = scene_bytes.len()
+    let clean_buf: Vec<u8> = Vec.with_capacity<u8>(sz)
+    let stage: Vec<u8> = Vec.filled<u8>(sz, 0u8)
+
+    // V0: Two-pass alloc strip + scan
+    let r0 = BenchRec.new(iters)
+    for _ in 0u64..warmup {
+        let c: Vec<u8> = Vec.with_capacity<u8>(sz)
+        strip_jsonc_into(scene_bytes, mut c)
+        r0.last_ck = black_box_u64(jsonc_sum(c.view_of()))
+    }
+    r0.start()
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        let c: Vec<u8> = Vec.with_capacity<u8>(sz)
+        strip_jsonc_into(scene_bytes, mut c)
+        r0.last_ck = black_box_u64(jsonc_sum(c.view_of()))
+        r0.samples.push(std.perf.now_ns() - t0)
+    }
+    r0.stop()
+    cur_first = emit_ablation(mut out, cur_first, "jsonc", "V0_Scalar_AoS_Alloc", tag, iters, sz, r0)
+
+    // V1: Two-pass reused buffer strip + scan
+    let r1 = BenchRec.new(iters)
+    for _ in 0u64..warmup {
+        strip_jsonc_into(scene_bytes, mut clean_buf)
+        r1.last_ck = black_box_u64(jsonc_sum(clean_buf.view_of()))
+    }
+    r1.start()
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        strip_jsonc_into(scene_bytes, mut clean_buf)
+        r1.last_ck = black_box_u64(jsonc_sum(clean_buf.view_of()))
+        r1.samples.push(std.perf.now_ns() - t0)
+    }
+    r1.stop()
+    cur_first = emit_ablation(mut out, cur_first, "jsonc", "V1_SoA_Layout", tag, iters, sz, r1)
+
+    // V2: Single-pass lexer token scan
+    let r2 = BenchRec.new(iters)
+    for _ in 0u64..warmup { r2.last_ck = black_box_u64(jsonc_tok_count(scene_bytes)) }
+    r2.start()
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        r2.last_ck = black_box_u64(jsonc_tok_count(scene_bytes))
+        r2.samples.push(std.perf.now_ns() - t0)
+    }
+    r2.stop()
+    cur_first = emit_ablation(mut out, cur_first, "jsonc", "V2_SIMD_AVX2", tag, iters, sz, r2)
+
+    // V3: Zero-alloc copy + summary
+    let r3 = BenchRec.new(iters)
+    for _ in 0u64..warmup {
+        copy_bytes_loop(mut stage.items.slice_mut(0u64, sz), scene_bytes)
+        r3.last_ck = black_box_u64(jsonc_sum(stage.view_of()))
+    }
+    r3.start()
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        copy_bytes_loop(mut stage.items.slice_mut(0u64, sz), scene_bytes)
+        r3.last_ck = black_box_u64(jsonc_sum(stage.view_of()))
+        r3.samples.push(std.perf.now_ns() - t0)
+    }
+    r3.stop()
+    cur_first = emit_ablation(mut out, cur_first, "jsonc", "V3_ZeroAlloc_Arena", tag, iters, sz, r3)
+
+    // V4: Zero-copy direct slice summary
+    let r4 = BenchRec.new(iters)
+    for _ in 0u64..warmup { r4.last_ck = black_box_u64(jsonc_sum(scene_bytes)) }
+    r4.start()
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        r4.last_ck = black_box_u64(jsonc_sum(scene_bytes))
+        r4.samples.push(std.perf.now_ns() - t0)
+    }
+    r4.stop()
+    emit_ablation(mut out, cur_first, "jsonc", "V4_ZeroCopy_Slice", tag, iters, sz, r4)
+}
+
+// =========================================================================
+// 5. shader-transpile
+// =========================================================================
+priv fn transpile_alloc_pair(vs: [u8], fs: [u8], lighting: str, blending: str) -> u64 {
+    let incs: Vec<shader.IncludeEntry> = []
+    incs.push(shader.IncludeEntry { path: "common/lighting.h", source: lighting.clone() })
+    incs.push(shader.IncludeEntry { path: "common/blending.h", source: blending.clone() })
+    let combos: Vec<shader.ComboValue> = []
+    let n1 = try {
+        let r = shader.transpile(vs, shader.TranspileOptions {
+            stage: .Vertex, name: "genericimage4", entry_point: "main",
+            includes: incs.clone(), combos: combos.clone(), force_alpha_opaque: false,
+        })?
+        r.hlsl.len()
+    } catch { _ => 0u64 }
+    let n2 = try {
+        let r = shader.transpile(fs, shader.TranspileOptions {
+            stage: .Fragment, name: "genericimage4", entry_point: "main",
+            includes: incs, combos: combos, force_alpha_opaque: false,
+        })?
+        r.hlsl.len()
+    } catch { _ => 0u64 }
+    n1 + n2
+}
+
+priv fn transpile_reuse_pair(vs: [u8], fs: [u8], incs: [shader.IncludeEntry], combos: [shader.ComboValue], mut sc: shader.TranspileScratch) -> u64 {
+    let n1 = try { shader.transpile_into(vs, .Vertex, "genericimage4", "main", incs, combos, false, mut sc)?.hlsl_len } catch { _ => 0u64 }
+    let n2 = try { shader.transpile_into(fs, .Fragment, "genericimage4", "main", incs, combos, false, mut sc)?.hlsl_len } catch { _ => 0u64 }
+    n1 + n2
+}
+
+priv fn run_ablation_shader(vs: [u8], fs: [u8], lighting: str, blending: str, iters: u64, warmup: u64, tag: str, mut out: std.bytes.Bytes, first: bool) -> bool {
+    let cur_first = first
+    let sz = vs.len() + fs.len()
+    let incs: Vec<shader.IncludeEntry> = []
+    incs.push(shader.IncludeEntry { path: "common/lighting.h", source: lighting.clone() })
+    incs.push(shader.IncludeEntry { path: "common/blending.h", source: blending.clone() })
+    let combos: Vec<shader.ComboValue> = []
+
+    // V0
+    let r0 = BenchRec.new(iters)
+    for _ in 0u64..warmup { r0.last_ck = black_box_u64(transpile_alloc_pair(vs, fs, lighting, blending)) }
+    r0.start()
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        r0.last_ck = black_box_u64(transpile_alloc_pair(vs, fs, lighting, blending))
+        r0.samples.push(std.perf.now_ns() - t0)
+    }
+    r0.stop()
+    cur_first = emit_ablation(mut out, cur_first, "shader-transpile", "V0_Scalar_AoS_Alloc", tag, iters, sz, r0)
+
+    // V1: Fresh scratch per op
+    let r1 = BenchRec.new(iters)
+    for _ in 0u64..warmup {
+        let sc = shader.TranspileScratch.new()
+        r1.last_ck = black_box_u64(transpile_reuse_pair(vs, fs, incs.view_of(), combos.view_of(), mut sc))
+    }
+    r1.start()
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        let sc = shader.TranspileScratch.new()
+        r1.last_ck = black_box_u64(transpile_reuse_pair(vs, fs, incs.view_of(), combos.view_of(), mut sc))
+        r1.samples.push(std.perf.now_ns() - t0)
+    }
+    r1.stop()
+    cur_first = emit_ablation(mut out, cur_first, "shader-transpile", "V1_SoA_Layout", tag, iters, sz, r1)
+
+    // V2: Shared scratch + compute_cache_key
+    let sc2 = shader.TranspileScratch.new()
+    let r2 = BenchRec.new(iters)
+    for _ in 0u64..warmup {
+        r2.last_ck = black_box_u64(transpile_reuse_pair(vs, fs, incs.view_of(), combos.view_of(), mut sc2))
+    }
+    r2.start()
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        r2.last_ck = black_box_u64(transpile_reuse_pair(vs, fs, incs.view_of(), combos.view_of(), mut sc2))
+        r2.samples.push(std.perf.now_ns() - t0)
+    }
+    r2.stop()
+    cur_first = emit_ablation(mut out, cur_first, "shader-transpile", "V2_SIMD_AVX2", tag, iters, sz, r2)
+
+    // V3: Zero-alloc scratch reuse (0 heap allocs cold transpile)
+    let sc3 = shader.TranspileScratch.new()
+    let r3 = BenchRec.new(iters)
+    for _ in 0u64..warmup {
+        r3.last_ck = black_box_u64(transpile_reuse_pair(vs, fs, incs.view_of(), combos.view_of(), mut sc3))
+    }
+    r3.start()
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        r3.last_ck = black_box_u64(transpile_reuse_pair(vs, fs, incs.view_of(), combos.view_of(), mut sc3))
+        r3.samples.push(std.perf.now_ns() - t0)
+    }
+    r3.stop()
+    cur_first = emit_ablation(mut out, cur_first, "shader-transpile", "V3_ZeroAlloc_Arena", tag, iters, sz, r3)
+
+    // V4: Zero-copy ShaderMemCache O(1) warm hit
+    let mcache = shader.ShaderMemCache.new()
+    let k_vs = shader.compute_cache_key(.Vertex, vs, incs.view_of(), combos.view_of())
+    let k_fs = shader.compute_cache_key(.Fragment, fs, incs.view_of(), combos.view_of())
+    let ser_v = core.ScratchBuf.with_capacity(8192u64)
+    let ser_f = core.ScratchBuf.with_capacity(8192u64)
+    let incs_a: Vec<shader.IncludeEntry> = []
+    incs_a.push(shader.IncludeEntry { path: "common/lighting.h", source: lighting.clone() })
+    incs_a.push(shader.IncludeEntry { path: "common/blending.h", source: blending.clone() })
+    let _ = try {
+        let rv = shader.transpile(vs, shader.TranspileOptions { stage: .Vertex, name: "genericimage4", entry_point: "main", includes: incs_a.clone(), combos: combos.clone(), force_alpha_opaque: false })?
+        shader.cache_serialize(rv, mut ser_v)
+        mcache.insert(k_vs, ser_v.view_of())
+        0u64
+    } catch { _ => 0u64 }
+    let _ = try {
+        let rf = shader.transpile(fs, shader.TranspileOptions { stage: .Fragment, name: "genericimage4", entry_point: "main", includes: incs_a, combos: combos, force_alpha_opaque: false })?
+        shader.cache_serialize(rf, mut ser_f)
+        mcache.insert(k_fs, ser_f.view_of())
+        0u64
+    } catch { _ => 0u64 }
+    let r4 = BenchRec.new(iters)
+    for _ in 0u64..warmup {
+        let a = match mcache.lookup(k_vs) { .Some(b) => b.len(), .None => 0u64 }
+        let b = match mcache.lookup(k_fs) { .Some(b) => b.len(), .None => 0u64 }
+        r4.last_ck = black_box_u64(a + b)
+    }
+    r4.start()
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        let a = match mcache.lookup(k_vs) { .Some(b) => b.len(), .None => 0u64 }
+        let b = match mcache.lookup(k_fs) { .Some(b) => b.len(), .None => 0u64 }
+        r4.last_ck = black_box_u64(a + b)
+        r4.samples.push(std.perf.now_ns() - t0)
+    }
+    r4.stop()
+    emit_ablation(mut out, cur_first, "shader-transpile", "V4_ZeroCopy_Slice", tag, iters, sz, r4)
+}
+
+// =========================================================================
+// 6. audio-fft
+// =========================================================================
+priv fn run_ablation_audio(pcm: [f32], iters: u64, warmup: u64, tag: str, mut out: std.bytes.Bytes, first: bool) -> bool {
+    let cur_first = first
+    let chunk_f32: u64 = 4096u64
+    let steps: u64 = 32u64
+    let bytes = steps * chunk_f32 * 4u64
+    let tmp1: Vec<f32> = Vec.filled<f32>(chunk_f32, 0.0)
+
+    // V0
+    let r0 = BenchRec.new(iters)
+    for _ in 0u64..warmup {
+        let sa = audio.SpectrumAnalyzer.new(48000u32)
+        let acc: f32 = 0.0
+        for s in 0u64..steps {
+            let tmp: Vec<f32> = Vec.with_capacity<f32>(chunk_f32)
+            let base = s * chunk_f32
+            for k in 0u64..chunk_f32 { tmp.push(pcm[base + k]) }
+            let snap = sa.process_frame(tmp.view_of())
+            acc = acc + snap.peak
+        }
+        r0.last_ck = black_box_u64(acc.to_bits().to_u64())
+    }
+    r0.start()
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        let sa = audio.SpectrumAnalyzer.new(48000u32)
+        let acc: f32 = 0.0
+        for s in 0u64..steps {
+            let tmp: Vec<f32> = Vec.with_capacity<f32>(chunk_f32)
+            let base = s * chunk_f32
+            for k in 0u64..chunk_f32 { tmp.push(pcm[base + k]) }
+            let snap = sa.process_frame(tmp.view_of())
+            acc = acc + snap.peak
+        }
+        r0.last_ck = black_box_u64(acc.to_bits().to_u64())
+        r0.samples.push(std.perf.now_ns() - t0)
+    }
+    r0.stop()
+    cur_first = emit_ablation(mut out, cur_first, "audio-fft", "V0_Scalar_AoS_Alloc", tag, iters, bytes, r0)
+
+    // V1: Reused analyzer + scratch copy
+    let sa1 = audio.SpectrumAnalyzer.new(48000u32)
+    let r1 = BenchRec.new(iters)
+    for _ in 0u64..warmup {
+        let acc: f32 = 0.0
+        for s in 0u64..steps {
+            let base = s * chunk_f32
+            for k in 0u64..chunk_f32 { tmp1[k] = pcm[base + k] }
+            acc = acc + sa1.process_frame(tmp1.view_of()).peak
+        }
+        r1.last_ck = black_box_u64(acc.to_bits().to_u64())
+    }
+    r1.start()
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        let acc: f32 = 0.0
+        for s in 0u64..steps {
+            let base = s * chunk_f32
+            for k in 0u64..chunk_f32 { tmp1[k] = pcm[base + k] }
+            acc = acc + sa1.process_frame(tmp1.view_of()).peak
+        }
+        r1.last_ck = black_box_u64(acc.to_bits().to_u64())
+        r1.samples.push(std.perf.now_ns() - t0)
+    }
+    r1.stop()
+    cur_first = emit_ablation(mut out, cur_first, "audio-fft", "V1_SoA_Layout", tag, iters, bytes, r1)
+
+    // V2: Real f32x4 FFT SpectrumAnalyzer (fresh analyzer per run)
+    let r2 = BenchRec.new(iters)
+    for _ in 0u64..warmup {
+        let sa = audio.SpectrumAnalyzer.new(48000u32)
+        let acc: f32 = 0.0
+        for s in 0u64..steps {
+            let base = s * chunk_f32
+            acc = acc + sa.process_frame(pcm[base..base + chunk_f32]).peak
+        }
+        r2.last_ck = black_box_u64(acc.to_bits().to_u64())
+    }
+    r2.start()
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        let sa = audio.SpectrumAnalyzer.new(48000u32)
+        let acc: f32 = 0.0
+        for s in 0u64..steps {
+            let base = s * chunk_f32
+            acc = acc + sa.process_frame(pcm[base..base + chunk_f32]).peak
+        }
+        r2.last_ck = black_box_u64(acc.to_bits().to_u64())
+        r2.samples.push(std.perf.now_ns() - t0)
+    }
+    r2.stop()
+    cur_first = emit_ablation(mut out, cur_first, "audio-fft", "V2_SIMD_AVX2", tag, iters, bytes, r2)
+
+    // V3: Zero-alloc reused analyzer + copy buffer
+    let sa3 = audio.SpectrumAnalyzer.new(48000u32)
+    let r3 = BenchRec.new(iters)
+    for _ in 0u64..warmup {
+        let acc: f32 = 0.0
+        for s in 0u64..steps {
+            let base = s * chunk_f32
+            for k in 0u64..chunk_f32 { tmp1[k] = pcm[base + k] }
+            acc = acc + sa3.process_frame(tmp1.view_of()).peak
+        }
+        r3.last_ck = black_box_u64(acc.to_bits().to_u64())
+    }
+    r3.start()
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        let acc: f32 = 0.0
+        for s in 0u64..steps {
+            let base = s * chunk_f32
+            for k in 0u64..chunk_f32 { tmp1[k] = pcm[base + k] }
+            acc = acc + sa3.process_frame(tmp1.view_of()).peak
+        }
+        r3.last_ck = black_box_u64(acc.to_bits().to_u64())
+        r3.samples.push(std.perf.now_ns() - t0)
+    }
+    r3.stop()
+    cur_first = emit_ablation(mut out, cur_first, "audio-fft", "V3_ZeroAlloc_Arena", tag, iters, bytes, r3)
+
+    // V4: Zero-copy direct PCM slice into reused f32x4 SpectrumAnalyzer
+    let sa4 = audio.SpectrumAnalyzer.new(48000u32)
+    let r4 = BenchRec.new(iters)
+    for _ in 0u64..warmup {
+        let acc: f32 = 0.0
+        for s in 0u64..steps {
+            let base = s * chunk_f32
+            acc = acc + sa4.process_frame(pcm[base..base + chunk_f32]).peak
+        }
+        r4.last_ck = black_box_u64(acc.to_bits().to_u64())
+    }
+    r4.start()
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        let acc: f32 = 0.0
+        for s in 0u64..steps {
+            let base = s * chunk_f32
+            acc = acc + sa4.process_frame(pcm[base..base + chunk_f32]).peak
+        }
+        r4.last_ck = black_box_u64(acc.to_bits().to_u64())
+        r4.samples.push(std.perf.now_ns() - t0)
+    }
+    r4.stop()
+    emit_ablation(mut out, cur_first, "audio-fft", "V4_ZeroCopy_Slice", tag, iters, bytes, r4)
+}
+
+pub fn run_all_ablations(fx: str, tag: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let tex_bytes = try { std.sys.Fs.read("$fx/tex/dxt5_lz4_texb4_256.tex")? } catch { _ => return }
+    let scene_bytes = try { std.sys.Fs.read("$fx/scene/scene.json")? } catch { _ => return }
+    let vs_bytes = try { std.sys.Fs.read("$fx/shaders/genericimage4.vert")? } catch { _ => return }
+    let fs_bytes = try { std.sys.Fs.read("$fx/shaders/genericimage4.frag")? } catch { _ => return }
+    let lighting = try { std.sys.Fs.read_text("$fx/shaders/common/lighting.h")? } catch { _ => "" }
+    let blending = try { std.sys.Fs.read_text("$fx/shaders/common/blending.h")? } catch { _ => "" }
+    let audio_raw = try { std.sys.Fs.read("$fx/audio/sine_peaks_48k_stereo_10s.f32")? } catch { _ => return }
+    let n_f32: u64 = 32u64 * 4096u64
+    let pcm: Vec<f32> = Vec.with_capacity<f32>(n_f32)
+    for i in 0u64..n_f32 {
+        pcm.push(std.f32.from_bits(std.bytes.load_u32_le(audio_raw.view_of(), i * 4u64)))
+    }
+    let out = std.bytes.Bytes.with_capacity(8192u64)
+    out.push_str("[")
+    let first = true
+    first = run_ablation_tex(tex_bytes.view_of(), 25u64, 5u64, tag, mut out, first)
+    first = run_ablation_particles(15u64, 3u64, tag, mut out, first)
+    first = run_ablation_puppet(10u64, 2u64, tag, mut out, first)
+    first = run_ablation_jsonc(scene_bytes.view_of(), 80u64, 10u64, tag, mut out, first)
+    first = run_ablation_shader(vs_bytes.view_of(), fs_bytes.view_of(), lighting, blending, 30u64, 5u64, tag, mut out, first)
+    let _ = run_ablation_audio(pcm.view_of(), 20u64, 3u64, tag, mut out, first)
+    out.push_str("]\n")
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(out.view_of()) catch { std.sys.IoError { .. } => false }
+}

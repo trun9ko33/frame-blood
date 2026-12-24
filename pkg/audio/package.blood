@@ -1,0 +1,13 @@
+/// `audio`: zero-alloc SIMD Radix-2 FFT spectrum analyzer, scene sound layer scheduler, and SMTC media state model.
+/// Pure Blood on Linux (`caps: []`, `test_caps: [.Fs]`). Windows WASAPI/SMTC C23 shims live under `c/`.
+Package {
+    name: "audio"
+    src: "."
+    caps: []
+    test_caps: [.Fs]
+    deps: [Dep { name: "core" }]
+    batches: [
+        Batch { name: "audio", include: ["pkg/audio/*.blood"], exclude: ["pkg/audio/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/audio/*_tests.blood"] }
+    ]
+}

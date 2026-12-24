@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 264" width="100%" height="264" data-fg="54e751" style="font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background:#0f172a; border-radius:8px;">
+<text x="14" y="24" fill="#f8fafc" font-size="14" font-weight="700">frame-blood: render-particles (11 SoA f32x4 pools x 1000 frames)</text>
+<text x="14" y="42" fill="#94a3b8" font-size="11">Blood v0.0.20 --opt 3 --lto thin --symbols (0 heap allocs) — total Ir: 531,417,434</text>
+<g class="fg-frame" data-name="all" data-val="531417434"><title>all — 531,417,434 Ir (100.00%)</title><rect x="10.0" y="216" width="1179.5" height="17" rx="2" fill="#334155" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="229" fill="#f8fafc" font-size="10.5">all</text>
+</g>
+<g class="fg-frame" data-name="0x000000000001f530" data-val="531417434"><title>0x000000000001f530 — 531,417,434 Ir (100.00%)</title><rect x="10.0" y="198" width="1179.5" height="17" rx="2" fill="hsl(197,78%,57%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="211" fill="#f8fafc" font-size="10.5">0x000000000001f530</text>
+</g>
+<g class="fg-frame" data-name="(below main)" data-val="531417434"><title>(below main) — 531,417,434 Ir (100.00%)</title><rect x="10.0" y="180" width="1179.5" height="17" rx="2" fill="hsl(184,64%,57%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="193" fill="#f8fafc" font-size="10.5">(below main)</text>
+</g>
+<g class="fg-frame" data-name="main" data-val="531417434"><title>main — 531,417,434 Ir (100.00%)</title><rect x="10.0" y="162" width="1179.5" height="17" rx="2" fill="hsl(159,71%,51%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="175" fill="#f8fafc" font-size="10.5">main</text>
+</g>
+<g class="fg-frame" data-name="blood$harness_harness.main$6a344c793a05921fcbaf2339d7a35868" data-val="531417434"><title>blood$harness_harness.main$6a344c793a05921fcbaf2339d7a35868 — 531,417,434 Ir (100.00%)</title><rect x="10.0" y="144" width="1179.5" height="17" rx="2" fill="hsl(174,70%,42%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="157" fill="#f8fafc" font-size="10.5">blood$harness_harness.main$6a344c793a05921fcbaf2339d7a35868</text>
+</g>
+<g class="fg-frame" data-name="blood$harness_harness.run_one_2f61dc03582685e52595c5c66c2017382a5aa8f7$d2484788c212390808e36895a24da695" data-val="531417434"><title>blood$harness_harness.run_one_2f61dc03582685e52595c5c66c2017382a5aa8f7$d2484788c212390808e36895a24da695 — 531,417,434 Ir (100.00%)</title><rect x="10.0" y="126" width="1179.5" height="17" rx="2" fill="hsl(170,80%,54%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="139" fill="#f8fafc" font-size="10.5">blood$harness_harness.run_one_2f61dc03582685e52595c5c66c2017382a5aa8f7$d2484788c212390808e36895a24da695</text>
+</g>
+<g class="fg-frame" data-name="blood$harness_harness.bench_particles$bc3c1dd5d71e57e882495434bce26cd3" data-val="531417434"><title>blood$harness_harness.bench_particles$bc3c1dd5d71e57e882495434bce26cd3 — 531,417,434 Ir (100.00%)</title><rect x="10.0" y="108" width="1179.5" height="17" rx="2" fill="hsl(175,80%,39%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="121" fill="#f8fafc" font-size="10.5">blood$harness_harness.bench_particles$bc3c1dd5d71e57e882495434bce26cd3</text>
+</g>
+<g class="fg-frame" data-name="blood$harness_harness.step_11_pools$109a3ff1bf40759b5e90ed5fbe77610d.llvm.1934769128480534678" data-val="531417434"><title>blood$harness_harness.step_11_pools$109a3ff1bf40759b5e90ed5fbe77610d.llvm.1934769128480534678 — 531,417,434 Ir (100.00%)</title><rect x="10.0" y="90" width="1179.5" height="17" rx="2" fill="hsl(178,69%,47%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="103" fill="#f8fafc" font-size="10.5">blood$harness_harness.step_11_pools$109a3ff1bf40759b5e90ed5fbe77610d.llvm.1934769128480534678</text>
+</g>
+<g class="fg-frame" data-name="blood$render_render.ParticlePool.step$0780df246d9e627deb779916155f6974" data-val="530820281"><title>blood$render_render.ParticlePool.step$0780df246d9e627deb779916155f6974 — 530,820,281 Ir (99.89%)</title><rect x="10.0" y="72" width="1178.2" height="17" rx="2" fill="hsl(174,80%,47%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="85" fill="#f8fafc" font-size="10.5">blood$render_render.ParticlePool.step$0780df246d9e627deb779916155f6974</text>
+</g>
+<g class="fg-frame" data-name="blood$render_render.ParticlePool.spawn_burst$cc574bbd9183a854d10d6272a14dfac6" data-val="8005121"><title>blood$render_render.ParticlePool.spawn_burst$cc574bbd9183a854d10d6272a14dfac6 — 8,005,121 Ir (1.51%)</title><rect x="10.0" y="54" width="17.3" height="17" rx="2" fill="hsl(164,67%,38%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<text x="14" y="254" fill="#64748b" font-size="10">Hover any bar for exact symbol &amp; instruction count (Valgrind Callgrind Ir).</text>
+</svg>

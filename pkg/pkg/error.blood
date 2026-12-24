@@ -1,0 +1,92 @@
+/// Structured errors for `.pkg`, LZ4, DXT, `.tex`, and `.mdl` parsing and decoding.
+namespace pkg
+
+/// Error returned by `pkg` parsers, validators, and block decoders.
+@derive(Eq, Copy)
+pub enum Error {
+    UnexpectedEof { offset: u64 }
+    OutOfBounds { offset: u64, needed: u64, remaining: u64 }
+    InvalidUtf8 { offset: u64 }
+    LengthLimit { len: u64, limit: u64 }
+    UnsupportedVersion { code: u32 }
+    UnsupportedMagic { code: u32 }
+    UnsupportedFormat { format_id: u32 }
+    UnsupportedVertexFlags { flags: u32, unknown_bits: u32 }
+    UnsafePath { offset: u64 }
+    Lz4Corrupt { offset: u64, code: u32 }
+    EmbeddedVideo
+    MissingImage { index: u32 }
+    InvalidParam { code: u32 }
+    Overflow
+}
+
+/// Converts a `core.Error` from `core.SliceReader` into `pkg.Error`.
+@inline
+pub fn map_core_error(e: core.Error) -> Error {
+    match e {
+        .UnexpectedEof { offset } => .UnexpectedEof { offset }
+        .OutOfBounds { offset, needed, remaining } => .OutOfBounds { offset, needed, remaining }
+        .InvalidUtf8 { offset } => .InvalidUtf8 { offset }
+        .LengthLimit { len, limit } => .LengthLimit { len, limit }
+        .InvalidFormat { code } => .UnsupportedMagic { code }
+        .Unsupported { code } => .UnsupportedFormat { format_id: code }
+        .Overflow => .Overflow
+        .InvalidAlign { align } => .InvalidParam { code: align.to_u32() }
+        .ArenaFull { needed, available } => .OutOfBounds { offset: 0u64, needed, remaining: available }
+    }
+}
+
+/// Checks whether a byte slice equals a 4-byte ASCII literal tag.
+@inline
+pub fn eq4(data: [u8], at: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    data.len() >= 4u64
+        && at <= data.len() - 4u64
+        && data[at] == a
+        && data[at + 1u64] == b
+        && data[at + 2u64] == c
+        && data[at + 3u64] == d
+}
+
+/// Checks whether a byte is an ASCII decimal digit `'0'..='9'`.
+@inline
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+/// Checks whether a byte is an ASCII letter `'A'..='Z'` or `'a'..='z'`.
+@inline
+pub fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+/// Parses 4 ASCII digits at `data[at..at + 4]` into a `u32`.
+@inline
+pub fn parse_4_digits(data: [u8], at: u64) -> Option<u32> {
+    if data.len() < 4u64 || at > data.len() - 4u64 {
+        return .None
+    }
+    let d0 = data[at]
+    let d1 = data[at + 1u64]
+    let d2 = data[at + 2u64]
+    let d3 = data[at + 3u64]
+    if !is_ascii_digit(d0) || !is_ascii_digit(d1) || !is_ascii_digit(d2) || !is_ascii_digit(d3) {
+        return .None
+    }
+    let val = (d0 - 48u8).to_u32() * 1000u32
+        + (d1 - 48u8).to_u32() * 100u32
+        + (d2 - 48u8).to_u32() * 10u32
+        + (d3 - 48u8).to_u32()
+    .Some(val)
+}
+
+/// Parses a `"<PREFIX>####"` magic byte slice (`len == 8`) where `PREFIX` is 4 ASCII bytes.
+@inline
+pub fn parse_tagged_version(magic: [u8], a: u8, b: u8, c: u8, d: u8) -> Option<u32> {
+    if magic.len() != 8u64 {
+        return .None
+    }
+    if !eq4(magic, 0u64, a, b, c, d) {
+        return .None
+    }
+    parse_4_digits(magic, 4u64)
+}

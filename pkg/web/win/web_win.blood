@@ -1,0 +1,29 @@
+/// Windows-only bindings documentation mirroring `pkg/web/c/webview2_win.h`.
+/// Isolated under `pkg/web/win/` so Linux builds never link WebView2Loader.dll or Win32 APIs.
+namespace web
+
+/// Status codes returned by `fb_webview2_*` in `pkg/web/c/webview2_win.c`.
+pub enum WinWebStatus {
+    Ok
+    InvalidArg
+    LoaderMissing
+    EnvCreate
+    NotReady
+    OutOfMemory
+}
+
+pub fn win_web_status_from_i32(code: i32) -> WinWebStatus {
+    if code == 0i32 {
+        .Ok
+    } else if code == -1i32 {
+        .InvalidArg
+    } else if code == -2i32 {
+        .LoaderMissing
+    } else if code == -3i32 {
+        .EnvCreate
+    } else if code == -4i32 {
+        .NotReady
+    } else {
+        .OutOfMemory
+    }
+}

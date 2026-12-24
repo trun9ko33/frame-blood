@@ -1,0 +1,412 @@
+/// Typed `project.json` schema and single-pass zero-copy JSONC parser.
+namespace scene
+
+/// Wallpaper Engine content type (`project.json` `type`, parsed case-insensitively).
+@derive(Eq, Copy)
+pub enum WallpaperType {
+    Scene
+    Video
+    Web
+    Application
+    Preset
+    Live2d
+    Music
+    Other
+}
+
+/// Parses a `project.json` `type` string case-insensitively.
+pub fn WallpaperType.parse(raw: str) -> WallpaperType {
+    let b: [u8] = raw
+    let s: u64 = 0u64
+    let e: u64 = b.len()
+    while s < e && is_ascii_space(b[s]) { s += 1u64 }
+    while e > s && is_ascii_space(b[e - 1u64]) { e -= 1u64 }
+    let t = try {
+        std.text.from_utf8_slice(b[s..e])?
+    } catch {
+        std.Malformed { .. } => return .Other
+    }
+    if eq_ascii_icase(t, "scene") { return .Scene }
+    if eq_ascii_icase(t, "video") { return .Video }
+    if eq_ascii_icase(t, "web") { return .Web }
+    if eq_ascii_icase(t, "application") { return .Application }
+    if eq_ascii_icase(t, "preset") { return .Preset }
+    if eq_ascii_icase(t, "live2d") { return .Live2d }
+    if eq_ascii_icase(t, "music") { return .Music }
+    .Other
+}
+
+/// Dropdown entry for a `combo` user property.
+pub struct ComboOption {
+    pub label: str
+    pub value_raw: str
+}
+
+/// User property definition inside `project.json`.
+pub struct ProjectProperty {
+    pub key: str
+    pub order: i32
+    pub text: str
+    pub property_type: str
+    pub value_raw: str
+    pub has_condition: bool
+    pub condition: str
+    pub has_min: bool
+    pub min: f64
+    pub has_max: bool
+    pub max: f64
+    pub options: Vec<ComboOption>
+}
+
+/// `general` block inside `project.json`.
+pub struct ProjectGeneral {
+    pub supportsaudioprocessing: bool
+    pub supportsaudiorecording: bool
+    pub supportsmultimedia: bool
+    pub properties: Vec<ProjectProperty>
+}
+
+pub fn ProjectGeneral.empty() -> ProjectGeneral {
+    ProjectGeneral {
+        supportsaudioprocessing: false,
+        supportsaudiorecording: false,
+        supportsmultimedia: false,
+        properties: [],
+    }
+}
+
+/// Parsed `project.json` document.
+pub struct WallpaperProject {
+    pub title: str
+    pub has_description: bool
+    pub description: str
+    pub file: str
+    pub raw_type: str
+    pub has_preview: bool
+    pub preview: str
+    pub has_contentrating: bool
+    pub contentrating: str
+    pub tags: Vec<str>
+    pub has_workshopid: bool
+    pub workshopid_raw: str
+    pub has_dependency: bool
+    pub dependency: str
+    pub has_preset_target: bool
+    pub preset_target: str
+    pub preset_overrides: Vec<KeyValueRaw>
+    pub general: ProjectGeneral
+    pub properties: Vec<ProjectProperty>
+    pub version: u32
+}
+
+priv fn parse_combo_option(mut lex: JsoncLexer, src: [u8]) -> ComboOption fails { Error } {
+    let label = ""
+    let value_raw = ""
+    while true {
+        let k = lex.next_token(src)?
+        if k.kind == .RBrace { break }
+        if k.kind == .Comma { continue }
+        if k.kind != .String { fail .InvalidSyntax { offset: k.start, code: 34u32 } }
+        let c = lex.next_token(src)?
+        if c.kind != .Colon { fail .InvalidSyntax { offset: c.start, code: 58u32 } }
+        let v = lex.next_token(src)?
+        if token_eq_str(src, k, "label") {
+            label = read_lenient_string(mut lex, src, v)?
+        } else if token_eq_str(src, k, "value") {
+            value_raw = read_raw_json_str(mut lex, src, v)?
+        } else {
+            lex.skip_value(src, v)?
+        }
+    }
+    ComboOption { label, value_raw }
+}
+
+priv fn parse_property(mut lex: JsoncLexer, src: [u8], move key: str) -> ProjectProperty fails { Error } {
+    let order: i32 = 0i32
+    let text = ""
+    let property_type = ""
+    let value_raw = ""
+    let has_cond = false
+    let condition = ""
+    let has_min = false
+    let min_v: f64 = 0.0
+    let has_max = false
+    let max_v: f64 = 0.0
+    let options: Vec<ComboOption> = []
+
+    while true {
+        let k = lex.next_token(src)?
+        if k.kind == .RBrace { break }
+        if k.kind == .Comma { continue }
+        if k.kind != .String { fail .InvalidSyntax { offset: k.start, code: 34u32 } }
+        let c = lex.next_token(src)?
+        if c.kind != .Colon { fail .InvalidSyntax { offset: c.start, code: 58u32 } }
+        let v = lex.next_token(src)?
+        if token_eq_str(src, k, "order") {
+            order = read_lenient_opt_i32(mut lex, src, v)? ?? 0i32
+        } else if token_eq_str(src, k, "text") {
+            text = read_lenient_string(mut lex, src, v)?
+        } else if token_eq_str(src, k, "type") {
+            property_type = read_lenient_string(mut lex, src, v)?
+        } else if token_eq_str(src, k, "value") {
+            value_raw = read_raw_json_str(mut lex, src, v)?
+        } else if token_eq_str(src, k, "condition") {
+            if v.kind != .Null {
+                has_cond = true
+                condition = read_lenient_string(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "min") {
+            match read_lenient_opt_f64(mut lex, src, v)? {
+                .Some(fv) => {
+                    has_min = true
+                    min_v = fv
+                }
+                .None => {}
+            }
+        } else if token_eq_str(src, k, "max") {
+            match read_lenient_opt_f64(mut lex, src, v)? {
+                .Some(fv) => {
+                    has_max = true
+                    max_v = fv
+                }
+                .None => {}
+            }
+        } else if token_eq_str(src, k, "options") {
+            if v.kind == .LBracket {
+                while true {
+                    let ot = lex.next_token(src)?
+                    if ot.kind == .RBracket { break }
+                    if ot.kind == .Comma { continue }
+                    if ot.kind == .LBrace {
+                        options.push(parse_combo_option(mut lex, src)?)
+                    } else {
+                        lex.skip_value(src, ot)?
+                    }
+                }
+            } else {
+                lex.skip_value(src, v)?
+            }
+        } else {
+            lex.skip_value(src, v)?
+        }
+    }
+
+    ProjectProperty {
+        key,
+        order,
+        text,
+        property_type,
+        value_raw,
+        has_condition: has_cond,
+        condition,
+        has_min,
+        min: min_v,
+        has_max,
+        max: max_v,
+        options,
+    }
+}
+
+priv fn parse_properties_map(mut lex: JsoncLexer, src: [u8], first: Token, mut out: Vec<ProjectProperty>) fails { Error } {
+    if first.kind != .LBrace {
+        lex.skip_value(src, first)?
+        return
+    }
+    while true {
+        let k = lex.next_token(src)?
+        if k.kind == .RBrace { break }
+        if k.kind == .Comma { continue }
+        if k.kind != .String { fail .InvalidSyntax { offset: k.start, code: 34u32 } }
+        let c = lex.next_token(src)?
+        if c.kind != .Colon { fail .InvalidSyntax { offset: c.start, code: 58u32 } }
+        let v = lex.next_token(src)?
+        if v.kind == .LBrace {
+            let pkey = decode_token_str(src, k)?
+            out.push(parse_property(mut lex, src, move pkey)?)
+        } else {
+            lex.skip_value(src, v)?
+        }
+    }
+}
+
+priv fn parse_project_general(mut lex: JsoncLexer, src: [u8], first: Token) -> ProjectGeneral fails { Error } {
+    let gen = ProjectGeneral.empty()
+    if first.kind != .LBrace {
+        lex.skip_value(src, first)?
+        return gen
+    }
+    while true {
+        let k = lex.next_token(src)?
+        if k.kind == .RBrace { break }
+        if k.kind == .Comma { continue }
+        if k.kind != .String { fail .InvalidSyntax { offset: k.start, code: 34u32 } }
+        let c = lex.next_token(src)?
+        if c.kind != .Colon { fail .InvalidSyntax { offset: c.start, code: 58u32 } }
+        let v = lex.next_token(src)?
+        if token_eq_str(src, k, "supportsaudioprocessing") {
+            gen.supportsaudioprocessing = read_lenient_opt_bool(mut lex, src, v)? ?? false
+        } else if token_eq_str(src, k, "supportsaudiorecording") {
+            gen.supportsaudiorecording = read_lenient_opt_bool(mut lex, src, v)? ?? false
+        } else if token_eq_str(src, k, "supportsmultimedia") {
+            gen.supportsmultimedia = read_lenient_opt_bool(mut lex, src, v)? ?? false
+        } else if token_eq_str(src, k, "properties") {
+            parse_properties_map(mut lex, src, v, mut gen.properties)?
+        } else {
+            lex.skip_value(src, v)?
+        }
+    }
+    gen
+}
+
+/// Parses a `project.json` byte slice directly via single-pass JSONC lexer.
+pub fn WallpaperProject.parse(src: [u8]) -> WallpaperProject fails { Error } {
+    let lex = JsoncLexer.new(src)
+    let first = lex.next_token(src)?
+    if first.kind != .LBrace {
+        fail .InvalidSyntax { offset: first.start, code: 123u32 }
+    }
+
+    let proj = WallpaperProject {
+        title: "",
+        has_description: false,
+        description: "",
+        file: "",
+        raw_type: "",
+        has_preview: false,
+        preview: "",
+        has_contentrating: false,
+        contentrating: "",
+        tags: [],
+        has_workshopid: false,
+        workshopid_raw: "",
+        has_dependency: false,
+        dependency: "",
+        has_preset_target: false,
+        preset_target: "",
+        preset_overrides: [],
+        general: ProjectGeneral.empty(),
+        properties: [],
+        version: 0u32,
+    }
+
+    while true {
+        let k = lex.next_token(src)?
+        if k.kind == .RBrace { break }
+        if k.kind == .Comma { continue }
+        if k.kind != .String { fail .InvalidSyntax { offset: k.start, code: 34u32 } }
+        let c = lex.next_token(src)?
+        if c.kind != .Colon { fail .InvalidSyntax { offset: c.start, code: 58u32 } }
+        let v = lex.next_token(src)?
+        if token_eq_str(src, k, "title") {
+            proj.title = read_lenient_string(mut lex, src, v)?
+        } else if token_eq_str(src, k, "description") {
+            if v.kind != .Null {
+                proj.has_description = true
+                proj.description = read_lenient_string(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "file") {
+            proj.file = read_lenient_string(mut lex, src, v)?
+        } else if token_eq_str(src, k, "type") {
+            proj.raw_type = read_lenient_string(mut lex, src, v)?
+        } else if token_eq_str(src, k, "preview") {
+            if v.kind != .Null {
+                proj.has_preview = true
+                proj.preview = read_lenient_string(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "contentrating") {
+            if v.kind != .Null {
+                proj.has_contentrating = true
+                proj.contentrating = read_lenient_string(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "tags") {
+            read_string_or_vec(mut lex, src, v, mut proj.tags)?
+        } else if token_eq_str(src, k, "workshopid") {
+            if v.kind != .Null {
+                proj.has_workshopid = true
+                proj.workshopid_raw = read_raw_json_str(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "dependency") {
+            if v.kind != .Null {
+                proj.has_dependency = true
+                proj.dependency = read_lenient_string(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "preset") {
+            if v.kind == .String {
+                proj.has_preset_target = true
+                proj.preset_target = decode_token_str(src, v)?
+            } else if v.kind == .LBrace {
+                read_kv_object(mut lex, src, v, mut proj.preset_overrides)?
+            } else {
+                lex.skip_value(src, v)?
+            }
+        } else if token_eq_str(src, k, "general") {
+            proj.general = parse_project_general(mut lex, src, v)?
+        } else if token_eq_str(src, k, "properties") {
+            parse_properties_map(mut lex, src, v, mut proj.properties)?
+        } else if token_eq_str(src, k, "version") {
+            let uv = read_lenient_opt_u64(mut lex, src, v)? ?? 0u64
+            proj.version = uv.to_u32()
+        } else {
+            lex.skip_value(src, v)?
+        }
+    }
+    proj
+}
+
+/// Parses a `project.json` string directly via single-pass JSONC lexer.
+@inline
+pub fn WallpaperProject.parse_str(json: str) -> WallpaperProject fails { Error } {
+    let b: [u8] = json
+    WallpaperProject.parse(b)?
+}
+
+/// Returns the typed `WallpaperType`, inferring from preset metadata or `file` extension if omitted.
+pub fn WallpaperProject.wallpaper_type(p: WallpaperProject) -> WallpaperType {
+    let parsed = WallpaperType.parse(p.raw_type)
+    let rb: [u8] = p.raw_type
+    if parsed == .Other && rb.len() == 0u64 {
+        if p.has_dependency || p.has_preset_target || p.preset_overrides.len() > 0u64 {
+            return .Preset
+        }
+        if ends_with_ascii_icase(p.file, ".model3.json") {
+            return .Live2d
+        }
+        if ends_with_ascii_icase(p.file, ".json") || ends_with_ascii_icase(p.file, ".pkg") {
+            return .Scene
+        }
+        if ends_with_ascii_icase(p.file, ".html") || ends_with_ascii_icase(p.file, ".htm") {
+            return .Web
+        }
+        if ends_with_ascii_icase(p.file, ".exe") {
+            return .Application
+        }
+        if ends_with_ascii_icase(p.file, ".gif")
+            || ends_with_ascii_icase(p.file, ".mp4")
+            || ends_with_ascii_icase(p.file, ".webm")
+            || ends_with_ascii_icase(p.file, ".mkv")
+            || ends_with_ascii_icase(p.file, ".mov")
+            || ends_with_ascii_icase(p.file, ".avi")
+            || ends_with_ascii_icase(p.file, ".m4v")
+            || ends_with_ascii_icase(p.file, ".wmv")
+        {
+            return .Video
+        }
+    }
+    parsed
+}
+
+/// Returns the effective user property list (preferring `general.properties` over legacy root).
+@inline
+pub fn WallpaperProject.all_properties(p: WallpaperProject) -> [ProjectProperty] {
+    if p.general.properties.len() > 0u64 {
+        p.general.properties.view_of()
+    } else {
+        p.properties.view_of()
+    }
+}
+
+/// Returns `true` when `p.file` is non-empty and free of traversal/root/drive prefixes.
+@inline
+pub fn WallpaperProject.has_safe_entry(p: WallpaperProject) -> bool {
+    is_safe_entry_path(p.file)
+}

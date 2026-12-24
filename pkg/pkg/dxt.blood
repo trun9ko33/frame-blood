@@ -1,0 +1,543 @@
+/// High-performance BC1 (DXT1), BC2 (DXT3), BC3 (DXT5), RGBA8888, RG88, and R8
+/// decoders writing directly into caller-provided RGBA8 `[u8]` buffers with zero heap allocation.
+/// Uses exact reciprocal multiplication (zero integer division in hot loops) and `u8x16`/`u32x4` SIMD.
+namespace pkg
+
+/// Packs RGB888 + alpha into little-endian RGBA8 `u32` (`R | G<<8 | B<<16 | A<<24`).
+@inline
+@overflow(wrap)
+priv fn pack_rgba_u32(r: u32, g: u32, b: u32, a: u32) -> u32 {
+    r | (g << 8u32) | (b << 16u32) | (a << 24u32)
+}
+
+/// Exact integer division by 3 for `x in 0..=766` via reciprocal multiply.
+@inline
+@overflow(wrap)
+priv fn div3_fast(x: u32) -> u32 {
+    (x * 21846u32) >> 16u32
+}
+
+/// Exact integer division by 5 for `x in 0..=1277` via reciprocal multiply.
+@inline
+@overflow(wrap)
+priv fn div5_fast(x: u32) -> u32 {
+    (x * 13108u32) >> 16u32
+}
+
+/// Exact integer division by 7 for `x in 0..=1788` via reciprocal multiply.
+@inline
+@overflow(wrap)
+priv fn div7_fast(x: u32) -> u32 {
+    (x * 9363u32) >> 16u32
+}
+
+/// Expands RGB565 endpoints and builds the 4-entry packed RGBA8 palette (`allow_punchthrough` for DXT1).
+@inline
+@overflow(wrap)
+priv fn build_color_palette(c0: u16, c1: u16, allow_punchthrough: bool) -> [u32; 4] {
+    let c0u = c0.to_u32()
+    let c1u = c1.to_u32()
+
+    let r0_5 = (c0u >> 11u32) & 0x1Fu32
+    let g0_6 = (c0u >> 5u32) & 0x3Fu32
+    let b0_5 = c0u & 0x1Fu32
+    let r0 = (r0_5 << 3u32) | (r0_5 >> 2u32)
+    let g0 = (g0_6 << 2u32) | (g0_6 >> 4u32)
+    let b0 = (b0_5 << 3u32) | (b0_5 >> 2u32)
+
+    let r1_5 = (c1u >> 11u32) & 0x1Fu32
+    let g1_6 = (c1u >> 5u32) & 0x3Fu32
+    let b1_5 = c1u & 0x1Fu32
+    let r1 = (r1_5 << 3u32) | (r1_5 >> 2u32)
+    let g1 = (g1_6 << 2u32) | (g1_6 >> 4u32)
+    let b1 = (b1_5 << 3u32) | (b1_5 >> 2u32)
+
+    let p0 = pack_rgba_u32(r0, g0, b0, 255u32)
+    let p1 = pack_rgba_u32(r1, g1, b1, 255u32)
+    if c0 > c1 || !allow_punchthrough {
+        let r2 = div3_fast(2u32 * r0 + r1 + 1u32)
+        let g2 = div3_fast(2u32 * g0 + g1 + 1u32)
+        let b2 = div3_fast(2u32 * b0 + b1 + 1u32)
+        let r3 = div3_fast(r0 + 2u32 * r1 + 1u32)
+        let g3 = div3_fast(g0 + 2u32 * g1 + 1u32)
+        let b3 = div3_fast(b0 + 2u32 * b1 + 1u32)
+        [p0, p1, pack_rgba_u32(r2, g2, b2, 255u32), pack_rgba_u32(r3, g3, b3, 255u32)]
+    } else {
+        let r2 = (r0 + r1) >> 1u32
+        let g2 = (g0 + g1) >> 1u32
+        let b2 = (b0 + b1) >> 1u32
+        [p0, p1, pack_rgba_u32(r2, g2, b2, 255u32), 0u32]
+    }
+}
+
+/// Builds a 4-color `u8x16` palette packed into 16 bytes for `swizzle`-based row decoding.
+@inline
+@overflow(wrap)
+priv fn palette_to_u8x16(pal: [u32; 4]) -> simd<u8, 16> {
+    let p0 = pal[0]
+    let p1 = pal[1]
+    let p2 = pal[2]
+    let p3 = pal[3]
+    std.simd.u8x16.from_array([
+        (p0 & 0xFFu32).to_u8(),
+        ((p0 >> 8u32) & 0xFFu32).to_u8(),
+        ((p0 >> 16u32) & 0xFFu32).to_u8(),
+        ((p0 >> 24u32) & 0xFFu32).to_u8(),
+        (p1 & 0xFFu32).to_u8(),
+        ((p1 >> 8u32) & 0xFFu32).to_u8(),
+        ((p1 >> 16u32) & 0xFFu32).to_u8(),
+        ((p1 >> 24u32) & 0xFFu32).to_u8(),
+        (p2 & 0xFFu32).to_u8(),
+        ((p2 >> 8u32) & 0xFFu32).to_u8(),
+        ((p2 >> 16u32) & 0xFFu32).to_u8(),
+        ((p2 >> 24u32) & 0xFFu32).to_u8(),
+        (p3 & 0xFFu32).to_u8(),
+        ((p3 >> 8u32) & 0xFFu32).to_u8(),
+        ((p3 >> 16u32) & 0xFFu32).to_u8(),
+        ((p3 >> 24u32) & 0xFFu32).to_u8(),
+    ])
+}
+
+/// Builds a duplicated 32-byte palette table for `u8x32.swizzle` (2 rows = 8 pixels at once).
+@inline
+@overflow(wrap)
+priv fn palette_to_u8x32(pal: [u32; 4]) -> simd<u8, 32> {
+    let p0 = pal[0]
+    let p1 = pal[1]
+    let p2 = pal[2]
+    let p3 = pal[3]
+    let r0 = (p0 & 0xFFu32).to_u8()
+    let g0 = ((p0 >> 8u32) & 0xFFu32).to_u8()
+    let b0 = ((p0 >> 16u32) & 0xFFu32).to_u8()
+    let a0 = ((p0 >> 24u32) & 0xFFu32).to_u8()
+    let r1 = (p1 & 0xFFu32).to_u8()
+    let g1 = ((p1 >> 8u32) & 0xFFu32).to_u8()
+    let b1 = ((p1 >> 16u32) & 0xFFu32).to_u8()
+    let a1 = ((p1 >> 24u32) & 0xFFu32).to_u8()
+    let r2 = (p2 & 0xFFu32).to_u8()
+    let g2 = ((p2 >> 8u32) & 0xFFu32).to_u8()
+    let b2 = ((p2 >> 16u32) & 0xFFu32).to_u8()
+    let a2 = ((p2 >> 24u32) & 0xFFu32).to_u8()
+    let r3 = (p3 & 0xFFu32).to_u8()
+    let g3 = ((p3 >> 8u32) & 0xFFu32).to_u8()
+    let b3 = ((p3 >> 16u32) & 0xFFu32).to_u8()
+    let a3 = ((p3 >> 24u32) & 0xFFu32).to_u8()
+    std.simd.u8x32.from_array([
+        r0, g0, b0, a0, r1, g1, b1, a1, r2, g2, b2, a2, r3, g3, b3, a3,
+        r0, g0, b0, a0, r1, g1, b1, a1, r2, g2, b2, a2, r3, g3, b3, a3,
+    ])
+}
+
+/// Converts two 4-pixel rows' 2-bit DXT color indices into 32 `vpshufb` byte-selector lanes.
+@inline
+@overflow(wrap)
+priv fn idx_pair_u8x32(b0: u32, b1: u32) -> simd<u8, 32> {
+    let i0 = (b0 & 3u32) << 2u32
+    let i1 = ((b0 >> 2u32) & 3u32) << 2u32
+    let i2 = ((b0 >> 4u32) & 3u32) << 2u32
+    let i3 = ((b0 >> 6u32) & 3u32) << 2u32
+    let i4 = (b1 & 3u32) << 2u32
+    let i5 = ((b1 >> 2u32) & 3u32) << 2u32
+    let i6 = ((b1 >> 4u32) & 3u32) << 2u32
+    let i7 = ((b1 >> 6u32) & 3u32) << 2u32
+    std.simd.u8x32.from_array([
+        i0.to_u8(), (i0 + 1u32).to_u8(), (i0 + 2u32).to_u8(), (i0 + 3u32).to_u8(),
+        i1.to_u8(), (i1 + 1u32).to_u8(), (i1 + 2u32).to_u8(), (i1 + 3u32).to_u8(),
+        i2.to_u8(), (i2 + 1u32).to_u8(), (i2 + 2u32).to_u8(), (i2 + 3u32).to_u8(),
+        i3.to_u8(), (i3 + 1u32).to_u8(), (i3 + 2u32).to_u8(), (i3 + 3u32).to_u8(),
+        i4.to_u8(), (i4 + 1u32).to_u8(), (i4 + 2u32).to_u8(), (i4 + 3u32).to_u8(),
+        i5.to_u8(), (i5 + 1u32).to_u8(), (i5 + 2u32).to_u8(), (i5 + 3u32).to_u8(),
+        i6.to_u8(), (i6 + 1u32).to_u8(), (i6 + 2u32).to_u8(), (i6 + 3u32).to_u8(),
+        i7.to_u8(), (i7 + 1u32).to_u8(), (i7 + 2u32).to_u8(), (i7 + 3u32).to_u8(),
+    ])
+}
+
+/// Validates DXT block buffer and RGBA8 destination sizes, returning `(bw, bh, out_len)`.
+priv fn validate_dxt_dims(
+    src_len: u64,
+    width: u32,
+    height: u32,
+    block_bytes: u64,
+    dst_len: u64,
+) -> (u64, u64, u64) fails { Error } {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if w > 0u64 && h > std.u64.MAX / w {
+        fail .Overflow
+    }
+    let px_count = w * h
+    if px_count > std.u64.MAX / 4u64 {
+        fail .Overflow
+    }
+    let out_len = px_count * 4u64
+    if dst_len < out_len {
+        fail .OutOfBounds { offset: 0u64, needed: out_len, remaining: dst_len }
+    }
+    let bw = if w == 0u64 { 0u64 } else { (w + 3u64) >> 2u64 }
+    let bh = if h == 0u64 { 0u64 } else { (h + 3u64) >> 2u64 }
+    if bw > 0u64 && bh > std.u64.MAX / bw {
+        fail .Overflow
+    }
+    let block_count = bw * bh
+    if block_count > std.u64.MAX / block_bytes {
+        fail .Overflow
+    }
+    let required = block_count * block_bytes
+    if src_len < required {
+        fail .OutOfBounds { offset: 0u64, needed: required, remaining: src_len }
+    }
+    (bw, bh, out_len)
+}
+
+/// Writes an edge/partial BC1/BC2/BC3 4x4 block with bounds clipping.
+@overflow(wrap)
+priv fn write_block_clipped(
+    pal: [u32; 4],
+    bits: u32,
+    alphas: [u32; 16],
+    use_external_alpha: bool,
+    bx: u64,
+    by: u64,
+    w: u64,
+    h: u64,
+    row_stride: u64,
+    mut dst: [u8],
+) {
+    let py: u64 = 0u64
+    while py < 4u64 {
+        let y = by * 4u64 + py
+        if y < h {
+            let px: u64 = 0u64
+            while px < 4u64 {
+                let x = bx * 4u64 + px
+                if x < w {
+                    let i = py * 4u64 + px
+                    let code = (bits >> (i * 2u64).to_u32()) & 3u32
+                    let col = pal[code.to_u64()]
+                    let final_col = if use_external_alpha {
+                        (col & 0x00FF_FFFFu32) | (alphas[i] << 24u32)
+                    } else {
+                        col
+                    }
+                    std.bytes.store_u32_le_slice(mut dst, y * row_stride + x * 4u64, final_col)
+                }
+                px += 1u64
+            }
+        }
+        py += 1u64
+    }
+}
+
+/// Builds the 8-entry BC3/DXT5 interpolated alpha lookup table using exact reciprocal multiply.
+@inline
+@overflow(wrap)
+priv fn build_bc3_alphas(a0: u32, a1: u32) -> [u32; 8] {
+    if a0 > a1 {
+        [
+            a0,
+            a1,
+            div7_fast(6u32 * a0 + a1 + 3u32),
+            div7_fast(5u32 * a0 + 2u32 * a1 + 3u32),
+            div7_fast(4u32 * a0 + 3u32 * a1 + 3u32),
+            div7_fast(3u32 * a0 + 4u32 * a1 + 3u32),
+            div7_fast(2u32 * a0 + 5u32 * a1 + 3u32),
+            div7_fast(a0 + 6u32 * a1 + 3u32),
+        ]
+    } else {
+        [
+            a0,
+            a1,
+            div5_fast(4u32 * a0 + a1 + 2u32),
+            div5_fast(3u32 * a0 + 2u32 * a1 + 2u32),
+            div5_fast(2u32 * a0 + 3u32 * a1 + 2u32),
+            div5_fast(a0 + 4u32 * a1 + 2u32),
+            0u32,
+            255u32,
+        ]
+    }
+}
+
+/// Decodes BC1 (DXT1) compressed blocks of `width x height` pixels into caller buffer `dst` (RGBA8).
+/// Uses `u8x32.swizzle` SIMD palette lookup on interior 4x4 blocks; zero heap allocation.
+@overflow(wrap)
+pub fn decode_dxt1_into(src: [u8], width: u32, height: u32, mut dst: [u8]) -> u64 fails { Error } {
+    let (bw, bh, out_len) = validate_dxt_dims(src.len(), width, height, 8u64, dst.len())?
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let row_stride = w * 4u64
+    let zero_alphas: [u32; 16] = [255u32; 16]
+    let full_rows = h >> 2u64
+    let full_cols = w >> 2u64
+
+    let by: u64 = 0u64
+    while by < bh {
+        let row_base = by * 4u64 * row_stride
+        let is_full_y = by < full_rows
+        let bx: u64 = 0u64
+        while bx < bw {
+            let block_off = (by * bw + bx) * 8u64
+            let c0 = std.bytes.load_u16_le(src, block_off)
+            let c1 = std.bytes.load_u16_le(src, block_off + 2u64)
+            let bits = std.bytes.load_u32_le(src, block_off + 4u64)
+            let pal = build_color_palette(c0, c1, true)
+            if is_full_y && bx < full_cols {
+                let pvec = palette_to_u8x32(pal)
+                let idx01 = idx_pair_u8x32(bits & 0xFFu32, (bits >> 8u32) & 0xFFu32)
+                let idx23 = idx_pair_u8x32((bits >> 16u32) & 0xFFu32, (bits >> 24u32) & 0xFFu32)
+                let px01 = std.simd.u8x32.to_array(std.simd.u8x32.swizzle(pvec, idx01))
+                let px23 = std.simd.u8x32.to_array(std.simd.u8x32.swizzle(pvec, idx23))
+                let r0_lo = std.simd.u8x16.from_array([
+                    px01[0], px01[1], px01[2], px01[3], px01[4], px01[5], px01[6], px01[7],
+                    px01[8], px01[9], px01[10], px01[11], px01[12], px01[13], px01[14], px01[15],
+                ])
+                let r0_hi = std.simd.u8x16.from_array([
+                    px01[16], px01[17], px01[18], px01[19], px01[20], px01[21], px01[22], px01[23],
+                    px01[24], px01[25], px01[26], px01[27], px01[28], px01[29], px01[30], px01[31],
+                ])
+                let r2_lo = std.simd.u8x16.from_array([
+                    px23[0], px23[1], px23[2], px23[3], px23[4], px23[5], px23[6], px23[7],
+                    px23[8], px23[9], px23[10], px23[11], px23[12], px23[13], px23[14], px23[15],
+                ])
+                let r2_hi = std.simd.u8x16.from_array([
+                    px23[16], px23[17], px23[18], px23[19], px23[20], px23[21], px23[22], px23[23],
+                    px23[24], px23[25], px23[26], px23[27], px23[28], px23[29], px23[30], px23[31],
+                ])
+                let dst_off = row_base + bx * 16u64
+                std.simd.u8x16.store(r0_lo, mut dst, dst_off)
+                std.simd.u8x16.store(r0_hi, mut dst, dst_off + row_stride)
+                std.simd.u8x16.store(r2_lo, mut dst, dst_off + row_stride * 2u64)
+                std.simd.u8x16.store(r2_hi, mut dst, dst_off + row_stride * 3u64)
+            } else {
+                write_block_clipped(pal, bits, zero_alphas, false, bx, by, w, h, row_stride, mut dst)
+            }
+            bx += 1u64
+        }
+        by += 1u64
+    }
+    out_len
+}
+
+/// Decodes BC2 (DXT3) compressed blocks of `width x height` pixels into caller buffer `dst` (RGBA8).
+/// Uses `u32x4` row stores and zero integer division; zero heap allocation.
+@overflow(wrap)
+pub fn decode_dxt3_into(src: [u8], width: u32, height: u32, mut dst: [u8]) -> u64 fails { Error } {
+    let (bw, bh, out_len) = validate_dxt_dims(src.len(), width, height, 16u64, dst.len())?
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let row_stride = w * 4u64
+    let full_rows = h >> 2u64
+    let full_cols = w >> 2u64
+    let rgb_mask = std.simd.u32x4.splat(0x00FF_FFFFu32)
+
+    let by: u64 = 0u64
+    while by < bh {
+        let row_base = by * 4u64 * row_stride
+        let is_full_y = by < full_rows
+        let bx: u64 = 0u64
+        while bx < bw {
+            let block_off = (by * bw + bx) * 16u64
+            let abits = std.bytes.load_u64_le(src, block_off)
+            let c0 = std.bytes.load_u16_le(src, block_off + 8u64)
+            let c1 = std.bytes.load_u16_le(src, block_off + 10u64)
+            let bits = std.bytes.load_u32_le(src, block_off + 12u64)
+            let pal = build_color_palette(c0, c1, false)
+            if is_full_y && bx < full_cols {
+                let dst_off = row_base + bx * 16u64
+                let row: u64 = 0u64
+                while row < 4u64 {
+                    let sh_c = (row * 8u64).to_u32()
+                    let sh_a = row * 16u64
+                    let rgb = std.simd.u32x4.from_array([
+                        pal[((bits >> sh_c) & 3u32).to_u64()],
+                        pal[((bits >> (sh_c + 2u32)) & 3u32).to_u64()],
+                        pal[((bits >> (sh_c + 4u32)) & 3u32).to_u64()],
+                        pal[((bits >> (sh_c + 6u32)) & 3u32).to_u64()],
+                    ])
+                    let a0 = ((abits >> sh_a) & 0xFu64).to_u32()
+                    let a1 = ((abits >> (sh_a + 4u64)) & 0xFu64).to_u32()
+                    let a2 = ((abits >> (sh_a + 8u64)) & 0xFu64).to_u32()
+                    let a3 = ((abits >> (sh_a + 12u64)) & 0xFu64).to_u32()
+                    let avec = std.simd.u32x4.from_array([
+                        ((a0 << 4u32) | a0) << 24u32,
+                        ((a1 << 4u32) | a1) << 24u32,
+                        ((a2 << 4u32) | a2) << 24u32,
+                        ((a3 << 4u32) | a3) << 24u32,
+                    ])
+                    std.simd.u32x4.store((rgb & rgb_mask) | avec, mut dst, dst_off + row * row_stride)
+                    row += 1u64
+                }
+            } else {
+                let alphas: [u32; 16] = [0u32; 16]
+                let i: u64 = 0u64
+                while i < 16u64 {
+                    let a4 = ((abits >> (i * 4u64)) & 0xFu64).to_u32()
+                    alphas[i] = (a4 << 4u32) | a4
+                    i += 1u64
+                }
+                write_block_clipped(pal, bits, alphas, true, bx, by, w, h, row_stride, mut dst)
+            }
+            bx += 1u64
+        }
+        by += 1u64
+    }
+    out_len
+}
+
+/// Decodes BC3 (DXT5) compressed blocks of `width x height` pixels into caller buffer `dst` (RGBA8).
+/// Uses exact reciprocal `/7` and `/5` alpha tables and `u32x4` row stores; zero heap allocation.
+@overflow(wrap)
+pub fn decode_dxt5_into(src: [u8], width: u32, height: u32, mut dst: [u8]) -> u64 fails { Error } {
+    let (bw, bh, out_len) = validate_dxt_dims(src.len(), width, height, 16u64, dst.len())?
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let row_stride = w * 4u64
+    let full_rows = h >> 2u64
+    let full_cols = w >> 2u64
+    let rgb_mask = std.simd.u32x4.splat(0x00FF_FFFFu32)
+
+    let by: u64 = 0u64
+    while by < bh {
+        let row_base = by * 4u64 * row_stride
+        let is_full_y = by < full_rows
+        let bx: u64 = 0u64
+        while bx < bw {
+            let block_off = (by * bw + bx) * 16u64
+            let a0 = src[block_off].to_u32()
+            let a1 = src[block_off + 1u64].to_u32()
+            let atab = build_bc3_alphas(a0, a1)
+            let abits_lo = std.bytes.load_u32_le(src, block_off + 2u64).to_u64()
+            let abits_hi = std.bytes.load_u16_le(src, block_off + 6u64).to_u64()
+            let abits = abits_lo | (abits_hi << 32u64)
+
+            let c0 = std.bytes.load_u16_le(src, block_off + 8u64)
+            let c1 = std.bytes.load_u16_le(src, block_off + 10u64)
+            let bits = std.bytes.load_u32_le(src, block_off + 12u64)
+            let pal = build_color_palette(c0, c1, false)
+            if is_full_y && bx < full_cols {
+                let dst_off = row_base + bx * 16u64
+                let row: u64 = 0u64
+                while row < 4u64 {
+                    let sh_c = (row * 8u64).to_u32()
+                    let sh_a = row * 12u64
+                    let rgb = std.simd.u32x4.from_array([
+                        pal[((bits >> sh_c) & 3u32).to_u64()],
+                        pal[((bits >> (sh_c + 2u32)) & 3u32).to_u64()],
+                        pal[((bits >> (sh_c + 4u32)) & 3u32).to_u64()],
+                        pal[((bits >> (sh_c + 6u32)) & 3u32).to_u64()],
+                    ])
+                    let avec = std.simd.u32x4.from_array([
+                        atab[(abits >> sh_a) & 7u64] << 24u32,
+                        atab[(abits >> (sh_a + 3u64)) & 7u64] << 24u32,
+                        atab[(abits >> (sh_a + 6u64)) & 7u64] << 24u32,
+                        atab[(abits >> (sh_a + 9u64)) & 7u64] << 24u32,
+                    ])
+                    std.simd.u32x4.store((rgb & rgb_mask) | avec, mut dst, dst_off + row * row_stride)
+                    row += 1u64
+                }
+            } else {
+                let alphas: [u32; 16] = [0u32; 16]
+                let i: u64 = 0u64
+                while i < 16u64 {
+                    alphas[i] = atab[(abits >> (i * 3u64)) & 7u64]
+                    i += 1u64
+                }
+                write_block_clipped(pal, bits, alphas, true, bx, by, w, h, row_stride, mut dst)
+            }
+            bx += 1u64
+        }
+        by += 1u64
+    }
+    out_len
+}
+
+/// Fast SIMD copy of uncompressed RGBA8888 pixels into `dst`.
+pub fn decode_rgba8888_into(src: [u8], width: u32, height: u32, mut dst: [u8]) -> u64 fails { Error } {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if w > 0u64 && h > std.u64.MAX / w { fail .Overflow }
+    let px = w * h
+    if px > std.u64.MAX / 4u64 { fail .Overflow }
+    let need = px * 4u64
+    if src.len() < need {
+        fail .OutOfBounds { offset: 0u64, needed: need, remaining: src.len() }
+    }
+    if dst.len() < need {
+        fail .OutOfBounds { offset: 0u64, needed: need, remaining: dst.len() }
+    }
+    let _ = std.slice.copy_bytes(mut dst[0u64..need], src[0u64..need])
+    need
+}
+
+/// Expands RG88 pixels `(R, G)` into RGBA8 `(R, G, 0, 255)` into caller buffer `dst`.
+@overflow(wrap)
+pub fn decode_rg88_into(src: [u8], width: u32, height: u32, mut dst: [u8]) -> u64 fails { Error } {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if w > 0u64 && h > std.u64.MAX / w { fail .Overflow }
+    let px = w * h
+    if px > std.u64.MAX / 4u64 { fail .Overflow }
+    let src_need = px * 2u64
+    let dst_need = px * 4u64
+    if src.len() < src_need {
+        fail .OutOfBounds { offset: 0u64, needed: src_need, remaining: src.len() }
+    }
+    if dst.len() < dst_need {
+        fail .OutOfBounds { offset: 0u64, needed: dst_need, remaining: dst.len() }
+    }
+    let i: u64 = 0u64
+    while px - i >= 4u64 {
+        let s = i * 2u64
+        let p0 = pack_rgba_u32(src[s].to_u32(), src[s + 1u64].to_u32(), 0u32, 255u32)
+        let p1 = pack_rgba_u32(src[s + 2u64].to_u32(), src[s + 3u64].to_u32(), 0u32, 255u32)
+        let p2 = pack_rgba_u32(src[s + 4u64].to_u32(), src[s + 5u64].to_u32(), 0u32, 255u32)
+        let p3 = pack_rgba_u32(src[s + 6u64].to_u32(), src[s + 7u64].to_u32(), 0u32, 255u32)
+        let v = std.simd.u32x4.from_array([p0, p1, p2, p3])
+        std.simd.u32x4.store(v, mut dst, i * 4u64)
+        i += 4u64
+    }
+    while i < px {
+        let s = i * 2u64
+        let p = pack_rgba_u32(src[s].to_u32(), src[s + 1u64].to_u32(), 0u32, 255u32)
+        std.bytes.store_u32_le_slice(mut dst, i * 4u64, p)
+        i += 1u64
+    }
+    dst_need
+}
+
+/// Expands R8 pixels `(R)` into RGBA8 `(R, R, R, 255)` into caller buffer `dst`.
+@overflow(wrap)
+pub fn decode_r8_into(src: [u8], width: u32, height: u32, mut dst: [u8]) -> u64 fails { Error } {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if w > 0u64 && h > std.u64.MAX / w { fail .Overflow }
+    let px = w * h
+    if px > std.u64.MAX / 4u64 { fail .Overflow }
+    let dst_need = px * 4u64
+    if src.len() < px {
+        fail .OutOfBounds { offset: 0u64, needed: px, remaining: src.len() }
+    }
+    if dst.len() < dst_need {
+        fail .OutOfBounds { offset: 0u64, needed: dst_need, remaining: dst.len() }
+    }
+    let i: u64 = 0u64
+    while px - i >= 4u64 {
+        let v0 = src[i].to_u32()
+        let v1 = src[i + 1u64].to_u32()
+        let v2 = src[i + 2u64].to_u32()
+        let v3 = src[i + 3u64].to_u32()
+        let v = std.simd.u32x4.from_array([
+            pack_rgba_u32(v0, v0, v0, 255u32),
+            pack_rgba_u32(v1, v1, v1, 255u32),
+            pack_rgba_u32(v2, v2, v2, 255u32),
+            pack_rgba_u32(v3, v3, v3, 255u32),
+        ])
+        std.simd.u32x4.store(v, mut dst, i * 4u64)
+        i += 4u64
+    }
+    while i < px {
+        let r = src[i].to_u32()
+        std.bytes.store_u32_le_slice(mut dst, i * 4u64, pack_rgba_u32(r, r, r, 255u32))
+        i += 1u64
+    }
+    dst_need
+}

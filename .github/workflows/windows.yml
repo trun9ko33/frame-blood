@@ -1,0 +1,121 @@
+name: Windows x64 Build & Smoke
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "pkg/**"
+      - "apps/**"
+      - "windows/**"
+      - "workspace.blood"
+      - ".github/workflows/windows.yml"
+  pull_request:
+    paths:
+      - "pkg/**"
+      - "apps/**"
+      - "windows/**"
+      - "workspace.blood"
+      - ".github/workflows/windows.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.20"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install LLVM (clang + lld-link)
+        run: |
+          if (-not (Test-Path 'C:\Program Files\LLVM\bin\clang.exe')) {
+            choco install llvm --no-progress -y
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value 'C:\Program Files\LLVM\bin'
+          clang --version
+          lld-link --version
+
+      - name: Install Blood toolchain
+        run: |
+          $BloodDir = Join-Path $env:USERPROFILE '.blood\bin'
+          New-Item -ItemType Directory -Path $BloodDir -Force | Out-Null
+          if (-not (Get-Command blood.exe -ErrorAction SilentlyContinue)) {
+            $ZipPath = Join-Path $env:TEMP 'blood-windows.zip'
+            $ExtractDir = Join-Path $env:TEMP 'blood-windows-extract'
+            Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION/blood-$env:BLOOD_VERSION-windows-x86_64.zip" -OutFile $ZipPath
+            Expand-Archive -Path $ZipPath -DestinationPath $ExtractDir -Force
+            $Found = Get-ChildItem -LiteralPath $ExtractDir -Filter 'blood.exe' -Recurse | Select-Object -First 1
+            if (-not $Found) { throw "blood.exe not found inside downloaded archive" }
+            Copy-Item -Path (Join-Path $Found.DirectoryName '*') -Destination $BloodDir -Recurse -Force
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $BloodDir
+          & (Join-Path $BloodDir 'blood.exe') --version
+
+      - name: Generate benchmark & smoke fixtures
+        run: |
+          python bench\fixtures\generate_fixtures.py
+
+      - name: Blood check, lint, and release tests
+        run: |
+          blood check
+          blood lint
+          blood test --release
+
+      - name: Build frame-blood Windows x64 binaries (with all 7 C23 shims)
+        run: |
+          .\windows\build-windows.ps1 -SkipTests -OutDir dist\windows-x64
+
+      - name: Verify PE imports (no hard libmpv-2.dll / WebView2Loader.dll)
+        run: |
+          $ObjDump = 'C:\Program Files\LLVM\bin\llvm-objdump.exe'
+          foreach ($Exe in @('frame-blood-tools.exe', 'frame-blood-worker.exe', 'frame-blood-ui.exe')) {
+            $Path = Join-Path 'dist\windows-x64' $Exe
+            if (-not (Test-Path -LiteralPath $Path)) { throw "Missing artifact: $Path" }
+            $Out = & $ObjDump -p $Path | Select-String 'DLL Name:'
+            Write-Host "=== $Exe ==="
+            $Out | ForEach-Object { Write-Host $_ }
+            if ($Out -match 'libmpv|WebView2Loader') {
+              throw "Forbidden hard DLL dependency detected in $Exe"
+            }
+          }
+
+      - name: Smoke-test Windows CLI, worker, and UI binaries
+        run: |
+          $Tools = 'dist\windows-x64\frame-blood-tools.exe'
+          & $Tools --version
+          & $Tools pkg-extract bench\fixtures\data\sample.pkg $env:TEMP\fb-ci-pkg
+          $Count = (Get-ChildItem -LiteralPath $env:TEMP\fb-ci-pkg -Recurse -File).Count
+          if ($Count -lt 69) { throw "Expected >=69 extracted files, got $Count" }
+          & $Tools scene-dump bench\fixtures\data\scene
+          & $Tools render-scene bench\fixtures\data\scene --out $env:TEMP\fb-ci-scene.png --size 320x180
+          & $Tools render-live2d bench\fixtures\data\live2d\sample.moc3 --out $env:TEMP\fb-ci-live2d.png --size 256x256
+          .\dist\windows-x64\frame-blood-worker.exe bench\fixtures\data\scene --seconds 1 --no-pause --no-tray --headless-out $env:TEMP\fb-ci-worker.png
+          .\dist\windows-x64\frame-blood-ui.exe --library bench\fixtures\data\ui\library_500.json --close-to-tray --headless-ticks 5
+
+      - name: Package portable Windows archive
+        run: |
+          Compress-Archive -Path 'dist\windows-x64\frame-blood-*.exe', 'dist\windows-x64\SHA256SUMS.txt', 'LICENSE', 'THIRD_PARTY_NOTICES.txt' `
+            -DestinationPath 'dist\frame-blood-win64-portable.zip' -Force
+          Get-FileHash -Algorithm SHA256 'dist\frame-blood-win64-portable.zip' | ForEach-Object {
+            "$($_.Hash.ToLowerInvariant())  frame-blood-win64-portable.zip"
+          } | Set-Content -Path 'dist\frame-blood-win64-portable.zip.sha256' -Encoding ascii
+
+      - name: Upload Windows portable build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: frame-blood-win64-portable
+          path: |
+            dist/frame-blood-win64-portable.zip
+            dist/frame-blood-win64-portable.zip.sha256
+            dist/windows-x64/SHA256SUMS.txt
+          if-no-files-found: error

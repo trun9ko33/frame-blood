@@ -1,0 +1,379 @@
+/// Strict YouTube / HTTPS stream URL sanitizer and external `yt-dlp` command argument builder.
+/// Enforces exact host allow-listing, control-char/flag rejection, `--` separator, and
+/// `protocol_whitelist` stream security rules matching `frame-scene/youtube.rs` & `stream_options.rs`.
+namespace video
+
+/// Maximum accepted raw URL byte length.
+pub const MAX_URL_LEN: u64 = 2048u64
+/// Maximum download filesize passed to `yt-dlp --max-filesize`.
+pub const MAX_DOWNLOAD_FILESIZE_ARG: str = "500M"
+/// Strict FFmpeg demuxer protocol whitelist for direct HTTPS streams.
+pub const STREAM_PROTOCOL_WHITELIST: str = "protocol_whitelist=[https,tls,tcp,hls,crypto]"
+/// FFmpeg protocol whitelist when an explicit HTTP proxy env var is active.
+pub const STREAM_PROXY_PROTOCOL_WHITELIST: str = "protocol_whitelist=[https,tls,tcp,hls,crypto,httpproxy]"
+
+/// Target maximum vertical resolution for YouTube video imports.
+@derive(Eq, Copy)
+pub enum YouTubeQuality {
+    P720
+    P1080
+    P1440
+    P2160
+}
+
+pub fn YouTubeQuality.parse(raw: str) -> Option<YouTubeQuality> {
+    let t = raw.trim()
+    if equals_ascii_ci(t, "720") || equals_ascii_ci(t, "720p") || equals_ascii_ci(t, "hd") {
+        .Some(.P720)
+    } else if equals_ascii_ci(t, "1080") || equals_ascii_ci(t, "1080p") || equals_ascii_ci(t, "fhd") {
+        .Some(.P1080)
+    } else if equals_ascii_ci(t, "1440") || equals_ascii_ci(t, "1440p") || equals_ascii_ci(t, "qhd") || equals_ascii_ci(t, "2k") {
+        .Some(.P1440)
+    } else if equals_ascii_ci(t, "2160") || equals_ascii_ci(t, "2160p") || equals_ascii_ci(t, "4k") || equals_ascii_ci(t, "uhd") {
+        .Some(.P2160)
+    } else {
+        .None
+    }
+}
+
+pub fn YouTubeQuality.max_height(q: YouTubeQuality) -> u32 {
+    match q {
+        .P720 => 720u32
+        .P1080 => 1080u32
+        .P1440 => 1440u32
+        .P2160 => 2160u32
+    }
+}
+
+pub fn YouTubeQuality.label(q: YouTubeQuality) -> str {
+    match q {
+        .P720 => "720p"
+        .P1080 => "1080p"
+        .P1440 => "1440p"
+        .P2160 => "4K"
+    }
+}
+
+/// Builds a typed `yt-dlp -f` selector string and reports whether pre-muxed fallback is used.
+pub fn YouTubeQuality.ytdlp_format_selector(
+    q: YouTubeQuality,
+    include_audio: bool,
+    has_ffmpeg: bool,
+) -> (str, bool) {
+    let h = q.max_height()
+    if !include_audio {
+        if h > 1080u32 {
+            ("bv*[height<=$h][vcodec!^=av01]/bv*[height<=$h]/b[height<=$h]", false)
+        } else {
+            ("bv*[height<=$h][ext=mp4][vcodec^=avc1]/bv*[height<=$h][ext=mp4]/bv*[height<=$h]/b[height<=$h]", false)
+        }
+    } else if has_ffmpeg {
+        if h > 1080u32 {
+            ("bv*[height<=$h][vcodec!^=av01]+ba[ext=m4a]/bv*[height<=$h][vcodec!^=av01]+ba/bv*[height<=$h]+ba/b[height<=$h]", false)
+        } else {
+            ("bv*[height<=$h][ext=mp4][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=$h][ext=mp4]+ba[ext=m4a]/b[height<=$h][ext=mp4]/bv*[height<=$h]+ba/b[height<=$h]", false)
+        }
+    } else {
+        ("b[height<=$h][ext=mp4]/b[height<=$h]/b", true)
+    }
+}
+
+/// Errors produced by strict URL validation.
+@derive(Eq, Copy)
+pub enum UrlError {
+    Empty
+    TooLong
+    InvalidChars
+    NotHttps
+    InvalidHost
+    UnsupportedHost
+    PlaylistNotSupported
+    MissingVideoId
+    InvalidVideoId
+    UnsupportedFormat
+}
+
+/// Strictly validated YouTube video ID, reconstructed canonical URL, and NTFS-safe folder slug.
+pub struct ValidatedYouTubeUrl {
+    pub video_id: str
+    pub canonical_url: str
+    pub folder_slug: str
+}
+
+priv fn is_ascii_id_char(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8
+        || b == 45u8
+}
+
+priv fn is_valid_video_id(id: str) -> bool {
+    let b: [u8] = id
+    if b.len() != 11u64 { return false }
+    for i in 0u64..11u64 {
+        if !is_ascii_id_char(b[i]) { return false }
+    }
+    true
+}
+
+priv fn has_bad_url_bytes(raw: str) -> bool {
+    let b: [u8] = raw
+    let n = b.len()
+    for i in 0u64..n {
+        let c = b[i]
+        if c < 0x20u8 || c == 0x7Fu8 || c == 92u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn extract_single_v_param(query: str) -> str fails { UrlError } {
+    let found: str = ""
+    let has_v = false
+    let parts = query.split("&")
+    let n = parts.len()
+    for i in 0u64..n {
+        let p = parts[i]
+        if p.starts_with("v=") {
+            if has_v { fail .InvalidVideoId }
+            found = p[2u64..p.len()].clone()
+            has_v = true
+        }
+    }
+    if !has_v || found.is_empty() {
+        fail .MissingVideoId
+    }
+    found
+}
+
+priv fn hex8_lower(v: u32) -> str {
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    let shift: u32 = 28u32
+    for i in 0u64..8u64 {
+        let _ = i
+        let nibble = ((v >> shift) & 0xFu32).to_u64()
+        out.push_byte(std.enc.hex_digit_lower(nibble))
+        if shift >= 4u32 { shift -= 4u32 }
+    }
+    out.to_str() catch { std.Malformed { .. } => "00000000" }
+}
+
+priv fn make_folder_slug(video_id: str) -> str {
+    let id_low = std.text.ascii_lower_str(video_id)
+    let h = core.fnv1a_64_str(video_id)
+    let h32 = (h ^ (h >> 32)).to_u32()
+    let hx = hex8_lower(h32)
+    "yt-$id_low-$hx"
+}
+
+/// Validates a user-supplied YouTube URL and discards raw input after extracting the 11-char ID.
+pub fn parse_and_validate_youtube_url(raw: str) -> ValidatedYouTubeUrl fails { UrlError } {
+    if has_bad_url_bytes(raw) { fail .InvalidChars }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { fail .Empty }
+    if trimmed.len() > MAX_URL_LEN { fail .TooLong }
+    if trimmed.starts_with("-") { fail .NotHttps }
+    if trimmed.contains(" ") { fail .InvalidChars }
+    if !trimmed.starts_with("https://") { fail .NotHttps }
+
+    let rest = trimmed[8u64..trimmed.len()]
+    let rb: [u8] = rest
+    let auth_end = rb.len()
+    for i in 0u64..rb.len() {
+        let c = rb[i]
+        if c == 47u8 || c == 63u8 || c == 35u8 {
+            auth_end = i
+            break
+        }
+    }
+    let authority = rest[0u64..auth_end].clone()
+    let after_auth = rest[auth_end..rb.len()].clone()
+    if authority.is_empty() || authority.contains("@") || authority.contains(":") {
+        fail .InvalidHost
+    }
+
+    let host = std.text.ascii_lower_str(authority)
+    let is_short = host == "youtu.be"
+    let is_yt = host == "youtube.com"
+        || host == "www.youtube.com"
+        || host == "m.youtube.com"
+        || host == "music.youtube.com"
+        || host == "www.youtube-nocookie.com"
+    if !is_short && !is_yt {
+        fail .UnsupportedHost
+    }
+
+    // Strip fragment `#...`
+    let ab: [u8] = after_auth
+    let frag_idx = ab.len()
+    for i in 0u64..ab.len() {
+        if ab[i] == 35u8 {
+            frag_idx = i
+            break
+        }
+    }
+    let no_frag = after_auth[0u64..frag_idx].clone()
+    let nb: [u8] = no_frag
+    let q_idx = nb.len()
+    for i in 0u64..nb.len() {
+        if nb[i] == 63u8 {
+            q_idx = i
+            break
+        }
+    }
+    let path = no_frag[0u64..q_idx].clone()
+    let query = if q_idx < nb.len() { no_frag[q_idx + 1u64..nb.len()].clone() } else { "" }
+
+    let video_id: str = ""
+    if is_short {
+        let pb: [u8] = path
+        let start: u64 = 0u64
+        while start < pb.len() && pb[start] == 47u8 { start += 1u64 }
+        let end = start
+        while end < pb.len() && pb[end] != 47u8 { end += 1u64 }
+        if end == start { fail .MissingVideoId }
+        video_id = path[start..end].clone()
+    } else if path == "/watch" || path == "/watch/" {
+        video_id = extract_single_v_param(query)?
+    } else if path.starts_with("/shorts/") {
+        let sub = path[8u64..path.len()]
+        let sb: [u8] = sub
+        let end = sb.len()
+        for i in 0u64..sb.len() { if sb[i] == 47u8 { end = i; break } }
+        if end == 0u64 { fail .MissingVideoId }
+        video_id = sub[0u64..end].clone()
+    } else if path.starts_with("/embed/") {
+        let sub = path[7u64..path.len()]
+        let sb: [u8] = sub
+        let end = sb.len()
+        for i in 0u64..sb.len() { if sb[i] == 47u8 { end = i; break } }
+        if end == 0u64 { fail .MissingVideoId }
+        video_id = sub[0u64..end].clone()
+    } else if path.starts_with("/live/") {
+        let sub = path[6u64..path.len()]
+        let sb: [u8] = sub
+        let end = sb.len()
+        for i in 0u64..sb.len() { if sb[i] == 47u8 { end = i; break } }
+        if end == 0u64 { fail .MissingVideoId }
+        video_id = sub[0u64..end].clone()
+    } else if path == "/playlist" {
+        fail .PlaylistNotSupported
+    } else {
+        fail .UnsupportedFormat
+    }
+
+    if !is_valid_video_id(video_id) {
+        fail .InvalidVideoId
+    }
+
+    ValidatedYouTubeUrl {
+        canonical_url: "https://www.youtube.com/watch?v=$video_id",
+        folder_slug: make_folder_slug(video_id),
+        video_id,
+    }
+}
+
+/// Validates a generic remote HTTPS video stream URL (rejects `http://`, `file://`, userinfo, flags, control chars).
+pub fn sanitize_stream_url(raw: str) -> str fails { UrlError } {
+    if has_bad_url_bytes(raw) { fail .InvalidChars }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { fail .Empty }
+    if trimmed.len() > MAX_URL_LEN { fail .TooLong }
+    if trimmed.starts_with("-") || trimmed.contains(" ") { fail .InvalidChars }
+    if !trimmed.starts_with("https://") { fail .NotHttps }
+
+    let rest = trimmed[8u64..trimmed.len()]
+    let rb: [u8] = rest
+    let auth_end = rb.len()
+    for i in 0u64..rb.len() {
+        let c = rb[i]
+        if c == 47u8 || c == 63u8 || c == 35u8 {
+            auth_end = i
+            break
+        }
+    }
+    let authority = rest[0u64..auth_end]
+    if authority.is_empty() || authority.contains("@") || authority.contains(" ") {
+        fail .InvalidHost
+    }
+    trimmed.clone()
+}
+
+priv fn push_base_ytdlp_flags(mut args: Vec<str>, socket_timeout_sec: u32) {
+    args.push("--ignore-config")
+    args.push("--no-plugin-dirs")
+    args.push("--no-exec")
+    args.push("--no-playlist")
+    args.push("--no-cookies")
+    args.push("--use-extractors")
+    args.push("youtube")
+    args.push("--socket-timeout")
+    args.push("$socket_timeout_sec")
+}
+
+/// Builds a hardened argv array for `yt-dlp` metadata probing (`--dump-single-json`).
+pub fn build_ytdlp_probe_args(validated: ValidatedYouTubeUrl) -> Vec<str> {
+    let args: Vec<str> = []
+    push_base_ytdlp_flags(mut args, 15u32)
+    args.push("--skip-download")
+    args.push("--dump-single-json")
+    args.push("--")
+    args.push(validated.canonical_url.clone())
+    args
+}
+
+/// Builds a hardened argv array for `yt-dlp` downloading to `output_template`.
+pub fn build_ytdlp_download_args(
+    validated: ValidatedYouTubeUrl,
+    quality: YouTubeQuality,
+    include_audio: bool,
+    has_ffmpeg: bool,
+    output_template: str,
+) -> (Vec<str>, bool) {
+    let (fmt, fallback_used) = quality.ytdlp_format_selector(include_audio, has_ffmpeg)
+    let args: Vec<str> = []
+    push_base_ytdlp_flags(mut args, 20u32)
+    args.push("--max-filesize")
+    args.push(MAX_DOWNLOAD_FILESIZE_ARG.clone())
+    args.push("-f")
+    args.push(fmt)
+    if include_audio && has_ffmpeg {
+        args.push("--merge-output-format")
+        args.push("mp4")
+    }
+    args.push("--no-part")
+    args.push("--newline")
+    args.push("-o")
+    args.push(output_template.clone())
+    args.push("--")
+    args.push(validated.canonical_url.clone())
+    (args, fallback_used)
+}
+
+/// Returns strict stream-mode `libmpv` options enforcing `lavf` demuxer, TLS verify, bounded cache,
+/// protocol whitelist, reconnect, and `stop-screensaver=no`.
+pub fn stream_protocol_options(has_proxy: bool, include_audio: bool) -> Vec<OptionPair> {
+    let opts: Vec<OptionPair> = [
+        OptionPair { key: "terminal", val: "no" },
+        OptionPair { key: "msg-level", val: "all=no" },
+        OptionPair { key: "cache", val: "yes" },
+        OptionPair { key: "demuxer-max-bytes", val: "64MiB" },
+        OptionPair { key: "demuxer-max-back-bytes", val: "16MiB" },
+        OptionPair { key: "demuxer-readahead-secs", val: "25" },
+        OptionPair { key: "stream-lavf-o", val: "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5" },
+        OptionPair {
+            key: "demuxer-lavf-o",
+            val: if has_proxy { STREAM_PROXY_PROTOCOL_WHITELIST } else { STREAM_PROTOCOL_WHITELIST },
+        },
+        OptionPair { key: "demuxer", val: "lavf" },
+        OptionPair { key: "audio-demuxer", val: "lavf" },
+        OptionPair { key: "tls-verify", val: "yes" },
+        OptionPair { key: "stop-screensaver", val: "no" },
+    ]
+    if !include_audio {
+        opts.push(OptionPair { key: "aid", val: "no" })
+    }
+    opts
+}

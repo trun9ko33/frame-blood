@@ -1,0 +1,467 @@
+/// Core VM types, unboxed tagged `Val`, bytecode opcodes, `ScriptEnv`, `Program`, and `VmState`.
+namespace script
+
+/// Structured error returned by lexing, compiling, or executing SceneScript.
+@derive(Eq, Copy)
+pub enum Error {
+    SyntaxError { line: u32, code: u32 }
+    CompileError { line: u32, code: u32 }
+    RegisterOverflow
+    StepLimit
+    StackOverflow
+    ArenaFull
+    RuntimeError { code: u32 }
+}
+
+// Value tags for unboxed `Val` (zero heap allocation, zero GC).
+pub const VAL_UNDEF: u8 = 0u8
+pub const VAL_NULL: u8 = 1u8
+pub const VAL_BOOL: u8 = 2u8
+pub const VAL_NUM: u8 = 3u8
+pub const VAL_VEC2: u8 = 4u8
+pub const VAL_VEC3: u8 = 5u8
+pub const VAL_VEC4: u8 = 6u8
+pub const VAL_STR_CONST: u8 = 7u8
+pub const VAL_STR_SCRATCH: u8 = 8u8
+pub const VAL_DATE: u8 = 9u8
+pub const VAL_DATE_FMT: u8 = 10u8
+pub const VAL_AUDIO_BUF: u8 = 11u8
+pub const VAL_AUDIO_VIEW: u8 = 12u8
+pub const VAL_OBJ: u8 = 13u8
+pub const VAL_ARR: u8 = 14u8
+pub const VAL_FUNC: u8 = 15u8
+pub const VAL_BUILTIN: u8 = 16u8
+pub const VAL_LAYER: u8 = 17u8
+
+// Built-in object identifiers (`VAL_BUILTIN` aux field).
+pub const BI_ENGINE: u32 = 0u32
+pub const BI_MATH: u32 = 1u32
+pub const BI_THIS_LAYER: u32 = 2u32
+pub const BI_THIS_SCENE: u32 = 3u32
+pub const BI_THIS_OBJECT: u32 = 4u32
+pub const BI_INTL: u32 = 5u32
+pub const BI_DATE_CTOR: u32 = 6u32
+pub const BI_VEC2_CTOR: u32 = 7u32
+pub const BI_VEC3_CTOR: u32 = 8u32
+pub const BI_VEC4_CTOR: u32 = 9u32
+pub const BI_WEMATH: u32 = 10u32
+pub const BI_CONSOLE: u32 = 11u32
+pub const BI_ENGINE_AUDIO: u32 = 12u32
+pub const BI_ENGINE_USER_PROPS: u32 = 13u32
+pub const BI_ENGINE_CURSOR: u32 = 14u32
+pub const BI_INTL_DTF_CTOR: u32 = 15u32
+pub const BI_WECOLOR: u32 = 16u32
+
+// Audio view channel codes (`VAL_AUDIO_VIEW` aux field low 8 bits; resolution in upper bits).
+pub const AUDIO_CH_AVG: u32 = 0u32
+pub const AUDIO_CH_LEFT: u32 = 1u32
+pub const AUDIO_CH_RIGHT: u32 = 2u32
+
+/// Unboxed tagged SceneScript value (`@derive(Copy)`, zero heap allocation).
+@derive(Copy)
+pub struct Val {
+    pub tag: u8 = 0u8
+    pub aux: u32 = 0u32
+    pub len: u32 = 0u32
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+    pub w: f64 = 0.0
+}
+
+pub fn Val.undef() -> Val { Val { tag: VAL_UNDEF, aux: 0u32, len: 0u32, x: 0.0, y: 0.0, z: 0.0, w: 0.0 } }
+pub fn Val.null() -> Val { Val { tag: VAL_NULL, aux: 0u32, len: 0u32, x: 0.0, y: 0.0, z: 0.0, w: 0.0 } }
+pub fn Val.bool_val(b: bool) -> Val { Val { tag: VAL_BOOL, aux: if b { 1u32 } else { 0u32 }, len: 0u32, x: 0.0, y: 0.0, z: 0.0, w: 0.0 } }
+pub fn Val.num(v: f64) -> Val { Val { tag: VAL_NUM, aux: 0u32, len: 0u32, x: v, y: 0.0, z: 0.0, w: 0.0 } }
+pub fn Val.vec2(x: f64, y: f64) -> Val { Val { tag: VAL_VEC2, aux: 0u32, len: 0u32, x, y, z: 0.0, w: 0.0 } }
+pub fn Val.vec3(x: f64, y: f64, z: f64) -> Val { Val { tag: VAL_VEC3, aux: 0u32, len: 0u32, x, y, z, w: 0.0 } }
+pub fn Val.vec4(x: f64, y: f64, z: f64, w: f64) -> Val { Val { tag: VAL_VEC4, aux: 0u32, len: 0u32, x, y, z, w } }
+pub fn Val.str_const(off: u32, len: u32) -> Val { Val { tag: VAL_STR_CONST, aux: off, len, x: 0.0, y: 0.0, z: 0.0, w: 0.0 } }
+pub fn Val.str_scratch(off: u32, len: u32) -> Val { Val { tag: VAL_STR_SCRATCH, aux: off, len, x: 0.0, y: 0.0, z: 0.0, w: 0.0 } }
+pub fn Val.date(ms: f64) -> Val { Val { tag: VAL_DATE, aux: 0u32, len: 0u32, x: ms, y: 0.0, z: 0.0, w: 0.0 } }
+pub fn Val.date_fmt(idx: u32) -> Val { Val { tag: VAL_DATE_FMT, aux: idx, len: 0u32, x: 0.0, y: 0.0, z: 0.0, w: 0.0 } }
+pub fn Val.audio_buf(res: u32) -> Val { Val { tag: VAL_AUDIO_BUF, aux: res, len: 0u32, x: 0.0, y: 0.0, z: 0.0, w: 0.0 } }
+pub fn Val.audio_view(res: u32, ch: u32) -> Val { Val { tag: VAL_AUDIO_VIEW, aux: (res << 8) | (ch & 0xFFu32), len: 0u32, x: 0.0, y: 0.0, z: 0.0, w: 0.0 } }
+pub fn Val.obj(id: u32) -> Val { Val { tag: VAL_OBJ, aux: id, len: 0u32, x: 0.0, y: 0.0, z: 0.0, w: 0.0 } }
+pub fn Val.arr(id: u32) -> Val { Val { tag: VAL_ARR, aux: id, len: 0u32, x: 0.0, y: 0.0, z: 0.0, w: 0.0 } }
+pub fn Val.func(id: u32) -> Val { Val { tag: VAL_FUNC, aux: id, len: 0u32, x: 0.0, y: 0.0, z: 0.0, w: 0.0 } }
+pub fn Val.builtin(id: u32) -> Val { Val { tag: VAL_BUILTIN, aux: id, len: 0u32, x: 0.0, y: 0.0, z: 0.0, w: 0.0 } }
+pub fn Val.layer(idx: u32) -> Val { Val { tag: VAL_LAYER, aux: idx, len: 0u32, x: 0.0, y: 0.0, z: 0.0, w: 0.0 } }
+
+/// Compact 32-bit opcode packing: `op | (dst << 8) | (a << 16) | (b << 24)`.
+pub const OP_NOP: u8 = 0u8
+pub const OP_LOAD_K: u8 = 1u8
+pub const OP_LOAD_STR: u8 = 2u8
+pub const OP_LOAD_UNDEF: u8 = 3u8
+pub const OP_LOAD_NULL: u8 = 4u8
+pub const OP_LOAD_BOOL: u8 = 5u8
+pub const OP_MOV: u8 = 6u8
+pub const OP_GET_GLOBAL: u8 = 7u8
+pub const OP_SET_GLOBAL: u8 = 8u8
+pub const OP_GET_BUILTIN: u8 = 9u8
+pub const OP_ADD: u8 = 10u8
+pub const OP_SUB: u8 = 11u8
+pub const OP_MUL: u8 = 12u8
+pub const OP_DIV: u8 = 13u8
+pub const OP_MOD: u8 = 14u8
+pub const OP_NEG: u8 = 15u8
+pub const OP_BITAND: u8 = 16u8
+pub const OP_BITOR: u8 = 17u8
+pub const OP_BITXOR: u8 = 18u8
+pub const OP_BITNOT: u8 = 19u8
+pub const OP_SHL: u8 = 20u8
+pub const OP_SHR: u8 = 21u8
+pub const OP_USHR: u8 = 22u8
+pub const OP_NOT: u8 = 23u8
+pub const OP_EQ: u8 = 24u8
+pub const OP_NE: u8 = 25u8
+pub const OP_LT: u8 = 26u8
+pub const OP_LE: u8 = 27u8
+pub const OP_GT: u8 = 28u8
+pub const OP_GE: u8 = 29u8
+pub const OP_JMP: u8 = 30u8
+pub const OP_JMP_IF_FALSE: u8 = 31u8
+pub const OP_JMP_IF_TRUE: u8 = 32u8
+pub const OP_NEW_OBJ: u8 = 33u8
+pub const OP_NEW_ARR: u8 = 34u8
+pub const OP_GET_PROP: u8 = 35u8
+pub const OP_SET_PROP: u8 = 36u8
+pub const OP_GET_INDEX: u8 = 37u8
+pub const OP_SET_INDEX: u8 = 38u8
+pub const OP_CALL: u8 = 39u8
+pub const OP_CALL_METHOD: u8 = 40u8
+pub const OP_NEW: u8 = 41u8
+pub const OP_RET: u8 = 42u8
+pub const OP_LOAD_FN: u8 = 43u8
+pub const OP_INC_NUM: u8 = 44u8
+pub const OP_DEC_NUM: u8 = 45u8
+
+@inline
+pub fn encode_op(op: u8, dst: u8, a: u8, b: u8) -> u32 {
+    op.to_u32() | (dst.to_u32() << 8) | (a.to_u32() << 16) | (b.to_u32() << 24)
+}
+
+@inline pub fn dec_op(ins: u32) -> u8 { (ins & 0xFFu32).to_u8() }
+@inline pub fn dec_dst(ins: u32) -> u8 { ((ins >> 8) & 0xFFu32).to_u8() }
+@inline pub fn dec_a(ins: u32) -> u8 { ((ins >> 16) & 0xFFu32).to_u8() }
+@inline pub fn dec_b(ins: u32) -> u8 { ((ins >> 24) & 0xFFu32).to_u8() }
+
+/// Span + precomputed FNV1a-64 hash into `Program.str_pool`.
+@derive(Eq, Copy)
+pub struct StrSpan {
+    pub off: u32 = 0u32
+    pub len: u32 = 0u32
+    pub hash: u64 = 0u64
+}
+
+/// Compiled function descriptor.
+@derive(Eq, Copy)
+pub struct FuncDef {
+    pub code_start: u32 = 0u32
+    pub code_end: u32 = 0u32
+    pub param_count: u8 = 0u8
+    pub max_regs: u8 = 0u8
+    pub name_idx: u32 = 0u32
+}
+
+/// Compiled SceneScript program with flat bytecode, unboxed `f64` constant pool, and string pool.
+pub struct Program {
+    pub code: Vec<u32>
+    pub consts: Vec<f64>
+    pub str_pool: std.bytes.Bytes
+    pub str_spans: Vec<StrSpan>
+    pub funcs: Vec<FuncDef>
+    pub global_count: u32 = 0u32
+    pub init_fn: u32 = 0u32
+    pub update_fn: u32 = 0u32
+    pub has_update: bool = false
+    pub uses_audio: bool = false
+}
+
+/// Dynamic property slot inside `VmState.props`.
+@derive(Copy)
+pub struct PropRec {
+    pub key_hash: u64 = 0u64
+    pub key_off: u32 = 0u32
+    pub key_len: u32 = 0u32
+    pub val: Val = Val { tag: 0u8, aux: 0u32, len: 0u32, x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+    pub next: u32 = 0xFFFF_FFFFu32
+}
+
+/// Dynamic script object header pointing into `VmState.props`.
+@derive(Copy)
+pub struct ObjRec {
+    pub head: u32 = 0xFFFF_FFFFu32
+}
+
+/// Dynamic script array header pointing into `VmState.arr_items`.
+@derive(Copy)
+pub struct ArrRec {
+    pub start: u32 = 0u32
+    pub len: u32 = 0u32
+    pub cap: u32 = 0u32
+}
+
+/// Call frame saved on `VmState.frames`.
+@derive(Copy)
+pub struct CallFrame {
+    pub fn_id: u32 = 0u32
+    pub pc: u32 = 0u32
+    pub reg_base: u32 = 0u32
+    pub dst_reg: u8 = 0u8
+}
+
+/// Locale identifier codes for clean-room `Intl.DateTimeFormat`.
+pub const LOC_EN_US: u8 = 0u8
+pub const LOC_EN_GB: u8 = 1u8
+pub const LOC_ZH: u8 = 2u8
+pub const LOC_JA: u8 = 3u8
+pub const LOC_KO: u8 = 4u8
+pub const LOC_TR: u8 = 5u8
+pub const LOC_DE: u8 = 6u8
+pub const LOC_FR: u8 = 7u8
+pub const LOC_ES: u8 = 8u8
+pub const LOC_RU: u8 = 9u8
+
+// Format style codes (0=none, 1=numeric, 2=2-digit, 3=short, 4=long, 5=narrow).
+pub const FMT_NONE: u8 = 0u8
+pub const FMT_NUMERIC: u8 = 1u8
+pub const FMT_2DIGIT: u8 = 2u8
+pub const FMT_SHORT: u8 = 3u8
+pub const FMT_LONG: u8 = 4u8
+pub const FMT_NARROW: u8 = 5u8
+
+/// Pre-parsed `Intl.DateTimeFormat` options stored unboxed in `VmState.fmts`.
+@derive(Eq, Copy)
+pub struct FmtOptions {
+    pub locale: u8 = 0u8
+    pub weekday: u8 = 0u8
+    pub year: u8 = 0u8
+    pub month: u8 = 0u8
+    pub day: u8 = 0u8
+    pub hour: u8 = 0u8
+    pub minute: u8 = 0u8
+    pub second: u8 = 0u8
+    pub hour12_set: bool = false
+    pub hour12: bool = true
+    pub tz_offset_min: i32 = 0i32
+}
+
+/// Mutable scene layer snapshot exposed to `thisLayer`, `thisObject`, and `thisScene.getLayer(name)`.
+pub struct LayerState {
+    pub name: str
+    pub name_hash: u64
+    pub origin_x: f64 = 0.0
+    pub origin_y: f64 = 0.0
+    pub origin_z: f64 = 0.0
+    pub scale_x: f64 = 1.0
+    pub scale_y: f64 = 1.0
+    pub scale_z: f64 = 1.0
+    pub angles_x: f64 = 0.0
+    pub angles_y: f64 = 0.0
+    pub angles_z: f64 = 0.0
+    pub alpha: f64 = 1.0
+    pub color_r: f64 = 1.0
+    pub color_g: f64 = 1.0
+    pub color_b: f64 = 1.0
+    pub visible: bool = true
+    pub volume: f64 = 1.0
+    pub text_buf: std.bytes.Bytes
+    pub dirty: bool = false
+}
+
+pub fn LayerState.new(name: str) -> LayerState {
+    LayerState {
+        name: name.clone(),
+        name_hash: core.fnv1a_64_str(name),
+        origin_x: 0.0,
+        origin_y: 0.0,
+        origin_z: 0.0,
+        scale_x: 1.0,
+        scale_y: 1.0,
+        scale_z: 1.0,
+        angles_x: 0.0,
+        angles_y: 0.0,
+        angles_z: 0.0,
+        alpha: 1.0,
+        color_r: 1.0,
+        color_g: 1.0,
+        color_b: 1.0,
+        visible: true,
+        volume: 1.0,
+        text_buf: std.bytes.Bytes.with_capacity(128u64),
+        dirty: false,
+    }
+}
+
+/// Caller-provided user property entry (`engine.userProperties.<key>`).
+@derive(Copy)
+pub struct UserProp {
+    pub key_hash: u64
+    pub val: Val
+}
+
+/// Environment snapshot passed to `init_vm` and `tick` (zero allocations during `tick`).
+pub struct ScriptEnv {
+    pub runtime: f64 = 0.0
+    pub frametime: f64 = 0.0
+    pub width: f64 = 1920.0
+    pub height: f64 = 1080.0
+    pub cursor_x: f64 = 0.5
+    pub cursor_y: f64 = 0.5
+    pub time_of_day: f64 = 0.5
+    pub audio_left: [f32; 64]
+    pub audio_right: [f32; 64]
+    pub layers: Vec<LayerState>
+    pub this_layer_idx: u32 = 0u32
+    pub user_props: Vec<UserProp>
+}
+
+pub fn ScriptEnv.default() -> ScriptEnv {
+    ScriptEnv {
+        runtime: 0.0,
+        frametime: 0.033,
+        width: 1920.0,
+        height: 1080.0,
+        cursor_x: 0.5,
+        cursor_y: 0.5,
+        time_of_day: 0.5,
+        audio_left: [0.0; 64],
+        audio_right: [0.0; 64],
+        layers: [],
+        this_layer_idx: 0u32,
+        user_props: [],
+    }
+}
+
+pub fn ScriptEnv.set_user_prop_num(mut env: ScriptEnv, key: str, v: f64) {
+    let h = core.fnv1a_64_str(key)
+    for i in 0u64..env.user_props.len() {
+        if env.user_props[i].key_hash == h {
+            env.user_props[i].val = Val.num(v)
+            return
+        }
+    }
+    env.user_props.push(UserProp { key_hash: h, val: Val.num(v) })
+}
+
+pub fn ScriptEnv.set_user_prop_bool(mut env: ScriptEnv, key: str, v: bool) {
+    let h = core.fnv1a_64_str(key)
+    for i in 0u64..env.user_props.len() {
+        if env.user_props[i].key_hash == h {
+            env.user_props[i].val = Val.bool_val(v)
+            return
+        }
+    }
+    env.user_props.push(UserProp { key_hash: h, val: Val.bool_val(v) })
+}
+
+/// Pre-allocated VM execution state (reused across all ticks for `@budget(max_heap_allocs: 0)`).
+pub struct VmState {
+    pub regs: Vec<Val>
+    pub globals: Vec<Val>
+    pub frames: Vec<CallFrame>
+    pub objs: Vec<ObjRec>
+    pub props: Vec<PropRec>
+    pub arrs: Vec<ArrRec>
+    pub arr_items: Vec<Val>
+    pub fmts: Vec<FmtOptions>
+    pub str_scratch: std.bytes.Bytes
+    pub out_buf: core.ScratchBuf
+    pub rng: core.XorShift64
+    pub max_steps: u64 = 500_000u64
+    pub obj_cursor: u32 = 0u32
+    pub prop_cursor: u32 = 0u32
+    pub arr_cursor: u32 = 0u32
+    pub arr_item_cursor: u32 = 0u32
+    pub fmt_cursor: u32 = 0u32
+    pub base_obj_cursor: u32 = 0u32
+    pub base_prop_cursor: u32 = 0u32
+    pub base_arr_cursor: u32 = 0u32
+    pub base_arr_item_cursor: u32 = 0u32
+    pub base_fmt_cursor: u32 = 0u32
+    pub base_str_len: u64 = 0u64
+    pub initialized: bool = false
+}
+
+/// Pre-allocates fixed register, call-stack, object, array, formatter, and string scratch arenas.
+pub fn VmState.new(global_count: u32) -> VmState {
+    let regs: Vec<Val> = Vec.with_capacity<Val>(512u64)
+    for _i in 0u64..512u64 { regs.push(Val.undef()) }
+    let gcap: u64 = if global_count < 32u32 { 32u64 } else { global_count.to_u64() }
+    let globals: Vec<Val> = Vec.with_capacity<Val>(gcap)
+    for _i in 0u64..gcap { globals.push(Val.undef()) }
+    let frames: Vec<CallFrame> = Vec.with_capacity<CallFrame>(32u64)
+    for _i in 0u64..32u64 { frames.push(CallFrame { fn_id: 0u32, pc: 0u32, reg_base: 0u32, dst_reg: 0u8 }) }
+    let objs: Vec<ObjRec> = Vec.with_capacity<ObjRec>(64u64)
+    for _i in 0u64..64u64 { objs.push(ObjRec { head: 0xFFFF_FFFFu32 }) }
+    let props: Vec<PropRec> = Vec.with_capacity<PropRec>(256u64)
+    for _i in 0u64..256u64 { props.push(PropRec { key_hash: 0u64, key_off: 0u32, key_len: 0u32, val: Val.undef(), next: 0xFFFF_FFFFu32 }) }
+    let arrs: Vec<ArrRec> = Vec.with_capacity<ArrRec>(32u64)
+    for _i in 0u64..32u64 { arrs.push(ArrRec { start: 0u32, len: 0u32, cap: 0u32 }) }
+    let arr_items: Vec<Val> = Vec.with_capacity<Val>(256u64)
+    for _i in 0u64..256u64 { arr_items.push(Val.undef()) }
+    let fmts: Vec<FmtOptions> = Vec.with_capacity<FmtOptions>(32u64)
+    for _i in 0u64..32u64 { fmts.push(FmtOptions { locale: 0u8, weekday: 0u8, year: 0u8, month: 0u8, day: 0u8, hour: 0u8, minute: 0u8, second: 0u8, hour12_set: false, hour12: true, tz_offset_min: 0i32 }) }
+    VmState {
+        regs,
+        globals,
+        frames,
+        objs,
+        props,
+        arrs,
+        arr_items,
+        fmts,
+        str_scratch: std.bytes.Bytes.with_capacity(2048u64),
+        out_buf: core.ScratchBuf.with_capacity(512u64),
+        rng: core.XorShift64.new(0x9E37_79B9_7F4A_7C15u64),
+        max_steps: 500_000u64,
+        obj_cursor: 0u32,
+        prop_cursor: 0u32,
+        arr_cursor: 0u32,
+        arr_item_cursor: 0u32,
+        fmt_cursor: 0u32,
+        base_obj_cursor: 0u32,
+        base_prop_cursor: 0u32,
+        base_arr_cursor: 0u32,
+        base_arr_item_cursor: 0u32,
+        base_fmt_cursor: 0u32,
+        base_str_len: 0u64,
+        initialized: false,
+    }
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    let n = a.len()
+    if n != b.len() { return false }
+    for i in 0u64..n {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn bytes_eq_str(a: [u8], s: str) -> bool {
+    let b: [u8] = s
+    bytes_eq(a, b)
+}
+
+priv fn val_to_bool(v: Val) -> bool {
+    match v.tag {
+        0u8 => false
+        1u8 => false
+        2u8 => v.aux != 0u32
+        3u8 => v.x != 0.0 && v.x == v.x
+        7u8 => v.len != 0u32
+        8u8 => v.len != 0u32
+        _ => true
+    }
+}
+
+priv fn val_to_num(v: Val) -> f64 {
+    match v.tag {
+        2u8 => if v.aux != 0u32 { 1.0 } else { 0.0 }
+        3u8 => v.x
+        9u8 => v.x
+        _ => 0.0
+    }
+}

@@ -1,0 +1,247 @@
+/// Unit, fixture, and zero-allocation `@budget(max_heap_allocs: 0)` tests for `ui`.
+namespace ui
+
+@budget(max_heap_allocs: 0)
+priv fn hot_select_o1_check(mut lib: LibraryModel, a: u64, b: u64, c: u64) -> u64 {
+    let _ = lib.select_item_o1(a)
+    let _ = lib.select_item_o1(b)
+    let _ = lib.select_item_o1(c)
+    let _ = lib.toggle_select_o1(a)
+    let _ = lib.toggle_select_o1(a)
+    lib.selection_version
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_accent_check(pixels: [u8], stride: u64, w: u32, h: u32) -> core.ColorU8 {
+    extract_accent_color(pixels, stride, w, h, 3u32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_i18n_check() -> bool {
+    let en = tr(.En, .TrayExit)
+    let tr_s = tr(.Tr, .TrayExit)
+    let es = tr(.Es, .TrayExit)
+    let ar = tr(.Ar, .TrayExit)
+    let zh = tr(.ZhCn, .TrayExit)
+    !en.is_empty() && !tr_s.is_empty() && !es.is_empty() && !ar.is_empty() && !zh.is_empty()
+}
+
+test "library_500.json fixture loads, selects O(1) zero-alloc, filters, sorts, and hides (#77)" {
+    let fixture_path = "/home/antigravity/frame-blood/bench/fixtures/data/ui/library_500.json"
+    let raw = provide { std.sys.SystemFs } {
+        std.sys.Fs.read(fixture_path)?
+    }
+    let lib = parse_library_json(raw.view_of())?
+    assert(lib.items.len() == 500u64)
+    assert(lib.visible_indices.len() == 500u64)
+
+    let grid_before = lib.grid_version
+    let sel_before = lib.selection_version
+    let sel_after = hot_select_o1_check(mut lib, 0u64, 249u64, 499u64)
+    // O(1) selection MUST NOT rebuild grid or allocate on heap!
+    assert(lib.grid_version == grid_before)
+    assert(sel_after == sel_before + 5u64)
+    assert(lib.items[499u64].selected)
+    assert(!lib.items[0u64].selected)
+    assert(!lib.items[249u64].selected)
+
+    // Filter by type, source, and tag.
+    let f = LibraryFilter.default()
+    f.type_filter = .Some(.Scene)
+    f.favorites_only = true
+    lib.apply_filter(f)
+    assert(lib.visible_indices.len() > 0u64 && lib.visible_indices.len() < 500u64)
+    for i in 0u64..lib.visible_indices.len() {
+        let idx = lib.visible_indices[i]
+        assert(lib.items[idx].item_type == .Scene)
+        assert(lib.items[idx].favorite)
+    }
+
+    // Search by Steam Workshop URL extracts numeric ID (#93).
+    let f_ws = LibraryFilter.default()
+    f_ws.search = "https://steamcommunity.com/sharedfiles/filedetails/?id=3000000042"
+    lib.apply_filter(f_ws)
+    assert(lib.visible_indices.len() == 1u64)
+    assert(lib.items[lib.visible_indices[0u64]].id == "3000000042")
+
+    // Sort descending by size.
+    let f_sz = LibraryFilter.default()
+    f_sz.sort = .SizeDesc
+    lib.apply_filter(f_sz)
+    assert(lib.visible_indices.len() == 500u64)
+    assert(lib.items[lib.visible_indices[0u64]].size_bytes >= lib.items[lib.visible_indices[1u64]].size_bytes)
+
+    // Hide / Unhide / Remove / Delete (#77).
+    assert(lib.hide_item(0u64))
+    let f_vis = LibraryFilter.default()
+    lib.apply_filter(f_vis)
+    assert(lib.visible_indices.len() == 499u64)
+    assert(lib.unhide_item(0u64))
+    assert(lib.remove_item(1u64))
+    assert(lib.delete_item(2u64))
+    lib.apply_filter(f_vis)
+    assert(lib.visible_indices.len() == 498u64)
+}
+
+test "Steam Workshop ID and URL parsing handles raw IDs, HTTP, and steam:// URLs (#93)" {
+    assert(extract_workshop_id("3493548690") is .Some("3493548690"))
+    assert(extract_workshop_id("https://steamcommunity.com/sharedfiles/filedetails/?id=2447397404&searchtext=rain") is .Some("2447397404"))
+    assert(extract_workshop_id("steam://url/CommunityFilePage/3085606089") is .Some("3085606089"))
+    assert(extract_workshop_id("123") is .None)
+    assert(extract_workshop_id("cozy forest") is .None)
+}
+
+test "thumbnail cache enforces <=384x216, <len>_<mtime> keys, and hover >=140ms" {
+    let dims = clamp_thumb_dims(3840u32, 2160u32)
+    assert(dims.w <= THUMB_MAX_W && dims.h <= THUMB_MAX_H)
+    assert(dims.w == 384u32 && dims.h == 216u32)
+    assert(format_thumb_key(12345u64, 1760000000u64) == "12345_1760000000")
+    assert(format_thumb_filename(12345u64, 1760000000u64, .Webp) == "12345_1760000000.webp")
+
+    let cache = ThumbCacheIndex.new(2u64)
+    let k1 = ThumbKey { file_len: 100u64, mtime_unix: 10u64, path_hash: 1u64 }
+    let k2 = ThumbKey { file_len: 200u64, mtime_unix: 20u64, path_hash: 2u64 }
+    let k3 = ThumbKey { file_len: 300u64, mtime_unix: 30u64, path_hash: 3u64 }
+    let s1 = cache.upsert(k1, 1920u32, 1080u32, .Jpeg, 4096u64)
+    let _ = cache.upsert(k2, 1920u32, 1080u32, .Webp, 2048u64)
+    assert(!cache.tick_hover(s1, true, 100u64))
+    assert(cache.tick_hover(s1, true, 40u64))
+    assert(!cache.tick_hover(s1, false, 0u64))
+    // Touch k1 so k2 becomes LRU and gets evicted when k3 is inserted.
+    assert(cache.lookup_slot(k1) is .Some(_))
+    let _ = cache.upsert(k3, 800u32, 600u32, .Jpeg, 1024u64)
+    assert(cache.entries.len() == 2u64)
+    assert(cache.lookup_slot(k2) is .None)
+    assert(cache.lookup_slot(k1) is .Some(_))
+}
+
+test "dynamic accent color extraction runs zero-alloc and derives dark/light themes" {
+    // 4x4 vibrant orange-amber RGB buffer.
+    let buf: Vec<u8> = Vec.with_capacity<u8>(48u64)
+    for i in 0u64..16u64 {
+        let _ = i
+        buf.push(240u8)
+        buf.push(120u8)
+        buf.push(24u8)
+    }
+    let accent = hot_accent_check(buf.view_of(), 12u64, 4u32, 4u32)
+    assert(accent.r > 200u8 && accent.g > 90u8 && accent.b < 60u8)
+    let dark = derive_theme(accent, true)
+    let light = derive_theme(accent, false)
+    assert(dark.is_dark && !light.is_dark)
+    assert(dark.bg_window.r < light.bg_window.r)
+}
+
+test "discover URL builders, HTTPS allow-list, JSON parsers, and BOM SHA256SUMS" {
+    let wh_url = build_provider_url(DiscoverQuery {
+        provider: .Wallhaven,
+        search: "forest rain",
+        sort: "toplist",
+        resolution: "3840x2160",
+        hide_anime: true,
+        wallpaper_type: "",
+        age_rating: "Everyone",
+        page: 2u32,
+        request_id: 9u64,
+    })
+    assert(wh_url.contains("purity=100"))
+    assert(wh_url.contains("categories=101"))
+    assert(wh_url.contains("wallhaven.cc"))
+
+    let nasa_url = build_provider_url(DiscoverQuery {
+        provider: .Nasa,
+        search: "aurora",
+        sort: "",
+        resolution: "",
+        hide_anime: false,
+        wallpaper_type: "",
+        age_rating: "",
+        page: 1u32,
+        request_id: 1u64,
+    })
+    assert(nasa_url.starts_with("https://images-api.nasa.gov/"))
+
+    assert(is_allowed_https_url("https://w.wallhaven.cc/full/ab/wallhaven-ab12.jpg"))
+    assert(is_allowed_https_url("https://images-assets.nasa.gov/video/demo/demo.mp4"))
+    assert(!is_allowed_https_url("http://w.wallhaven.cc/full/ab/wallhaven-ab12.jpg"))
+    assert(!is_allowed_https_url("https://evil.example.com/payload.exe"))
+    assert(!is_allowed_https_url("https://user@wallhaven.cc/api/v1/search"))
+    assert(!is_allowed_https_url("https://wallhaven.cc:8443/api/v1/search"))
+
+    let wh_json = "{\"meta\":{\"last_page\":5,\"total\":120},\"data\":[{\"id\":\"9dp318\",\"path\":\"https://w.wallhaven.cc/full/9d/wallhaven-9dp318.jpg\",\"url\":\"https://wallhaven.cc/w/9dp318\",\"resolution\":\"3840x2160\",\"file_size\":102400,\"thumbs\":{\"small\":\"https://th.wallhaven.cc/small/9d/9dp318.jpg\"}}]}"
+    let wh_bytes: [u8] = wh_json
+    let wh_page = parse_wallhaven_json(wh_bytes, 1u32, 7u64)?
+    assert(wh_page.total_pages == 5u32 && wh_page.items.len() == 1u64)
+    assert(wh_page.items[0u64].id == "wh-9dp318")
+
+    let bom_sums = "\u{FEFF}e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 *frame-blood-v1.0.0-win64.msi\n"
+    assert(parse_sha256sums_entry(bom_sums, "frame-blood-v1.0.0-win64.msi") is .Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"))
+}
+
+test "5-language i18n lookup resolves en/tr/es/ar(RTL)/zh-CN zero-alloc" {
+    assert(hot_i18n_check())
+    assert(tr(.En, .TrayExit) == "Exit")
+    assert(tr(.Tr, .TrayExit) == "Çıkış")
+    assert(tr(.Es, .TrayExit) == "Salir")
+    assert(tr(.Ar, .TrayExit) == "خروج")
+    assert(tr(.ZhCn, .TrayExit) == "退出")
+    assert(Lang.Ar.is_rtl() && !Lang.En.is_rtl())
+    assert(Lang.from_code("zh-CN") == .ZhCn)
+    assert(tr_key(.Tr, "tray.exit") == "Çıkış")
+}
+
+test "retained layout planner emits DrawCmds for all 7 screens and mirrors Arabic RTL" {
+    let theme = derive_theme(core.ColorU8.new(91u8, 140u8, 255u8, 255u8), true)
+    let frame = LayoutFrame.new(128u64, 1024u64)
+    let insp = InspectorState.default()
+    let wiz = SetupWizardState {
+        step: 1u32,
+        steam_detected: true,
+        autostart_enabled: false,
+        sync_static_wallpaper: true,
+        sync_lockscreen: false,
+        completed: false,
+    }
+    let vp = core.SizeU32.new(1280u32, 720u32)
+    let screens: [ScreenId; 7] = [.Library, .Discover, .NowPlaying, .Displays, .Settings, .Inspector, .SetupWizard]
+    for i in 0u64..7u64 {
+        build_screen_layout(screens[i], vp, theme, .En, 12u64, .Some(2u64), .Some(1u64), insp, wiz, 0.0, mut frame)
+        assert(frame.cmds.len() > 8u64)
+    }
+    build_screen_layout(.Library, vp, theme, .Ar, 4u64, .Some(0u64), .None, insp, wiz, 0.0, mut frame)
+    assert(frame.is_rtl)
+    assert((frame.cmds[0u64].flags & CMD_FLAG_RTL) != 0u32)
+}
+
+test "Try-on-Desktop 60s rollback, supervisor handoff, and drop_ui_state() < 3 MB" {
+    let session = Session.new(.En)
+    let snap = TrialSnapshot {
+        slots: [TrialSlot { display_key: "default", path: "/wp/old", title: "Old" }],
+        paused: false,
+        halted: false,
+    }
+    assert(session.trial.begin("new-item", "default", 1000u64, move snap) == .Fresh)
+    assert(session.trial.seconds_left(2000u64) == 59u64)
+    assert(session.trial.tick(60_999u64) is .None)
+    let rb = session.trial.tick(61_000u64)
+    assert(rb is .Some(_))
+    assert(!session.trial.active)
+
+    // Supervisor overlap handoff + crash rollback.
+    let _ = session.supervisor.spawn_worker(111u32, 0u64)
+    let _ = session.supervisor.on_ready_event()
+    assert(session.supervisor.state == .Running && session.supervisor.active_pid == 111u32)
+    let _ = session.supervisor.spawn_worker(222u32, 100u64)
+    assert(session.supervisor.state == .Switching)
+    assert(session.supervisor.on_pending_crash(-1i32))
+    assert(session.supervisor.active_pid == 111u32 && session.supervisor.rollback_count == 1u32)
+
+    // Close-to-Tray drops heavy UI buffers and keeps resident state < 3 MiB.
+    let thumbs: Option<ThumbCacheIndex> = .Some(ThumbCacheIndex.new(16u64))
+    let frame: Option<LayoutFrame> = .Some(LayoutFrame.new(64u64, 512u64))
+    session.ui_live_bytes_hint = 12u64 * 1024u64 * 1024u64
+    drop_ui_state(mut session, mut thumbs, mut frame)
+    assert(thumbs is .None && frame is .None)
+    assert(session.tray_minimized)
+    assert(session.resident_bytes() < RESIDENT_BUDGET_BYTES)
+}

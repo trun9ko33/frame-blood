@@ -1,0 +1,324 @@
+/// Zero-alloc SceneScript lexer emitting compact `Token` records over `[u8]`.
+namespace script
+
+// Token kind constants.
+pub const TK_EOF: u8 = 0u8
+pub const TK_IDENT: u8 = 1u8
+pub const TK_NUM: u8 = 2u8
+pub const TK_STR: u8 = 3u8
+pub const TK_TMPL_FULL: u8 = 4u8
+pub const TK_TMPL_HEAD: u8 = 5u8
+pub const TK_TMPL_MID: u8 = 6u8
+pub const TK_TMPL_TAIL: u8 = 7u8
+pub const TK_LPAREN: u8 = 8u8
+pub const TK_RPAREN: u8 = 9u8
+pub const TK_LBRACE: u8 = 10u8
+pub const TK_RBRACE: u8 = 11u8
+pub const TK_LBRACK: u8 = 12u8
+pub const TK_RBRACK: u8 = 13u8
+pub const TK_SEMI: u8 = 14u8
+pub const TK_COMMA: u8 = 15u8
+pub const TK_DOT: u8 = 16u8
+pub const TK_COLON: u8 = 17u8
+pub const TK_QUEST: u8 = 18u8
+pub const TK_ARROW: u8 = 19u8
+pub const TK_ASSIGN: u8 = 20u8
+pub const TK_ADD_ASSIGN: u8 = 21u8
+pub const TK_SUB_ASSIGN: u8 = 22u8
+pub const TK_MUL_ASSIGN: u8 = 23u8
+pub const TK_DIV_ASSIGN: u8 = 24u8
+pub const TK_MOD_ASSIGN: u8 = 25u8
+pub const TK_PLUS: u8 = 26u8
+pub const TK_MINUS: u8 = 27u8
+pub const TK_STAR: u8 = 28u8
+pub const TK_SLASH: u8 = 29u8
+pub const TK_PERCENT: u8 = 30u8
+pub const TK_PLUSPLUS: u8 = 31u8
+pub const TK_MINUSMINUS: u8 = 32u8
+pub const TK_EQ: u8 = 33u8
+pub const TK_NE: u8 = 34u8
+pub const TK_LT: u8 = 35u8
+pub const TK_LE: u8 = 36u8
+pub const TK_GT: u8 = 37u8
+pub const TK_GE: u8 = 38u8
+pub const TK_AND: u8 = 39u8
+pub const TK_OR: u8 = 40u8
+pub const TK_BANG: u8 = 41u8
+pub const TK_BITAND: u8 = 42u8
+pub const TK_BITOR: u8 = 43u8
+pub const TK_BITXOR: u8 = 44u8
+pub const TK_BITNOT: u8 = 45u8
+pub const TK_SHL: u8 = 46u8
+pub const TK_SHR: u8 = 47u8
+pub const TK_USHR: u8 = 48u8
+
+@repr(C)
+@derive(Eq, Copy)
+pub struct Token {
+    pub kind: u8 = 0u8
+    pub start: u32 = 0u32
+    pub len: u32 = 0u32
+    pub line: u32 = 1u32
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r'
+}
+
+priv fn is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$'
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_alnum(b: u8) -> bool {
+    is_alpha(b) || is_digit(b)
+}
+
+priv fn tok_bytes(src: [u8], tok: Token) -> [u8] {
+    let s = tok.start.to_u64()
+    src[s..s + tok.len.to_u64()]
+}
+
+/// Tokenizes JavaScript/SceneScript source into a flat `Vec<Token>`, supporting `//`, `/* */`, and template literals.
+pub fn tokenize(src: [u8]) -> Vec<Token> fails { Error } {
+    let out: Vec<Token> = Vec.with_capacity<Token>(src.len() / 3u64 + 16u64)
+    let n = src.len()
+    let i: u64 = 0u64
+    let line: u32 = 1u32
+    let tmpl_brace_depth: Vec<u32> = []
+
+    while i < n {
+        let ch = src[i]
+        if ch == '\n' {
+            line += 1u32
+            i += 1u64
+            continue
+        }
+        if is_ws(ch) {
+            i += 1u64
+            continue
+        }
+        // Line comment
+        if ch == '/' && i + 1u64 < n && src[i + 1u64] == '/' {
+            i += 2u64
+            while i < n && src[i] != '\n' { i += 1u64 }
+            continue
+        }
+        // Block comment
+        if ch == '/' && i + 1u64 < n && src[i + 1u64] == '*' {
+            i += 2u64
+            while i + 1u64 < n && !(src[i] == '*' && src[i + 1u64] == '/') {
+                if src[i] == '\n' { line += 1u32 }
+                i += 1u64
+            }
+            if i + 1u64 < n { i += 2u64 } else { fail .SyntaxError { line, code: 1u32 } }
+            continue
+        }
+        // Single or double quoted string
+        if ch == '\'' || ch == '"' {
+            let quote = ch
+            i += 1u64
+            let start = i
+            while i < n && src[i] != quote {
+                if src[i] == '\\' && i + 1u64 < n {
+                    i += 2u64
+                } else {
+                    if src[i] == '\n' { line += 1u32 }
+                    i += 1u64
+                }
+            }
+            if i >= n { fail .SyntaxError { line, code: 2u32 } }
+            out.push(Token { kind: TK_STR, start: start.to_u32(), len: (i - start).to_u32(), line })
+            i += 1u64
+            continue
+        }
+        // Template literal head / full
+        if ch == '`' {
+            i += 1u64
+            let start = i
+            let closed = false
+            while i < n {
+                if src[i] == '\\' && i + 1u64 < n {
+                    i += 2u64
+                } else if src[i] == '`' {
+                    out.push(Token { kind: TK_TMPL_FULL, start: start.to_u32(), len: (i - start).to_u32(), line })
+                    i += 1u64
+                    closed = true
+                    break
+                } else if src[i] == '$' && i + 1u64 < n && src[i + 1u64] == '{' {
+                    out.push(Token { kind: TK_TMPL_HEAD, start: start.to_u32(), len: (i - start).to_u32(), line })
+                    i += 2u64
+                    tmpl_brace_depth.push(1u32)
+                    closed = true
+                    break
+                } else {
+                    if src[i] == '\n' { line += 1u32 }
+                    i += 1u64
+                }
+            }
+            if !closed { fail .SyntaxError { line, code: 3u32 } }
+            continue
+        }
+        // Closing brace that resumes a template literal
+        if ch == '}' && tmpl_brace_depth.len() > 0u64 {
+            let last = tmpl_brace_depth.len() - 1u64
+            let d = tmpl_brace_depth[last]
+            if d == 1u32 {
+                tmpl_brace_depth.truncate(last)
+                i += 1u64
+                let start = i
+                let closed = false
+                while i < n {
+                    if src[i] == '\\' && i + 1u64 < n {
+                        i += 2u64
+                    } else if src[i] == '`' {
+                        out.push(Token { kind: TK_TMPL_TAIL, start: start.to_u32(), len: (i - start).to_u32(), line })
+                        i += 1u64
+                        closed = true
+                        break
+                    } else if src[i] == '$' && i + 1u64 < n && src[i + 1u64] == '{' {
+                        out.push(Token { kind: TK_TMPL_MID, start: start.to_u32(), len: (i - start).to_u32(), line })
+                        i += 2u64
+                        tmpl_brace_depth.push(1u32)
+                        closed = true
+                        break
+                    } else {
+                        if src[i] == '\n' { line += 1u32 }
+                        i += 1u64
+                    }
+                }
+                if !closed { fail .SyntaxError { line, code: 4u32 } }
+                continue
+            } else {
+                tmpl_brace_depth[last] = d - 1u32
+                out.push(Token { kind: TK_RBRACE, start: i.to_u32(), len: 1u32, line })
+                i += 1u64
+                continue
+            }
+        }
+        if ch == '{' {
+            if tmpl_brace_depth.len() > 0u64 {
+                let last = tmpl_brace_depth.len() - 1u64
+                tmpl_brace_depth[last] = tmpl_brace_depth[last] + 1u32
+            }
+            out.push(Token { kind: TK_LBRACE, start: i.to_u32(), len: 1u32, line })
+            i += 1u64
+            continue
+        }
+        // Identifiers / keywords
+        if is_alpha(ch) {
+            let start = i
+            i += 1u64
+            while i < n && is_alnum(src[i]) { i += 1u64 }
+            out.push(Token { kind: TK_IDENT, start: start.to_u32(), len: (i - start).to_u32(), line })
+            continue
+        }
+        // Numeric literals
+        if is_digit(ch) || (ch == '.' && i + 1u64 < n && is_digit(src[i + 1u64])) {
+            let start = i
+            if ch == '0' && i + 1u64 < n && (src[i + 1u64] == 'x' || src[i + 1u64] == 'X') {
+                i += 2u64
+                while i < n && (is_digit(src[i]) || (src[i] >= 'a' && src[i] <= 'f') || (src[i] >= 'A' && src[i] <= 'F')) {
+                    i += 1u64
+                }
+            } else {
+                while i < n && is_digit(src[i]) { i += 1u64 }
+                if i < n && src[i] == '.' {
+                    i += 1u64
+                    while i < n && is_digit(src[i]) { i += 1u64 }
+                }
+                if i < n && (src[i] == 'e' || src[i] == 'E') {
+                    i += 1u64
+                    if i < n && (src[i] == '+' || src[i] == '-') { i += 1u64 }
+                    while i < n && is_digit(src[i]) { i += 1u64 }
+                }
+            }
+            out.push(Token { kind: TK_NUM, start: start.to_u32(), len: (i - start).to_u32(), line })
+            continue
+        }
+
+        // Single/multi-character punctuation & operators
+        let s32 = i.to_u32()
+        if ch == '(' { out.push(Token { kind: TK_LPAREN, start: s32, len: 1u32, line }); i += 1u64; continue }
+        if ch == ')' { out.push(Token { kind: TK_RPAREN, start: s32, len: 1u32, line }); i += 1u64; continue }
+        if ch == '}' { out.push(Token { kind: TK_RBRACE, start: s32, len: 1u32, line }); i += 1u64; continue }
+        if ch == '[' { out.push(Token { kind: TK_LBRACK, start: s32, len: 1u32, line }); i += 1u64; continue }
+        if ch == ']' { out.push(Token { kind: TK_RBRACK, start: s32, len: 1u32, line }); i += 1u64; continue }
+        if ch == ';' { out.push(Token { kind: TK_SEMI, start: s32, len: 1u32, line }); i += 1u64; continue }
+        if ch == ',' { out.push(Token { kind: TK_COMMA, start: s32, len: 1u32, line }); i += 1u64; continue }
+        if ch == '.' { out.push(Token { kind: TK_DOT, start: s32, len: 1u32, line }); i += 1u64; continue }
+        if ch == ':' { out.push(Token { kind: TK_COLON, start: s32, len: 1u32, line }); i += 1u64; continue }
+        if ch == '?' { out.push(Token { kind: TK_QUEST, start: s32, len: 1u32, line }); i += 1u64; continue }
+        if ch == '~' { out.push(Token { kind: TK_BITNOT, start: s32, len: 1u32, line }); i += 1u64; continue }
+        if ch == '^' { out.push(Token { kind: TK_BITXOR, start: s32, len: 1u32, line }); i += 1u64; continue }
+
+        if ch == '=' {
+            if i + 2u64 < n && src[i + 1u64] == '=' && src[i + 2u64] == '=' {
+                out.push(Token { kind: TK_EQ, start: s32, len: 3u32, line }); i += 3u64; continue
+            }
+            if i + 1u64 < n && src[i + 1u64] == '=' {
+                out.push(Token { kind: TK_EQ, start: s32, len: 2u32, line }); i += 2u64; continue
+            }
+            if i + 1u64 < n && src[i + 1u64] == '>' {
+                out.push(Token { kind: TK_ARROW, start: s32, len: 2u32, line }); i += 2u64; continue
+            }
+            out.push(Token { kind: TK_ASSIGN, start: s32, len: 1u32, line }); i += 1u64; continue
+        }
+        if ch == '!' {
+            if i + 2u64 < n && src[i + 1u64] == '=' && src[i + 2u64] == '=' {
+                out.push(Token { kind: TK_NE, start: s32, len: 3u32, line }); i += 3u64; continue
+            }
+            if i + 1u64 < n && src[i + 1u64] == '=' {
+                out.push(Token { kind: TK_NE, start: s32, len: 2u32, line }); i += 2u64; continue
+            }
+            out.push(Token { kind: TK_BANG, start: s32, len: 1u32, line }); i += 1u64; continue
+        }
+        if ch == '+' {
+            if i + 1u64 < n && src[i + 1u64] == '+' { out.push(Token { kind: TK_PLUSPLUS, start: s32, len: 2u32, line }); i += 2u64; continue }
+            if i + 1u64 < n && src[i + 1u64] == '=' { out.push(Token { kind: TK_ADD_ASSIGN, start: s32, len: 2u32, line }); i += 2u64; continue }
+            out.push(Token { kind: TK_PLUS, start: s32, len: 1u32, line }); i += 1u64; continue
+        }
+        if ch == '-' {
+            if i + 1u64 < n && src[i + 1u64] == '-' { out.push(Token { kind: TK_MINUSMINUS, start: s32, len: 2u32, line }); i += 2u64; continue }
+            if i + 1u64 < n && src[i + 1u64] == '=' { out.push(Token { kind: TK_SUB_ASSIGN, start: s32, len: 2u32, line }); i += 2u64; continue }
+            out.push(Token { kind: TK_MINUS, start: s32, len: 1u32, line }); i += 1u64; continue
+        }
+        if ch == '*' {
+            if i + 1u64 < n && src[i + 1u64] == '=' { out.push(Token { kind: TK_MUL_ASSIGN, start: s32, len: 2u32, line }); i += 2u64; continue }
+            out.push(Token { kind: TK_STAR, start: s32, len: 1u32, line }); i += 1u64; continue
+        }
+        if ch == '/' {
+            if i + 1u64 < n && src[i + 1u64] == '=' { out.push(Token { kind: TK_DIV_ASSIGN, start: s32, len: 2u32, line }); i += 2u64; continue }
+            out.push(Token { kind: TK_SLASH, start: s32, len: 1u32, line }); i += 1u64; continue
+        }
+        if ch == '%' {
+            if i + 1u64 < n && src[i + 1u64] == '=' { out.push(Token { kind: TK_MOD_ASSIGN, start: s32, len: 2u32, line }); i += 2u64; continue }
+            out.push(Token { kind: TK_PERCENT, start: s32, len: 1u32, line }); i += 1u64; continue
+        }
+        if ch == '<' {
+            if i + 1u64 < n && src[i + 1u64] == '<' { out.push(Token { kind: TK_SHL, start: s32, len: 2u32, line }); i += 2u64; continue }
+            if i + 1u64 < n && src[i + 1u64] == '=' { out.push(Token { kind: TK_LE, start: s32, len: 2u32, line }); i += 2u64; continue }
+            out.push(Token { kind: TK_LT, start: s32, len: 1u32, line }); i += 1u64; continue
+        }
+        if ch == '>' {
+            if i + 2u64 < n && src[i + 1u64] == '>' && src[i + 2u64] == '>' { out.push(Token { kind: TK_USHR, start: s32, len: 3u32, line }); i += 3u64; continue }
+            if i + 1u64 < n && src[i + 1u64] == '>' { out.push(Token { kind: TK_SHR, start: s32, len: 2u32, line }); i += 2u64; continue }
+            if i + 1u64 < n && src[i + 1u64] == '=' { out.push(Token { kind: TK_GE, start: s32, len: 2u32, line }); i += 2u64; continue }
+            out.push(Token { kind: TK_GT, start: s32, len: 1u32, line }); i += 1u64; continue
+        }
+        if ch == '&' {
+            if i + 1u64 < n && src[i + 1u64] == '&' { out.push(Token { kind: TK_AND, start: s32, len: 2u32, line }); i += 2u64; continue }
+            out.push(Token { kind: TK_BITAND, start: s32, len: 1u32, line }); i += 1u64; continue
+        }
+        if ch == '|' {
+            if i + 1u64 < n && src[i + 1u64] == '|' { out.push(Token { kind: TK_OR, start: s32, len: 2u32, line }); i += 2u64; continue }
+            out.push(Token { kind: TK_BITOR, start: s32, len: 1u32, line }); i += 1u64; continue
+        }
+        fail .SyntaxError { line, code: 5u32 }
+    }
+    out.push(Token { kind: TK_EOF, start: n.to_u32(), len: 0u32, line })
+    out
+}

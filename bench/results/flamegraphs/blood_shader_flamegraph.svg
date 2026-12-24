@@ -1,0 +1,278 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 534" width="100%" height="534" data-fg="be858a" style="font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background:#0f172a; border-radius:8px;">
+<text x="14" y="24" fill="#f8fafc" font-size="14" font-weight="700">frame-blood: shader-cold (direct GLSL -&gt; HLSL, 27 pairs)</text>
+<text x="14" y="42" fill="#94a3b8" font-size="11">Blood v0.0.20 --opt 3 --lto thin --symbols (0 heap allocs) — total Ir: 31,661,925</text>
+<g class="fg-frame" data-name="all" data-val="31661925"><title>all — 31,661,925 Ir (100.00%)</title><rect x="10.0" y="486" width="1179.5" height="17" rx="2" fill="#334155" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="499" fill="#f8fafc" font-size="10.5">all</text>
+</g>
+<g class="fg-frame" data-name="0x000000000001f530" data-val="8660248"><title>0x000000000001f530 — 8,660,248 Ir (27.35%)</title><rect x="10.0" y="468" width="322.3" height="17" rx="2" fill="hsl(197,78%,57%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="481" fill="#f8fafc" font-size="10.5">0x000000000001f530</text>
+</g>
+<g class="fg-frame" data-name="(below main)" data-val="8537101"><title>(below main) — 8,537,101 Ir (26.96%)</title><rect x="10.0" y="450" width="317.7" height="17" rx="2" fill="hsl(184,64%,57%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="463" fill="#f8fafc" font-size="10.5">(below main)</text>
+</g>
+<g class="fg-frame" data-name="main" data-val="8537101"><title>main — 8,537,101 Ir (26.96%)</title><rect x="10.0" y="432" width="317.7" height="17" rx="2" fill="hsl(159,71%,51%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="445" fill="#f8fafc" font-size="10.5">main</text>
+</g>
+<g class="fg-frame" data-name="blood$harness_harness.main$6a344c793a05921fcbaf2339d7a35868" data-val="8537101"><title>blood$harness_harness.main$6a344c793a05921fcbaf2339d7a35868 — 8,537,101 Ir (26.96%)</title><rect x="10.0" y="414" width="317.7" height="17" rx="2" fill="hsl(174,70%,42%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="427" fill="#f8fafc" font-size="10.5">blood$harness_harness.main$6a344c793a05921fcbaf2..</text>
+</g>
+<g class="fg-frame" data-name="blood$harness_harness.run_one_2f61dc03582685e52595c5c66c2017382a5aa8f7$d2484788c212390808e36895a24da695" data-val="8524720"><title>blood$harness_harness.run_one_2f61dc03582685e52595c5c66c2017382a5aa8f7$d2484788c212390808e36895a24da695 — 8,524,720 Ir (26.92%)</title><rect x="10.0" y="396" width="317.2" height="17" rx="2" fill="hsl(170,80%,54%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="409" fill="#f8fafc" font-size="10.5">blood$harness_harness.run_one_2f61dc03582685e525..</text>
+</g>
+<g class="fg-frame" data-name="blood$harness_harness.bench_shader_cold_f370647c905704a0636c96e305eeb6$a79e72a7e88c3801261a6f2b1a7769af" data-val="8524720"><title>blood$harness_harness.bench_shader_cold_f370647c905704a0636c96e305eeb6$a79e72a7e88c3801261a6f2b1a7769af — 8,524,720 Ir (26.92%)</title><rect x="10.0" y="378" width="317.2" height="17" rx="2" fill="hsl(162,68%,52%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="391" fill="#f8fafc" font-size="10.5">blood$harness_harness.bench_shader_cold_f370647c..</text>
+</g>
+<g class="fg-frame" data-name="blood$harness_harness.shader_cold_step$fc7a4dda173d633960278b23ae6f4935" data-val="8524720"><title>blood$harness_harness.shader_cold_step$fc7a4dda173d633960278b23ae6f4935 — 8,524,720 Ir (26.92%)</title><rect x="10.0" y="360" width="317.2" height="17" rx="2" fill="hsl(181,60%,40%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="373" fill="#f8fafc" font-size="10.5">blood$harness_harness.shader_cold_step$fc7a4dda1..</text>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.transpile_into$625957e403480fa138f28d84171fcac2" data-val="8524720"><title>blood$shader_shader.transpile_into$625957e403480fa138f28d84171fcac2 — 8,524,720 Ir (26.92%)</title><rect x="10.0" y="342" width="317.2" height="17" rx="2" fill="hsl(177,63%,41%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="355" fill="#f8fafc" font-size="10.5">blood$shader_shader.transpile_into$625957e403480..</text>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.collect_declarations$47d8994ce99c66a46c2ff7a04849b90c" data-val="612903"><title>blood$shader_shader.collect_declarations$47d8994ce99c66a46c2ff7a04849b90c — 612,903 Ir (1.94%)</title><rect x="10.0" y="324" width="22.3" height="17" rx="2" fill="hsl(198,76%,55%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.parse_type_code$4ad47d08480d7bc2117a8813039f30fc" data-val="191837"><title>blood$shader_shader.parse_type_code$4ad47d08480d7bc2117a8813039f30fc — 191,837 Ir (0.61%)</title><rect x="10.0" y="306" width="6.6" height="17" rx="2" fill="hsl(175,74%,44%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$script_script.bytes_eq_str$cf7b76afaed1cae1ab01ecc454f46392" data-val="91979"><title>blood$script_script.bytes_eq_str$cf7b76afaed1cae1ab01ecc454f46392 — 91,979 Ir (0.29%)</title><rect x="10.0" y="288" width="2.9" height="17" rx="2" fill="hsl(199,81%,48%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.compute_cache_key$af2eea92a1962dea9803b41206dfeca1" data-val="2273683"><title>blood$shader_shader.compute_cache_key$af2eea92a1962dea9803b41206dfeca1 — 2,273,683 Ir (7.18%)</title><rect x="32.8" y="324" width="84.2" height="17" rx="2" fill="hsl(156,66%,45%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="35.8" y="337" fill="#f8fafc" font-size="10.5">blood$shad..</text>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_hlsl_module$361061329c89ac52d1e849ae6bfa651a" data-val="2027930"><title>blood$shader_shader.emit_hlsl_module$361061329c89ac52d1e849ae6bfa651a — 2,027,930 Ir (6.40%)</title><rect x="117.6" y="324" width="75.1" height="17" rx="2" fill="hsl(173,70%,55%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="120.6" y="337" fill="#f8fafc" font-size="10.5">blood$sha..</text>
+</g>
+<g class="fg-frame" data-name="__memcpy_avx_unaligned_erms" data-val="25388"><title>__memcpy_avx_unaligned_erms — 25,388 Ir (0.08%)</title><rect x="117.6" y="306" width="0.5" height="17" rx="2" fill="hsl(184,73%,54%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_function_into$aca60751d314960a44d25ac801f0f37c" data-val="1791579"><title>blood$shader_shader.emit_function_into$aca60751d314960a44d25ac801f0f37c — 1,791,579 Ir (5.66%)</title><rect x="118.5" y="306" width="66.3" height="17" rx="2" fill="hsl(170,71%,44%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="121.5" y="319" fill="#f8fafc" font-size="10.5">blood$s..</text>
+</g>
+<g class="fg-frame" data-name="__memcpy_avx_unaligned_erms" data-val="22069"><title>__memcpy_avx_unaligned_erms — 22,069 Ir (0.07%)</title><rect x="118.5" y="288" width="0.5" height="17" rx="2" fill="hsl(184,73%,54%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_ident_safe$3ad13edc37be338ef690e6b464bcc632" data-val="64739"><title>blood$shader_shader.emit_ident_safe$3ad13edc37be338ef690e6b464bcc632 — 64,739 Ir (0.20%)</title><rect x="119.3" y="288" width="1.9" height="17" rx="2" fill="hsl(187,62%,41%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_stmt$ef56236939c050900d0807c27df30c54" data-val="1234525"><title>blood$shader_shader.emit_stmt$ef56236939c050900d0807c27df30c54 — 1,234,525 Ir (3.90%)</title><rect x="121.8" y="288" width="45.5" height="17" rx="2" fill="hsl(172,76%,50%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="124.8" y="301" fill="#f8fafc" font-size="10.5">bloo..</text>
+</g>
+<g class="fg-frame" data-name="blood$script_script.bytes_eq_str$cf7b76afaed1cae1ab01ecc454f46392" data-val="39646"><title>blood$script_script.bytes_eq_str$cf7b76afaed1cae1ab01ecc454f46392 — 39,646 Ir (0.13%)</title><rect x="121.8" y="270" width="1.0" height="17" rx="2" fill="hsl(199,81%,48%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.e_peek_kind$af8fc6b222ecd05641f2cbda96b5f3af" data-val="21632"><title>blood$shader_shader.e_peek_kind$af8fc6b222ecd05641f2cbda96b5f3af — 21,632 Ir (0.07%)</title><rect x="123.2" y="270" width="0.5" height="17" rx="2" fill="hsl(184,69%,41%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.e_peek_text$bd3a3b0078c1763e69369c030b4d2809" data-val="35357"><title>blood$shader_shader.e_peek_text$bd3a3b0078c1763e69369c030b4d2809 — 35,357 Ir (0.11%)</title><rect x="124.0" y="270" width="0.8" height="17" rx="2" fill="hsl(173,65%,52%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_assign_expr$6ef535be7ab21df56716dcd8223d0421.llvm.9773904249209038014" data-val="704965"><title>blood$shader_shader.emit_assign_expr$6ef535be7ab21df56716dcd8223d0421.llvm.9773904249209038014 — 704,965 Ir (2.23%)</title><rect x="125.4" y="270" width="25.8" height="17" rx="2" fill="hsl(179,73%,47%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_assign_expr$6ef535be7ab21df56716dcd8223d0421.llvm.9773904249209038014&#x27;2" data-val="81693"><title>blood$shader_shader.emit_assign_expr$6ef535be7ab21df56716dcd8223d0421.llvm.9773904249209038014&#x27;2 — 81,693 Ir (0.26%)</title><rect x="125.4" y="252" width="2.5" height="17" rx="2" fill="hsl(163,74%,40%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_ternary_expr$f0227f70c8ff3f67235d2d7ff6d6d1cf&#x27;2" data-val="81693"><title>blood$shader_shader.emit_ternary_expr$f0227f70c8ff3f67235d2d7ff6d6d1cf&#x27;2 — 81,693 Ir (0.26%)</title><rect x="125.4" y="234" width="2.5" height="17" rx="2" fill="hsl(196,73%,50%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_logic_and$356c7c200a64ad4138b9198b3ad13801&#x27;2" data-val="71120"><title>blood$shader_shader.emit_logic_and$356c7c200a64ad4138b9198b3ad13801&#x27;2 — 71,120 Ir (0.22%)</title><rect x="125.4" y="216" width="2.2" height="17" rx="2" fill="hsl(179,74%,52%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_bitor$efe09091c081e4ff5ccdad03b3b0d55b&#x27;2" data-val="71120"><title>blood$shader_shader.emit_bitor$efe09091c081e4ff5ccdad03b3b0d55b&#x27;2 — 71,120 Ir (0.22%)</title><rect x="125.4" y="198" width="2.2" height="17" rx="2" fill="hsl(192,66%,50%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_bitxor$e5c8411819428cb24253f9b6fbf70dc6&#x27;2" data-val="71120"><title>blood$shader_shader.emit_bitxor$e5c8411819428cb24253f9b6fbf70dc6&#x27;2 — 71,120 Ir (0.22%)</title><rect x="125.4" y="180" width="2.2" height="17" rx="2" fill="hsl(179,61%,51%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_bitand$dd775c37feb5a274aed8fe286cec561c&#x27;2" data-val="71120"><title>blood$shader_shader.emit_bitand$dd775c37feb5a274aed8fe286cec561c&#x27;2 — 71,120 Ir (0.22%)</title><rect x="125.4" y="162" width="2.2" height="17" rx="2" fill="hsl(191,75%,39%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_equality$63a82bd61a1993b0a1c9702798124bde&#x27;2" data-val="71120"><title>blood$shader_shader.emit_equality$63a82bd61a1993b0a1c9702798124bde&#x27;2 — 71,120 Ir (0.22%)</title><rect x="125.4" y="144" width="2.2" height="17" rx="2" fill="hsl(173,66%,52%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_relational$b15ab3cb46ea7a2a05548192a8b30f44&#x27;2" data-val="71120"><title>blood$shader_shader.emit_relational$b15ab3cb46ea7a2a05548192a8b30f44&#x27;2 — 71,120 Ir (0.22%)</title><rect x="125.4" y="126" width="2.2" height="17" rx="2" fill="hsl(171,58%,52%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_shift$39c6c5c9732c7ece51025c2187241b06.llvm.9773904249209038014&#x27;2" data-val="71120"><title>blood$shader_shader.emit_shift$39c6c5c9732c7ece51025c2187241b06.llvm.9773904249209038014&#x27;2 — 71,120 Ir (0.22%)</title><rect x="125.4" y="108" width="2.2" height="17" rx="2" fill="hsl(196,62%,40%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_additive$0e9e19c02838468866b081c80b5129e8&#x27;2" data-val="71120"><title>blood$shader_shader.emit_additive$0e9e19c02838468866b081c80b5129e8&#x27;2 — 71,120 Ir (0.22%)</title><rect x="125.4" y="90" width="2.2" height="17" rx="2" fill="hsl(173,74%,53%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_multiplicative$f085cbbda61b6d974744a82221e9b123&#x27;2" data-val="55915"><title>blood$shader_shader.emit_multiplicative$f085cbbda61b6d974744a82221e9b123&#x27;2 — 55,915 Ir (0.18%)</title><rect x="125.4" y="72" width="1.6" height="17" rx="2" fill="hsl(159,65%,48%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_ternary_expr$f0227f70c8ff3f67235d2d7ff6d6d1cf" data-val="578448"><title>blood$shader_shader.emit_ternary_expr$f0227f70c8ff3f67235d2d7ff6d6d1cf — 578,448 Ir (1.83%)</title><rect x="128.4" y="252" width="21.1" height="17" rx="2" fill="hsl(173,77%,43%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_logic_and$356c7c200a64ad4138b9198b3ad13801" data-val="540243"><title>blood$shader_shader.emit_logic_and$356c7c200a64ad4138b9198b3ad13801 — 540,243 Ir (1.71%)</title><rect x="128.4" y="234" width="19.6" height="17" rx="2" fill="hsl(184,66%,56%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_bitor$efe09091c081e4ff5ccdad03b3b0d55b" data-val="512639"><title>blood$shader_shader.emit_bitor$efe09091c081e4ff5ccdad03b3b0d55b — 512,639 Ir (1.62%)</title><rect x="128.4" y="216" width="18.6" height="17" rx="2" fill="hsl(163,67%,57%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_bitxor$e5c8411819428cb24253f9b6fbf70dc6" data-val="483862"><title>blood$shader_shader.emit_bitxor$e5c8411819428cb24253f9b6fbf70dc6 — 483,862 Ir (1.53%)</title><rect x="128.4" y="198" width="17.5" height="17" rx="2" fill="hsl(159,65%,52%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_bitand$dd775c37feb5a274aed8fe286cec561c" data-val="455085"><title>blood$shader_shader.emit_bitand$dd775c37feb5a274aed8fe286cec561c — 455,085 Ir (1.44%)</title><rect x="128.4" y="180" width="16.5" height="17" rx="2" fill="hsl(178,58%,46%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_equality$63a82bd61a1993b0a1c9702798124bde" data-val="426308"><title>blood$shader_shader.emit_equality$63a82bd61a1993b0a1c9702798124bde — 426,308 Ir (1.35%)</title><rect x="128.4" y="162" width="15.4" height="17" rx="2" fill="hsl(172,80%,43%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_relational$b15ab3cb46ea7a2a05548192a8b30f44" data-val="398457"><title>blood$shader_shader.emit_relational$b15ab3cb46ea7a2a05548192a8b30f44 — 398,457 Ir (1.26%)</title><rect x="128.4" y="144" width="14.3" height="17" rx="2" fill="hsl(172,62%,43%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_shift$39c6c5c9732c7ece51025c2187241b06.llvm.9773904249209038014" data-val="367420"><title>blood$shader_shader.emit_shift$39c6c5c9732c7ece51025c2187241b06.llvm.9773904249209038014 — 367,420 Ir (1.16%)</title><rect x="128.4" y="126" width="13.2" height="17" rx="2" fill="hsl(172,58%,39%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_additive$0e9e19c02838468866b081c80b5129e8" data-val="335633"><title>blood$shader_shader.emit_additive$0e9e19c02838468866b081c80b5129e8 — 335,633 Ir (1.06%)</title><rect x="128.4" y="108" width="12.0" height="17" rx="2" fill="hsl(186,69%,43%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_multiplicative$f085cbbda61b6d974744a82221e9b123" data-val="292823"><title>blood$shader_shader.emit_multiplicative$f085cbbda61b6d974744a82221e9b123 — 292,823 Ir (0.92%)</title><rect x="128.4" y="90" width="10.4" height="17" rx="2" fill="hsl(161,74%,57%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="__memcpy_avx_unaligned_erms" data-val="21805"><title>__memcpy_avx_unaligned_erms — 21,805 Ir (0.07%)</title><rect x="128.4" y="72" width="0.5" height="17" rx="2" fill="hsl(184,73%,54%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_unary$bb5fbfc9e0ff84fd785d1456a35bb03f" data-val="119344"><title>blood$shader_shader.emit_unary$bb5fbfc9e0ff84fd785d1456a35bb03f — 119,344 Ir (0.38%)</title><rect x="129.6" y="72" width="3.9" height="17" rx="2" fill="hsl(174,65%,43%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_postfix$e945da3b3f2de891522f185484924b0c" data-val="73360"><title>blood$shader_shader.emit_postfix$e945da3b3f2de891522f185484924b0c — 73,360 Ir (0.23%)</title><rect x="129.6" y="54" width="2.2" height="17" rx="2" fill="hsl(185,60%,40%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.parse_type_code$4ad47d08480d7bc2117a8813039f30fc" data-val="159445"><title>blood$shader_shader.parse_type_code$4ad47d08480d7bc2117a8813039f30fc — 159,445 Ir (0.50%)</title><rect x="152.9" y="270" width="5.4" height="17" rx="2" fill="hsl(175,74%,44%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$script_script.bytes_eq_str$cf7b76afaed1cae1ab01ecc454f46392" data-val="76448"><title>blood$script_script.bytes_eq_str$cf7b76afaed1cae1ab01ecc454f46392 — 76,448 Ir (0.24%)</title><rect x="152.9" y="252" width="2.3" height="17" rx="2" fill="hsl(199,81%,48%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.sym_add$5312c068a45fce94fcf5590f3225cb9a" data-val="25907"><title>blood$shader_shader.sym_add$5312c068a45fce94fcf5590f3225cb9a — 25,907 Ir (0.08%)</title><rect x="158.8" y="270" width="0.5" height="17" rx="2" fill="hsl(194,63%,39%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.parse_type_code$4ad47d08480d7bc2117a8813039f30fc" data-val="94451"><title>blood$shader_shader.parse_type_code$4ad47d08480d7bc2117a8813039f30fc — 94,451 Ir (0.30%)</title><rect x="167.8" y="288" width="3.0" height="17" rx="2" fill="hsl(175,74%,44%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$script_script.bytes_eq_str$cf7b76afaed1cae1ab01ecc454f46392" data-val="45286"><title>blood$script_script.bytes_eq_str$cf7b76afaed1cae1ab01ecc454f46392 — 45,286 Ir (0.14%)</title><rect x="167.8" y="270" width="1.2" height="17" rx="2" fill="hsl(199,81%,48%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$std.bytes.Bytes.push_u64$2c1b65ab0b15fb922fac19f0b1fae7cf" data-val="41097"><title>blood$std.bytes.Bytes.push_u64$2c1b65ab0b15fb922fac19f0b1fae7cf — 41,097 Ir (0.13%)</title><rect x="185.3" y="306" width="1.0" height="17" rx="2" fill="hsl(163,59%,38%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.preprocess_into$71fb0fc55035dc48aa15938e10a33254" data-val="2012166"><title>blood$shader_shader.preprocess_into$71fb0fc55035dc48aa15938e10a33254 — 2,012,166 Ir (6.36%)</title><rect x="193.2" y="324" width="74.5" height="17" rx="2" fill="hsl(192,64%,49%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="196.2" y="337" fill="#f8fafc" font-size="10.5">blood$sha..</text>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.preprocess_source_rec$71994cbfd0b9625d0834eb3a1962a494" data-val="2012166"><title>blood$shader_shader.preprocess_source_rec$71994cbfd0b9625d0834eb3a1962a494 — 2,012,166 Ir (6.36%)</title><rect x="193.2" y="306" width="74.5" height="17" rx="2" fill="hsl(193,59%,49%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="196.2" y="319" fill="#f8fafc" font-size="10.5">blood$sha..</text>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.find_include_index$ab2dc58d4d6705b94521867a88bba320" data-val="34048"><title>blood$shader_shader.find_include_index$ab2dc58d4d6705b94521867a88bba320 — 34,048 Ir (0.11%)</title><rect x="194.0" y="288" width="0.8" height="17" rx="2" fill="hsl(168,69%,42%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.json_find_str_span$4eb1439db8c7349e8d84b25b87dd904c" data-val="75476"><title>blood$shader_shader.json_find_str_span$4eb1439db8c7349e8d84b25b87dd904c — 75,476 Ir (0.24%)</title><rect x="195.3" y="288" width="2.3" height="17" rx="2" fill="hsl(165,68%,38%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.normalize_include_path$101d0729cad2e0dacbe81527966c3c97" data-val="30505"><title>blood$shader_shader.normalize_include_path$101d0729cad2e0dacbe81527966c3c97 — 30,505 Ir (0.10%)</title><rect x="198.1" y="288" width="0.6" height="17" rx="2" fill="hsl(156,68%,45%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.preprocess_source_rec$71994cbfd0b9625d0834eb3a1962a494&#x27;2" data-val="861743"><title>blood$shader_shader.preprocess_source_rec$71994cbfd0b9625d0834eb3a1962a494&#x27;2 — 861,743 Ir (2.72%)</title><rect x="199.7" y="288" width="31.6" height="17" rx="2" fill="hsl(168,78%,45%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.tokenize_into$14d94a367ec9fcb9c89914645270c947" data-val="1588399"><title>blood$shader_shader.tokenize_into$14d94a367ec9fcb9c89914645270c947 — 1,588,399 Ir (5.02%)</title><rect x="268.1" y="324" width="58.7" height="17" rx="2" fill="hsl(196,78%,41%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="271.1" y="337" fill="#f8fafc" font-size="10.5">blood$..</text>
+</g>
+<g class="fg-frame" data-name="_dl_start" data-val="123147"><title>_dl_start — 123,147 Ir (0.39%)</title><rect x="328.2" y="450" width="4.1" height="17" rx="2" fill="hsl(174,74%,49%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="_dl_sysdep_start" data-val="123147"><title>_dl_sysdep_start — 123,147 Ir (0.39%)</title><rect x="328.2" y="432" width="4.1" height="17" rx="2" fill="hsl(178,73%,56%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="__GI___tunables_init" data-val="28760"><title>__GI___tunables_init — 28,760 Ir (0.09%)</title><rect x="328.2" y="414" width="0.6" height="17" rx="2" fill="hsl(159,70%,47%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="dl_main" data-val="94387"><title>dl_main — 94,387 Ir (0.30%)</title><rect x="329.2" y="414" width="3.0" height="17" rx="2" fill="hsl(170,59%,57%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="_dl_relocate_object" data-val="94387"><title>_dl_relocate_object — 94,387 Ir (0.30%)</title><rect x="329.2" y="396" width="3.0" height="17" rx="2" fill="hsl(170,68%,46%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="_dl_lookup_symbol_x" data-val="60568"><title>_dl_lookup_symbol_x — 60,568 Ir (0.19%)</title><rect x="329.2" y="378" width="1.8" height="17" rx="2" fill="hsl(170,67%,48%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="do_lookup_x" data-val="35593"><title>do_lookup_x — 35,593 Ir (0.11%)</title><rect x="329.2" y="360" width="0.8" height="17" rx="2" fill="hsl(153,78%,43%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="profile" data-val="23001677"><title>profile — 23,001,677 Ir (72.65%)</title><rect x="332.8" y="468" width="856.7" height="17" rx="2" fill="hsl(179,58%,49%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="335.8" y="481" fill="#f8fafc" font-size="10.5">profile</text>
+</g>
+<g class="fg-frame" data-name="__GI___tunables_init" data-val="28760"><title>__GI___tunables_init — 28,760 Ir (0.09%)</title><rect x="332.8" y="450" width="0.6" height="17" rx="2" fill="hsl(159,70%,47%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="__memcpy_avx_unaligned_erms" data-val="502078"><title>__memcpy_avx_unaligned_erms — 502,078 Ir (1.59%)</title><rect x="333.8" y="450" width="18.2" height="17" rx="2" fill="hsl(184,73%,54%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="_dl_lookup_symbol_x" data-val="26283"><title>_dl_lookup_symbol_x — 26,283 Ir (0.08%)</title><rect x="352.5" y="450" width="0.5" height="17" rx="2" fill="hsl(170,67%,48%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="_dl_relocate_object" data-val="33819"><title>_dl_relocate_object — 33,819 Ir (0.11%)</title><rect x="353.5" y="450" width="0.8" height="17" rx="2" fill="hsl(170,68%,46%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$script_script.bytes_eq_str$cf7b76afaed1cae1ab01ecc454f46392" data-val="1012656"><title>blood$script_script.bytes_eq_str$cf7b76afaed1cae1ab01ecc454f46392 — 1,012,656 Ir (3.20%)</title><rect x="355.3" y="450" width="37.2" height="17" rx="2" fill="hsl(199,81%,48%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="358.3" y="463" fill="#f8fafc" font-size="10.5">blo..</text>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.collect_declarations$47d8994ce99c66a46c2ff7a04849b90c" data-val="842109"><title>blood$shader_shader.collect_declarations$47d8994ce99c66a46c2ff7a04849b90c — 842,109 Ir (2.66%)</title><rect x="393.6" y="450" width="30.9" height="17" rx="2" fill="hsl(198,76%,55%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.combine_arith_type$a6385ada7733b248669638e94ca3bbf9" data-val="110763"><title>blood$shader_shader.combine_arith_type$a6385ada7733b248669638e94ca3bbf9 — 110,763 Ir (0.35%)</title><rect x="425.0" y="450" width="3.6" height="17" rx="2" fill="hsl(154,67%,40%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.compute_cache_key$af2eea92a1962dea9803b41206dfeca1" data-val="4547244"><title>blood$shader_shader.compute_cache_key$af2eea92a1962dea9803b41206dfeca1 — 4,547,244 Ir (14.36%)</title><rect x="429.1" y="450" width="169.0" height="17" rx="2" fill="hsl(156,66%,45%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="432.1" y="463" fill="#f8fafc" font-size="10.5">blood$shader_shader.comp..</text>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.define_set$55bba607b823491129dc66487a48024c" data-val="37044"><title>blood$shader_shader.define_set$55bba607b823491129dc66487a48024c — 37,044 Ir (0.12%)</title><rect x="598.6" y="450" width="0.9" height="17" rx="2" fill="hsl(174,70%,39%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.e_peek_kind$af8fc6b222ecd05641f2cbda96b5f3af" data-val="48609"><title>blood$shader_shader.e_peek_kind$af8fc6b222ecd05641f2cbda96b5f3af — 48,609 Ir (0.15%)</title><rect x="600.0" y="450" width="1.3" height="17" rx="2" fill="hsl(184,69%,41%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.e_peek_text$bd3a3b0078c1763e69369c030b4d2809" data-val="70713"><title>blood$shader_shader.e_peek_text$bd3a3b0078c1763e69369c030b4d2809 — 70,713 Ir (0.22%)</title><rect x="601.8" y="450" width="2.1" height="17" rx="2" fill="hsl(173,65%,52%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_additive$0e9e19c02838468866b081c80b5129e8" data-val="98433"><title>blood$shader_shader.emit_additive$0e9e19c02838468866b081c80b5129e8 — 98,433 Ir (0.31%)</title><rect x="604.4" y="450" width="3.2" height="17" rx="2" fill="hsl(186,69%,43%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_additive$0e9e19c02838468866b081c80b5129e8&#x27;2" data-val="212406"><title>blood$shader_shader.emit_additive$0e9e19c02838468866b081c80b5129e8&#x27;2 — 212,406 Ir (0.67%)</title><rect x="608.1" y="450" width="7.4" height="17" rx="2" fill="hsl(173,74%,53%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_assign_expr$6ef535be7ab21df56716dcd8223d0421.llvm.9773904249209038014" data-val="89646"><title>blood$shader_shader.emit_assign_expr$6ef535be7ab21df56716dcd8223d0421.llvm.9773904249209038014 — 89,646 Ir (0.28%)</title><rect x="616.0" y="450" width="2.8" height="17" rx="2" fill="hsl(179,73%,47%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_assign_expr$6ef535be7ab21df56716dcd8223d0421.llvm.9773904249209038014&#x27;2" data-val="117792"><title>blood$shader_shader.emit_assign_expr$6ef535be7ab21df56716dcd8223d0421.llvm.9773904249209038014&#x27;2 — 117,792 Ir (0.37%)</title><rect x="619.4" y="450" width="3.9" height="17" rx="2" fill="hsl(163,74%,40%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_bitand$dd775c37feb5a274aed8fe286cec561c" data-val="66168"><title>blood$shader_shader.emit_bitand$dd775c37feb5a274aed8fe286cec561c — 66,168 Ir (0.21%)</title><rect x="623.8" y="450" width="2.0" height="17" rx="2" fill="hsl(178,58%,46%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_bitand$dd775c37feb5a274aed8fe286cec561c&#x27;2" data-val="110781"><title>blood$shader_shader.emit_bitand$dd775c37feb5a274aed8fe286cec561c&#x27;2 — 110,781 Ir (0.35%)</title><rect x="626.2" y="450" width="3.6" height="17" rx="2" fill="hsl(191,75%,39%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_bitor$efe09091c081e4ff5ccdad03b3b0d55b" data-val="66168"><title>blood$shader_shader.emit_bitor$efe09091c081e4ff5ccdad03b3b0d55b — 66,168 Ir (0.21%)</title><rect x="630.3" y="450" width="2.0" height="17" rx="2" fill="hsl(163,67%,57%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_bitor$efe09091c081e4ff5ccdad03b3b0d55b&#x27;2" data-val="110781"><title>blood$shader_shader.emit_bitor$efe09091c081e4ff5ccdad03b3b0d55b&#x27;2 — 110,781 Ir (0.35%)</title><rect x="632.8" y="450" width="3.6" height="17" rx="2" fill="hsl(192,66%,50%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_bitxor$e5c8411819428cb24253f9b6fbf70dc6" data-val="66168"><title>blood$shader_shader.emit_bitxor$e5c8411819428cb24253f9b6fbf70dc6 — 66,168 Ir (0.21%)</title><rect x="636.9" y="450" width="2.0" height="17" rx="2" fill="hsl(159,65%,52%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_bitxor$e5c8411819428cb24253f9b6fbf70dc6&#x27;2" data-val="110781"><title>blood$shader_shader.emit_bitxor$e5c8411819428cb24253f9b6fbf70dc6&#x27;2 — 110,781 Ir (0.35%)</title><rect x="639.4" y="450" width="3.6" height="17" rx="2" fill="hsl(179,61%,51%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_equality$63a82bd61a1993b0a1c9702798124bde" data-val="64038"><title>blood$shader_shader.emit_equality$63a82bd61a1993b0a1c9702798124bde — 64,038 Ir (0.20%)</title><rect x="643.5" y="450" width="1.9" height="17" rx="2" fill="hsl(172,80%,43%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_equality$63a82bd61a1993b0a1c9702798124bde&#x27;2" data-val="104067"><title>blood$shader_shader.emit_equality$63a82bd61a1993b0a1c9702798124bde&#x27;2 — 104,067 Ir (0.33%)</title><rect x="645.9" y="450" width="3.4" height="17" rx="2" fill="hsl(173,66%,52%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_function_into$aca60751d314960a44d25ac801f0f37c" data-val="751569"><title>blood$shader_shader.emit_function_into$aca60751d314960a44d25ac801f0f37c — 751,569 Ir (2.37%)</title><rect x="649.8" y="450" width="27.5" height="17" rx="2" fill="hsl(170,71%,44%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_hlsl_module$361061329c89ac52d1e849ae6bfa651a" data-val="339723"><title>blood$shader_shader.emit_hlsl_module$361061329c89ac52d1e849ae6bfa651a — 339,723 Ir (1.07%)</title><rect x="677.8" y="450" width="12.2" height="17" rx="2" fill="hsl(173,70%,55%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_ident_safe$3ad13edc37be338ef690e6b464bcc632" data-val="187884"><title>blood$shader_shader.emit_ident_safe$3ad13edc37be338ef690e6b464bcc632 — 187,884 Ir (0.59%)</title><rect x="690.5" y="450" width="6.5" height="17" rx="2" fill="hsl(187,62%,41%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_indent$d11cdefc92fe1e2448478cea5ff11dc5" data-val="33507"><title>blood$shader_shader.emit_indent$d11cdefc92fe1e2448478cea5ff11dc5 — 33,507 Ir (0.11%)</title><rect x="697.5" y="450" width="0.7" height="17" rx="2" fill="hsl(168,65%,38%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_logic_and$356c7c200a64ad4138b9198b3ad13801" data-val="63471"><title>blood$shader_shader.emit_logic_and$356c7c200a64ad4138b9198b3ad13801 — 63,471 Ir (0.20%)</title><rect x="698.7" y="450" width="1.9" height="17" rx="2" fill="hsl(184,66%,56%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_logic_and$356c7c200a64ad4138b9198b3ad13801&#x27;2" data-val="104067"><title>blood$shader_shader.emit_logic_and$356c7c200a64ad4138b9198b3ad13801&#x27;2 — 104,067 Ir (0.33%)</title><rect x="701.1" y="450" width="3.4" height="17" rx="2" fill="hsl(179,74%,52%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_multiplicative$f085cbbda61b6d974744a82221e9b123" data-val="325125"><title>blood$shader_shader.emit_multiplicative$f085cbbda61b6d974744a82221e9b123 — 325,125 Ir (1.03%)</title><rect x="705.0" y="450" width="11.6" height="17" rx="2" fill="hsl(161,74%,57%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_multiplicative$f085cbbda61b6d974744a82221e9b123&#x27;2" data-val="575370"><title>blood$shader_shader.emit_multiplicative$f085cbbda61b6d974744a82221e9b123&#x27;2 — 575,370 Ir (1.82%)</title><rect x="717.1" y="450" width="20.9" height="17" rx="2" fill="hsl(159,65%,48%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_postfix$e945da3b3f2de891522f185484924b0c" data-val="168678"><title>blood$shader_shader.emit_postfix$e945da3b3f2de891522f185484924b0c — 168,678 Ir (0.53%)</title><rect x="738.5" y="450" width="5.8" height="17" rx="2" fill="hsl(185,60%,40%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_postfix$e945da3b3f2de891522f185484924b0c&#x27;2" data-val="300987"><title>blood$shader_shader.emit_postfix$e945da3b3f2de891522f185484924b0c&#x27;2 — 300,987 Ir (0.95%)</title><rect x="744.8" y="450" width="10.7" height="17" rx="2" fill="hsl(163,70%,49%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_primary$05daf3b154d9d3f0641fa2e4ffe94452" data-val="816525"><title>blood$shader_shader.emit_primary$05daf3b154d9d3f0641fa2e4ffe94452 — 816,525 Ir (2.58%)</title><rect x="756.0" y="450" width="29.9" height="17" rx="2" fill="hsl(177,65%,40%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_primary$05daf3b154d9d3f0641fa2e4ffe94452&#x27;2" data-val="1100658"><title>blood$shader_shader.emit_primary$05daf3b154d9d3f0641fa2e4ffe94452&#x27;2 — 1,100,658 Ir (3.48%)</title><rect x="786.5" y="450" width="40.5" height="17" rx="2" fill="hsl(171,69%,47%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="789.5" y="463" fill="#f8fafc" font-size="10.5">blo..</text>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_relational$b15ab3cb46ea7a2a05548192a8b30f44" data-val="71364"><title>blood$shader_shader.emit_relational$b15ab3cb46ea7a2a05548192a8b30f44 — 71,364 Ir (0.23%)</title><rect x="827.5" y="450" width="2.2" height="17" rx="2" fill="hsl(172,62%,43%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_relational$b15ab3cb46ea7a2a05548192a8b30f44&#x27;2" data-val="114138"><title>blood$shader_shader.emit_relational$b15ab3cb46ea7a2a05548192a8b30f44&#x27;2 — 114,138 Ir (0.36%)</title><rect x="830.1" y="450" width="3.8" height="17" rx="2" fill="hsl(171,58%,52%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_shift$39c6c5c9732c7ece51025c2187241b06.llvm.9773904249209038014" data-val="73089"><title>blood$shader_shader.emit_shift$39c6c5c9732c7ece51025c2187241b06.llvm.9773904249209038014 — 73,089 Ir (0.23%)</title><rect x="834.4" y="450" width="2.2" height="17" rx="2" fill="hsl(172,58%,39%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_shift$39c6c5c9732c7ece51025c2187241b06.llvm.9773904249209038014&#x27;2" data-val="120852"><title>blood$shader_shader.emit_shift$39c6c5c9732c7ece51025c2187241b06.llvm.9773904249209038014&#x27;2 — 120,852 Ir (0.38%)</title><rect x="837.1" y="450" width="4.0" height="17" rx="2" fill="hsl(196,62%,40%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_stmt$ef56236939c050900d0807c27df30c54" data-val="427293"><title>blood$shader_shader.emit_stmt$ef56236939c050900d0807c27df30c54 — 427,293 Ir (1.35%)</title><rect x="841.6" y="450" width="15.4" height="17" rx="2" fill="hsl(172,76%,50%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_ternary_expr$f0227f70c8ff3f67235d2d7ff6d6d1cf" data-val="87846"><title>blood$shader_shader.emit_ternary_expr$f0227f70c8ff3f67235d2d7ff6d6d1cf — 87,846 Ir (0.28%)</title><rect x="857.5" y="450" width="2.8" height="17" rx="2" fill="hsl(173,77%,43%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_ternary_expr$f0227f70c8ff3f67235d2d7ff6d6d1cf&#x27;2" data-val="147708"><title>blood$shader_shader.emit_ternary_expr$f0227f70c8ff3f67235d2d7ff6d6d1cf&#x27;2 — 147,708 Ir (0.47%)</title><rect x="860.8" y="450" width="5.0" height="17" rx="2" fill="hsl(196,73%,50%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_unary$bb5fbfc9e0ff84fd785d1456a35bb03f" data-val="105732"><title>blood$shader_shader.emit_unary$bb5fbfc9e0ff84fd785d1456a35bb03f — 105,732 Ir (0.33%)</title><rect x="866.3" y="450" width="3.4" height="17" rx="2" fill="hsl(174,65%,43%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.emit_unary$bb5fbfc9e0ff84fd785d1456a35bb03f&#x27;2" data-val="205740"><title>blood$shader_shader.emit_unary$bb5fbfc9e0ff84fd785d1456a35bb03f&#x27;2 — 205,740 Ir (0.65%)</title><rect x="870.3" y="450" width="7.2" height="17" rx="2" fill="hsl(156,72%,56%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.find_include_index$ab2dc58d4d6705b94521867a88bba320" data-val="68094"><title>blood$shader_shader.find_include_index$ab2dc58d4d6705b94521867a88bba320 — 68,094 Ir (0.22%)</title><rect x="877.9" y="450" width="2.0" height="17" rx="2" fill="hsl(168,69%,42%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.json_find_str_span$4eb1439db8c7349e8d84b25b87dd904c" data-val="150948"><title>blood$shader_shader.json_find_str_span$4eb1439db8c7349e8d84b25b87dd904c — 150,948 Ir (0.48%)</title><rect x="880.5" y="450" width="5.1" height="17" rx="2" fill="hsl(165,68%,38%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.normalize_include_path$101d0729cad2e0dacbe81527966c3c97" data-val="61008"><title>blood$shader_shader.normalize_include_path$101d0729cad2e0dacbe81527966c3c97 — 61,008 Ir (0.19%)</title><rect x="886.7" y="450" width="1.8" height="17" rx="2" fill="hsl(156,68%,45%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.parse_type_code$4ad47d08480d7bc2117a8813039f30fc" data-val="925356"><title>blood$shader_shader.parse_type_code$4ad47d08480d7bc2117a8813039f30fc — 925,356 Ir (2.92%)</title><rect x="889.0" y="450" width="34.0" height="17" rx="2" fill="hsl(175,74%,44%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.pool_push$4360378b7e617bb038bd80ad09a229ed" data-val="26316"><title>blood$shader_shader.pool_push$4360378b7e617bb038bd80ad09a229ed — 26,316 Ir (0.08%)</title><rect x="923.5" y="450" width="0.5" height="17" rx="2" fill="hsl(160,58%,44%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.preprocess_source_rec$71994cbfd0b9625d0834eb3a1962a494" data-val="1947537"><title>blood$shader_shader.preprocess_source_rec$71994cbfd0b9625d0834eb3a1962a494 — 1,947,537 Ir (6.15%)</title><rect x="924.8" y="450" width="72.1" height="17" rx="2" fill="hsl(193,59%,49%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="927.8" y="463" fill="#f8fafc" font-size="10.5">blood$sh..</text>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.preprocess_source_rec$71994cbfd0b9625d0834eb3a1962a494&#x27;2" data-val="1699920"><title>blood$shader_shader.preprocess_source_rec$71994cbfd0b9625d0834eb3a1962a494&#x27;2 — 1,699,920 Ir (5.37%)</title><rect x="997.4" y="450" width="62.9" height="17" rx="2" fill="hsl(168,78%,45%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="1000.4" y="463" fill="#f8fafc" font-size="10.5">blood$s..</text>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.sym_add$5312c068a45fce94fcf5590f3225cb9a" data-val="51813"><title>blood$shader_shader.sym_add$5312c068a45fce94fcf5590f3225cb9a — 51,813 Ir (0.16%)</title><rect x="1060.8" y="450" width="1.4" height="17" rx="2" fill="hsl(194,63%,39%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.tokenize_into$14d94a367ec9fcb9c89914645270c947" data-val="3176712"><title>blood$shader_shader.tokenize_into$14d94a367ec9fcb9c89914645270c947 — 3,176,712 Ir (10.03%)</title><rect x="1062.7" y="450" width="117.9" height="17" rx="2" fill="hsl(196,78%,41%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="1065.7" y="463" fill="#f8fafc" font-size="10.5">blood$shader_sha..</text>
+</g>
+<g class="fg-frame" data-name="blood$shader_shader.transpile_into$625957e403480fa138f28d84171fcac2" data-val="19278"><title>blood$shader_shader.transpile_into$625957e403480fa138f28d84171fcac2 — 19,278 Ir (0.06%)</title><rect x="1181.1" y="450" width="0.5" height="17" rx="2" fill="hsl(177,63%,41%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$std.bytes.Bytes.push_u64$2c1b65ab0b15fb922fac19f0b1fae7cf" data-val="82191"><title>blood$std.bytes.Bytes.push_u64$2c1b65ab0b15fb922fac19f0b1fae7cf — 82,191 Ir (0.26%)</title><rect x="1181.8" y="450" width="2.6" height="17" rx="2" fill="hsl(163,59%,38%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$std.rt.pool_env_limit$3bbccf1b47bb1d3b7d90c61bfc379b50" data-val="27977"><title>blood$std.rt.pool_env_limit$3bbccf1b47bb1d3b7d90c61bfc379b50 — 27,977 Ir (0.09%)</title><rect x="1186.4" y="450" width="0.5" height="17" rx="2" fill="hsl(171,68%,47%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="do_lookup_x" data-val="37457"><title>do_lookup_x — 37,457 Ir (0.12%)</title><rect x="1188.2" y="450" width="0.9" height="17" rx="2" fill="hsl(153,78%,43%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<text x="14" y="524" fill="#64748b" font-size="10">Hover any bar for exact symbol &amp; instruction count (Valgrind Callgrind Ir).</text>
+</svg>

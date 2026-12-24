@@ -1,0 +1,432 @@
+/// Clean-room `Date` civil calendar math and `Intl.DateTimeFormat` formatter writing into `mut core.ScratchBuf`
+/// with zero heap allocations on steady-state clock formatting ticks.
+namespace script
+
+/// Decomposed UTC/offset calendar components from Unix epoch milliseconds.
+@derive(Eq, Copy)
+pub struct DateParts {
+    pub year: i64
+    pub month: u8
+    pub day: u8
+    pub weekday: u8
+    pub hour: u8
+    pub minute: u8
+    pub second: u8
+    pub ms: u16
+}
+
+priv fn floor_div_i64(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r != 0i64 && (r < 0i64) != (b < 0i64) { q - 1i64 } else { q }
+}
+
+priv fn rem_euclid_i64(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r < 0i64 { r + b } else { r }
+}
+
+/// Converts Unix epoch milliseconds (+ optional timezone offset in minutes) to exact Gregorian calendar fields
+/// using Howard Hinnant's branch-compact civil-from-days algorithm.
+pub fn date_parts_from_ms(epoch_ms: f64, tz_offset_min: i32) -> DateParts {
+    let total_ms = std.f64.floor(epoch_ms).to_i64() + tz_offset_min.to_i64() * 60_000i64
+    let total_sec = floor_div_i64(total_ms, 1000i64)
+    let ms = rem_euclid_i64(total_ms, 1000i64).to_u16()
+    let days = floor_div_i64(total_sec, 86_400i64)
+    let sod = rem_euclid_i64(total_sec, 86_400i64)
+    let hour = (sod / 3600i64).to_u8()
+    let minute = ((sod % 3600i64) / 60i64).to_u8()
+    let second = (sod % 60i64).to_u8()
+    // 1970-01-01 was Thursday (4 with Sun=0)
+    let weekday = rem_euclid_i64(days + 4i64, 7i64).to_u8()
+
+    let z = days + 719_468i64
+    let era = floor_div_i64(z, 146_097i64)
+    let doe = (z - era * 146_097i64).to_u64()
+    let yoe = (doe - doe / 1460u64 + doe / 36524u64 - doe / 146_096u64) / 365u64
+    let y = yoe.to_i64() + era * 400i64
+    let doy = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
+    let mp = (5u64 * doy + 2u64) / 153u64
+    let d = doy - (153u64 * mp + 2u64) / 5u64 + 1u64
+    let m = if mp < 10u64 { mp + 3u64 } else { mp - 9u64 }
+    let year = y + (if m <= 2u64 { 1i64 } else { 0i64 })
+    DateParts {
+        year,
+        month: m.to_u8(),
+        day: d.to_u8(),
+        weekday,
+        hour,
+        minute,
+        second,
+        ms,
+    }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn prefix_ci(tag: [u8], pfx: str) -> bool {
+    let pb: [u8] = pfx
+    if tag.len() < pb.len() { return false }
+    for i in 0u64..pb.len() {
+        if ascii_lower_byte(tag[i]) != ascii_lower_byte(pb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Resolves a BCP-47 locale tag slice to an embedded locale table ID (zero alloc).
+pub fn resolve_locale(tag: [u8]) -> u8 {
+    if prefix_ci(tag, "en-gb") || prefix_ci(tag, "en_gb") || prefix_ci(tag, "en-au") || prefix_ci(tag, "en-nz") {
+        return LOC_EN_GB
+    }
+    if prefix_ci(tag, "zh") { return LOC_ZH }
+    if prefix_ci(tag, "ja") { return LOC_JA }
+    if prefix_ci(tag, "ko") { return LOC_KO }
+    if prefix_ci(tag, "tr") { return LOC_TR }
+    if prefix_ci(tag, "de") { return LOC_DE }
+    if prefix_ci(tag, "fr") { return LOC_FR }
+    if prefix_ci(tag, "es") { return LOC_ES }
+    if prefix_ci(tag, "ru") { return LOC_RU }
+    LOC_EN_US
+}
+
+/// Parses an `Intl.DateTimeFormat` style option byte slice.
+pub fn parse_fmt_style(val: [u8]) -> u8 {
+    if bytes_eq_str(val, "numeric") { return FMT_NUMERIC }
+    if bytes_eq_str(val, "2-digit") { return FMT_2DIGIT }
+    if bytes_eq_str(val, "short") { return FMT_SHORT }
+    if bytes_eq_str(val, "long") { return FMT_LONG }
+    if bytes_eq_str(val, "narrow") { return FMT_NARROW }
+    FMT_NONE
+}
+
+priv fn weekday_name(locale: u8, style: u8, wd: u8) -> str {
+    let idx = wd % 7u8
+    if locale == LOC_ZH {
+        if style == FMT_LONG {
+            return match idx { 0u8 => "星期日", 1u8 => "星期一", 2u8 => "星期二", 3u8 => "星期三", 4u8 => "星期四", 5u8 => "星期五", _ => "星期六" }
+        }
+        return match idx { 0u8 => "周日", 1u8 => "周一", 2u8 => "周二", 3u8 => "周三", 4u8 => "周四", 5u8 => "周五", _ => "周六" }
+    }
+    if locale == LOC_JA {
+        if style == FMT_LONG {
+            return match idx { 0u8 => "日曜日", 1u8 => "月曜日", 2u8 => "火曜日", 3u8 => "水曜日", 4u8 => "木曜日", 5u8 => "金曜日", _ => "土曜日" }
+        }
+        return match idx { 0u8 => "日", 1u8 => "月", 2u8 => "火", 3u8 => "水", 4u8 => "木", 5u8 => "金", _ => "土" }
+    }
+    if locale == LOC_KO {
+        if style == FMT_LONG {
+            return match idx { 0u8 => "일요일", 1u8 => "월요일", 2u8 => "화요일", 3u8 => "수요일", 4u8 => "목요일", 5u8 => "금요일", _ => "토요일" }
+        }
+        return match idx { 0u8 => "일", 1u8 => "월", 2u8 => "화", 3u8 => "수", 4u8 => "목", 5u8 => "금", _ => "토" }
+    }
+    if locale == LOC_TR {
+        if style == FMT_LONG {
+            return match idx { 0u8 => "Pazar", 1u8 => "Pazartesi", 2u8 => "Salı", 3u8 => "Çarşamba", 4u8 => "Perşembe", 5u8 => "Cuma", _ => "Cumartesi" }
+        }
+        return match idx { 0u8 => "Paz", 1u8 => "Pzt", 2u8 => "Sal", 3u8 => "Çar", 4u8 => "Per", 5u8 => "Cum", _ => "Cmt" }
+    }
+    if locale == LOC_DE {
+        if style == FMT_LONG {
+            return match idx { 0u8 => "Sonntag", 1u8 => "Montag", 2u8 => "Dienstag", 3u8 => "Mittwoch", 4u8 => "Donnerstag", 5u8 => "Freitag", _ => "Samstag" }
+        }
+        return match idx { 0u8 => "So.", 1u8 => "Mo.", 2u8 => "Di.", 3u8 => "Mi.", 4u8 => "Do.", 5u8 => "Fr.", _ => "Sa." }
+    }
+    if locale == LOC_FR {
+        if style == FMT_LONG {
+            return match idx { 0u8 => "dimanche", 1u8 => "lundi", 2u8 => "mardi", 3u8 => "mercredi", 4u8 => "jeudi", 5u8 => "vendredi", _ => "samedi" }
+        }
+        return match idx { 0u8 => "dim.", 1u8 => "lun.", 2u8 => "mar.", 3u8 => "mer.", 4u8 => "jeu.", 5u8 => "ven.", _ => "sam." }
+    }
+    if locale == LOC_ES {
+        if style == FMT_LONG {
+            return match idx { 0u8 => "domingo", 1u8 => "lunes", 2u8 => "martes", 3u8 => "miércoles", 4u8 => "jueves", 5u8 => "viernes", _ => "sábado" }
+        }
+        return match idx { 0u8 => "dom", 1u8 => "lun", 2u8 => "mar", 3u8 => "mié", 4u8 => "jue", 5u8 => "vie", _ => "sáb" }
+    }
+    if locale == LOC_RU {
+        if style == FMT_LONG {
+            return match idx { 0u8 => "воскресенье", 1u8 => "понедельник", 2u8 => "вторник", 3u8 => "среда", 4u8 => "четверг", 5u8 => "пятница", _ => "суббота" }
+        }
+        return match idx { 0u8 => "вс", 1u8 => "пн", 2u8 => "вт", 3u8 => "ср", 4u8 => "чт", 5u8 => "пт", _ => "сб" }
+    }
+    // English default
+    if style == FMT_LONG {
+        match idx { 0u8 => "Sunday", 1u8 => "Monday", 2u8 => "Tuesday", 3u8 => "Wednesday", 4u8 => "Thursday", 5u8 => "Friday", _ => "Saturday" }
+    } else if style == FMT_NARROW {
+        match idx { 0u8 => "S", 1u8 => "M", 2u8 => "T", 3u8 => "W", 4u8 => "T", 5u8 => "F", _ => "S" }
+    } else {
+        match idx { 0u8 => "Sun", 1u8 => "Mon", 2u8 => "Tue", 3u8 => "Wed", 4u8 => "Thu", 5u8 => "Fri", _ => "Sat" }
+    }
+}
+
+priv fn month_name(locale: u8, style: u8, m: u8) -> str {
+    let idx = if m >= 1u8 && m <= 12u8 { m - 1u8 } else { 0u8 }
+    if locale == LOC_TR {
+        if style == FMT_LONG {
+            return match idx { 0u8 => "Ocak", 1u8 => "Şubat", 2u8 => "Mart", 3u8 => "Nisan", 4u8 => "Mayıs", 5u8 => "Haziran", 6u8 => "Temmuz", 7u8 => "Ağustos", 8u8 => "Eylül", 9u8 => "Ekim", 10u8 => "Kasım", _ => "Aralık" }
+        }
+        return match idx { 0u8 => "Oca", 1u8 => "Şub", 2u8 => "Mar", 3u8 => "Nis", 4u8 => "May", 5u8 => "Haz", 6u8 => "Tem", 7u8 => "Ağu", 8u8 => "Eyl", 9u8 => "Eki", 10u8 => "Kas", _ => "Ara" }
+    }
+    if locale == LOC_DE {
+        if style == FMT_LONG {
+            return match idx { 0u8 => "Januar", 1u8 => "Februar", 2u8 => "März", 3u8 => "April", 4u8 => "Mai", 5u8 => "Juni", 6u8 => "Juli", 7u8 => "August", 8u8 => "September", 9u8 => "Oktober", 10u8 => "November", _ => "Dezember" }
+        }
+        return match idx { 0u8 => "Jan.", 1u8 => "Feb.", 2u8 => "März", 3u8 => "Apr.", 4u8 => "Mai", 5u8 => "Juni", 6u8 => "Juli", 7u8 => "Aug.", 8u8 => "Sept.", 9u8 => "Okt.", 10u8 => "Nov.", _ => "Dez." }
+    }
+    if locale == LOC_FR {
+        if style == FMT_LONG {
+            return match idx { 0u8 => "janvier", 1u8 => "février", 2u8 => "mars", 3u8 => "avril", 4u8 => "mai", 5u8 => "juin", 6u8 => "juillet", 7u8 => "août", 8u8 => "septembre", 9u8 => "octobre", 10u8 => "novembre", _ => "décembre" }
+        }
+        return match idx { 0u8 => "janv.", 1u8 => "févr.", 2u8 => "mars", 3u8 => "avr.", 4u8 => "mai", 5u8 => "juin", 6u8 => "juil.", 7u8 => "août", 8u8 => "sept.", 9u8 => "oct.", 10u8 => "nov.", _ => "déc." }
+    }
+    if locale == LOC_ES {
+        if style == FMT_LONG {
+            return match idx { 0u8 => "enero", 1u8 => "febrero", 2u8 => "marzo", 3u8 => "abril", 4u8 => "mayo", 5u8 => "junio", 6u8 => "julio", 7u8 => "agosto", 8u8 => "septiembre", 9u8 => "octubre", 10u8 => "noviembre", _ => "diciembre" }
+        }
+        return match idx { 0u8 => "ene", 1u8 => "feb", 2u8 => "mar", 3u8 => "abr", 4u8 => "may", 5u8 => "jun", 6u8 => "jul", 7u8 => "ago", 8u8 => "sep", 9u8 => "oct", 10u8 => "nov", _ => "dic" }
+    }
+    if locale == LOC_ZH || locale == LOC_JA || locale == LOC_KO {
+        return match idx { 0u8 => "1月", 1u8 => "2月", 2u8 => "3月", 3u8 => "4月", 4u8 => "5月", 5u8 => "6月", 6u8 => "7月", 7u8 => "8月", 8u8 => "9月", 9u8 => "10月", 10u8 => "11月", _ => "12月" }
+    }
+    if style == FMT_LONG {
+        match idx { 0u8 => "January", 1u8 => "February", 2u8 => "March", 3u8 => "April", 4u8 => "May", 5u8 => "June", 6u8 => "July", 7u8 => "August", 8u8 => "September", 9u8 => "October", 10u8 => "November", _ => "December" }
+    } else if style == FMT_NARROW {
+        match idx { 0u8 => "J", 1u8 => "F", 2u8 => "M", 3u8 => "A", 4u8 => "M", 5u8 => "J", 6u8 => "J", 7u8 => "A", 8u8 => "S", 9u8 => "O", 10u8 => "N", _ => "D" }
+    } else {
+        match idx { 0u8 => "Jan", 1u8 => "Feb", 2u8 => "Mar", 3u8 => "Apr", 4u8 => "May", 5u8 => "Jun", 6u8 => "Jul", 7u8 => "Aug", 8u8 => "Sep", 9u8 => "Oct", 10u8 => "Nov", _ => "Dec" }
+    }
+}
+
+priv fn push_u64_dec(mut out: core.ScratchBuf, v: u64) {
+    if v == 0u64 {
+        out.push_byte('0')
+        return
+    }
+    let tmp: [u8; 20] = [0u8; 20]
+    let k: u64 = 0u64
+    let n = v
+    while n > 0u64 {
+        tmp[k] = (48u64 + (n % 10u64)).to_u8()
+        n = n / 10u64
+        k += 1u64
+    }
+    while k > 0u64 {
+        k -= 1u64
+        out.push_byte(tmp[k])
+    }
+}
+
+priv fn push_pad2(mut out: core.ScratchBuf, v: u8) {
+    out.push_byte(48u8 + v / 10u8)
+    out.push_byte(48u8 + v % 10u8)
+}
+
+priv fn push_str_bytes(mut out: core.ScratchBuf, s: str) {
+    let b: [u8] = s
+    out.push_bytes(b)
+}
+
+priv fn locale_default_hour12(locale: u8) -> bool {
+    locale == LOC_EN_US || locale == LOC_KO
+}
+
+priv fn locale_is_dmy(locale: u8) -> bool {
+    locale == LOC_EN_GB || locale == LOC_TR || locale == LOC_DE || locale == LOC_FR || locale == LOC_ES || locale == LOC_RU
+}
+
+priv fn locale_is_cjk(locale: u8) -> bool {
+    locale == LOC_ZH || locale == LOC_JA
+}
+
+priv fn locale_sep(locale: u8) -> str {
+    if locale == LOC_TR || locale == LOC_DE || locale == LOC_RU { return "." }
+    if locale == LOC_KO { return ". " }
+    "/"
+}
+
+priv fn locale_am_pm(locale: u8, pm: bool) -> str {
+    if locale == LOC_ZH { return if pm { "下午" } else { "上午" } }
+    if locale == LOC_JA { return if pm { "午後" } else { "午前" } }
+    if locale == LOC_KO { return if pm { "오후" } else { "오전" } }
+    if locale == LOC_TR { return if pm { "ÖS" } else { "ÖÖ" } }
+    if locale == LOC_ES { return if pm { "p. m." } else { "a. m." } }
+    if pm { "PM" } else { "AM" }
+}
+
+/// Formats `epoch_ms` using `opts` directly into `out` with zero heap allocations.
+pub fn format_datetime_into(epoch_ms: f64, options: FmtOptions, mut out: core.ScratchBuf) {
+    if epoch_ms != epoch_ms {
+        push_str_bytes(mut out, "Invalid Date")
+        return
+    }
+    let p = date_parts_from_ms(epoch_ms, options.tz_offset_min)
+    let loc = options.locale
+    let has_date = options.weekday != FMT_NONE || options.year != FMT_NONE || options.month != FMT_NONE || options.day != FMT_NONE
+    let has_time = options.hour != FMT_NONE || options.minute != FMT_NONE || options.second != FMT_NONE
+
+    let yr = options.year
+    let mo = options.month
+    let da = options.day
+    let hr = options.hour
+    let mi = options.minute
+    let se = options.second
+    if !has_date && !has_time {
+        yr = FMT_NUMERIC
+        mo = FMT_NUMERIC
+        da = FMT_NUMERIC
+        hr = FMT_2DIGIT
+        mi = FMT_2DIGIT
+        se = FMT_2DIGIT
+        has_date = true
+        has_time = true
+    }
+
+    if has_date {
+        let month_word = mo == FMT_SHORT || mo == FMT_LONG || mo == FMT_NARROW
+        if options.weekday != FMT_NONE && !locale_is_cjk(loc) {
+            push_str_bytes(mut out, weekday_name(loc, options.weekday, p.weekday))
+            if yr != FMT_NONE || mo != FMT_NONE || da != FMT_NONE {
+                push_str_bytes(mut out, ", ")
+            }
+        }
+        if locale_is_cjk(loc) {
+            let wrote = false
+            if yr != FMT_NONE {
+                if yr == FMT_2DIGIT { push_pad2(mut out, (p.year % 100i64).to_u8()) } else { push_u64_dec(mut out, p.year.to_u64()) }
+                push_str_bytes(mut out, if month_word { "年" } else { locale_sep(loc) })
+                wrote = true
+            }
+            if mo != FMT_NONE {
+                if month_word { push_str_bytes(mut out, month_name(loc, mo, p.month)) }
+                else if mo == FMT_2DIGIT { push_pad2(mut out, p.month) }
+                else { push_u64_dec(mut out, p.month.to_u64()) }
+                wrote = true
+            }
+            if da != FMT_NONE {
+                if !month_word && mo != FMT_NONE { push_str_bytes(mut out, locale_sep(loc)) }
+                if da == FMT_2DIGIT { push_pad2(mut out, p.day) } else { push_u64_dec(mut out, p.day.to_u64()) }
+                if month_word { push_str_bytes(mut out, "日") }
+                wrote = true
+            }
+            if options.weekday != FMT_NONE {
+                if wrote { out.push_byte(' ') }
+                push_str_bytes(mut out, weekday_name(loc, options.weekday, p.weekday))
+            }
+        } else if month_word {
+            if locale_is_dmy(loc) {
+                if da != FMT_NONE {
+                    if da == FMT_2DIGIT { push_pad2(mut out, p.day) } else { push_u64_dec(mut out, p.day.to_u64()) }
+                    if mo != FMT_NONE || yr != FMT_NONE { out.push_byte(' ') }
+                }
+                if mo != FMT_NONE {
+                    push_str_bytes(mut out, month_name(loc, mo, p.month))
+                    if yr != FMT_NONE { out.push_byte(' ') }
+                }
+                if yr != FMT_NONE {
+                    if yr == FMT_2DIGIT { push_pad2(mut out, (p.year % 100i64).to_u8()) } else { push_u64_dec(mut out, p.year.to_u64()) }
+                }
+            } else {
+                if mo != FMT_NONE {
+                    push_str_bytes(mut out, month_name(loc, mo, p.month))
+                    if da != FMT_NONE { out.push_byte(' ') }
+                }
+                if da != FMT_NONE {
+                    if da == FMT_2DIGIT { push_pad2(mut out, p.day) } else { push_u64_dec(mut out, p.day.to_u64()) }
+                    if yr != FMT_NONE { push_str_bytes(mut out, ", ") }
+                } else if mo != FMT_NONE && yr != FMT_NONE {
+                    out.push_byte(' ')
+                }
+                if yr != FMT_NONE {
+                    if yr == FMT_2DIGIT { push_pad2(mut out, (p.year % 100i64).to_u8()) } else { push_u64_dec(mut out, p.year.to_u64()) }
+                }
+            }
+        } else if yr != FMT_NONE || mo != FMT_NONE || da != FMT_NONE {
+            let sep = locale_sep(loc)
+            let wrote = false
+            if locale_is_dmy(loc) {
+                if da != FMT_NONE { if da == FMT_2DIGIT { push_pad2(mut out, p.day) } else { push_u64_dec(mut out, p.day.to_u64()) }; wrote = true }
+                if mo != FMT_NONE { if wrote { push_str_bytes(mut out, sep) }; if mo == FMT_2DIGIT { push_pad2(mut out, p.month) } else { push_u64_dec(mut out, p.month.to_u64()) }; wrote = true }
+                if yr != FMT_NONE { if wrote { push_str_bytes(mut out, sep) }; if yr == FMT_2DIGIT { push_pad2(mut out, (p.year % 100i64).to_u8()) } else { push_u64_dec(mut out, p.year.to_u64()) } }
+            } else if loc == LOC_KO {
+                if yr != FMT_NONE { if yr == FMT_2DIGIT { push_pad2(mut out, (p.year % 100i64).to_u8()) } else { push_u64_dec(mut out, p.year.to_u64()) }; wrote = true }
+                if mo != FMT_NONE { if wrote { push_str_bytes(mut out, sep) }; if mo == FMT_2DIGIT { push_pad2(mut out, p.month) } else { push_u64_dec(mut out, p.month.to_u64()) }; wrote = true }
+                if da != FMT_NONE { if wrote { push_str_bytes(mut out, sep) }; if da == FMT_2DIGIT { push_pad2(mut out, p.day) } else { push_u64_dec(mut out, p.day.to_u64()) } }
+            } else {
+                if mo != FMT_NONE { if mo == FMT_2DIGIT { push_pad2(mut out, p.month) } else { push_u64_dec(mut out, p.month.to_u64()) }; wrote = true }
+                if da != FMT_NONE { if wrote { push_str_bytes(mut out, sep) }; if da == FMT_2DIGIT { push_pad2(mut out, p.day) } else { push_u64_dec(mut out, p.day.to_u64()) }; wrote = true }
+                if yr != FMT_NONE { if wrote { push_str_bytes(mut out, sep) }; if yr == FMT_2DIGIT { push_pad2(mut out, (p.year % 100i64).to_u8()) } else { push_u64_dec(mut out, p.year.to_u64()) } }
+            }
+        }
+    }
+
+    if has_date && has_time {
+        push_str_bytes(mut out, ", ")
+    }
+
+    if has_time {
+        let use12 = if options.hour12_set { options.hour12 } else { locale_default_hour12(loc) }
+        let is_pm = p.hour >= 12u8
+        let hdisp = if use12 {
+            let h12 = p.hour % 12u8
+            if h12 == 0u8 { 12u8 } else { h12 }
+        } else {
+            p.hour
+        }
+        let wrote_t = false
+        if hr != FMT_NONE {
+            if hr == FMT_2DIGIT { push_pad2(mut out, hdisp) } else { push_u64_dec(mut out, hdisp.to_u64()) }
+            wrote_t = true
+        }
+        if mi != FMT_NONE {
+            if wrote_t { out.push_byte(':') }
+            if mi == FMT_2DIGIT { push_pad2(mut out, p.minute) } else { push_u64_dec(mut out, p.minute.to_u64()) }
+            wrote_t = true
+        }
+        if se != FMT_NONE {
+            if wrote_t { out.push_byte(':') }
+            if se == FMT_2DIGIT { push_pad2(mut out, p.second) } else { push_u64_dec(mut out, p.second.to_u64()) }
+        }
+        if use12 && hr != FMT_NONE {
+            out.push_byte(' ')
+            push_str_bytes(mut out, locale_am_pm(loc, is_pm))
+        }
+    }
+}
+
+/// Default `toLocaleTimeString` options for a locale.
+pub fn default_time_options(locale: u8) -> FmtOptions {
+    FmtOptions {
+        locale,
+        weekday: FMT_NONE,
+        year: FMT_NONE,
+        month: FMT_NONE,
+        day: FMT_NONE,
+        hour: FMT_2DIGIT,
+        minute: FMT_2DIGIT,
+        second: FMT_2DIGIT,
+        hour12_set: false,
+        hour12: locale_default_hour12(locale),
+        tz_offset_min: 0i32,
+    }
+}
+
+/// Default `toLocaleDateString` options for a locale.
+pub fn default_date_options(locale: u8) -> FmtOptions {
+    FmtOptions {
+        locale,
+        weekday: FMT_NONE,
+        year: FMT_NUMERIC,
+        month: FMT_NUMERIC,
+        day: FMT_NUMERIC,
+        hour: FMT_NONE,
+        minute: FMT_NONE,
+        second: FMT_NONE,
+        hour12_set: false,
+        hour12: locale_default_hour12(locale),
+        tz_offset_min: 0i32,
+    }
+}

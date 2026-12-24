@@ -1,0 +1,370 @@
+/// Shared error, color, geometry, playback, and configuration types for `frame-blood`.
+namespace core
+
+/// Structured error returned by `core` binary readers, arenas, and shared helpers.
+@derive(Eq, Copy)
+pub enum Error {
+    UnexpectedEof { offset: u64 }
+    OutOfBounds { offset: u64, needed: u64, remaining: u64 }
+    InvalidUtf8 { offset: u64 }
+    LengthLimit { len: u64, limit: u64 }
+    InvalidFormat { code: u32 }
+    Unsupported { code: u32 }
+    Overflow
+    InvalidAlign { align: u64 }
+    ArenaFull { needed: u64, available: u64 }
+}
+
+/// Linear/normalized RGBA color (`f32` per channel, 16 bytes, `@repr(C)`).
+@repr(C)
+@derive(Eq, Copy)
+pub struct Color {
+    pub r: f32 = 0.0
+    pub g: f32 = 0.0
+    pub b: f32 = 0.0
+    pub a: f32 = 1.0
+}
+
+pub const Color.BLACK: Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+pub const Color.WHITE: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+pub const Color.TRANSPARENT: Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+
+/// Packed 8-bit RGBA color (4 bytes, `@repr(C)`).
+@repr(C)
+@derive(Eq, Copy)
+pub struct ColorU8 {
+    pub r: u8 = 0
+    pub g: u8 = 0
+    pub b: u8 = 0
+    pub a: u8 = 255
+}
+
+@inline
+pub fn Color.rgba(r: f32, g: f32, b: f32, a: f32) -> Color {
+    Color { r, g, b, a }
+}
+
+@inline
+pub fn Color.rgb(r: f32, g: f32, b: f32) -> Color {
+    Color { r, g, b, a: 1.0 }
+}
+
+@inline
+pub fn Color.from_u8(c: ColorU8) -> Color {
+    let inv: f32 = 1.0 / 255.0
+    Color {
+        r: c.r.to_f32() * inv,
+        g: c.g.to_f32() * inv,
+        b: c.b.to_f32() * inv,
+        a: c.a.to_f32() * inv,
+    }
+}
+
+@inline
+pub fn Color.clamp01(c: Color) -> Color {
+    Color {
+        r: clamp_f32(c.r, 0.0, 1.0),
+        g: clamp_f32(c.g, 0.0, 1.0),
+        b: clamp_f32(c.b, 0.0, 1.0),
+        a: clamp_f32(c.a, 0.0, 1.0),
+    }
+}
+
+@inline
+pub fn Color.to_u8(c: Color) -> ColorU8 {
+    let s = c.clamp01()
+    ColorU8 {
+        r: (s.r * 255.0 + 0.5).to_u8(),
+        g: (s.g * 255.0 + 0.5).to_u8(),
+        b: (s.b * 255.0 + 0.5).to_u8(),
+        a: (s.a * 255.0 + 0.5).to_u8(),
+    }
+}
+
+@inline
+pub fn Color.lerp(a: Color, b: Color, t: f32) -> Color {
+    let av = std.simd.f32x4.from_array([a.r, a.g, a.b, a.a])
+    let bv = std.simd.f32x4.from_array([b.r, b.g, b.b, b.a])
+    let r = std.simd.f32x4.to_array(std.simd.f32x4.fma(bv - av, std.simd.f32x4.splat(t), av))
+    Color { r: r[0], g: r[1], b: r[2], a: r[3] }
+}
+
+@inline
+pub fn ColorU8.new(r: u8, g: u8, b: u8, a: u8) -> ColorU8 {
+    ColorU8 { r, g, b, a }
+}
+
+/// Packs as little-endian `0xAABBGGRR` (`R` in bits 0..8, `A` in bits 24..32).
+@inline
+pub fn ColorU8.to_u32_rgba(c: ColorU8) -> u32 {
+    c.r.to_u32() | (c.g.to_u32() << 8) | (c.b.to_u32() << 16) | (c.a.to_u32() << 24)
+}
+
+@inline
+pub fn ColorU8.from_u32_rgba(v: u32) -> ColorU8 {
+    ColorU8 {
+        r: (v & 0xFFu32).to_u8(),
+        g: ((v >> 8) & 0xFFu32).to_u8(),
+        b: ((v >> 16) & 0xFFu32).to_u8(),
+        a: ((v >> 24) & 0xFFu32).to_u8(),
+    }
+}
+
+@inline
+pub fn ColorU8.to_color(c: ColorU8) -> Color {
+    Color.from_u8(c)
+}
+
+/// Floating-point axis-aligned rectangle (`x, y, w, h`, 16 bytes, `@repr(C)`).
+@repr(C)
+@derive(Eq, Copy)
+pub struct Rect {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+}
+
+@inline
+pub fn Rect.new(x: f32, y: f32, w: f32, h: f32) -> Rect {
+    Rect { x, y, w, h }
+}
+
+@inline
+pub fn Rect.right(r: Rect) -> f32 { r.x + r.w }
+
+@inline
+pub fn Rect.bottom(r: Rect) -> f32 { r.y + r.h }
+
+@inline
+pub fn Rect.area(r: Rect) -> f32 {
+    if r.w <= 0.0 || r.h <= 0.0 { 0.0 } else { r.w * r.h }
+}
+
+@inline
+pub fn Rect.is_empty(r: Rect) -> bool { r.w <= 0.0 || r.h <= 0.0 }
+
+@inline
+pub fn Rect.contains(r: Rect, px: f32, py: f32) -> bool {
+    px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h
+}
+
+@inline
+pub fn Rect.intersects(a: Rect, b: Rect) -> bool {
+    a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
+}
+
+pub fn Rect.intersect(a: Rect, b: Rect) -> Rect {
+    let x0 = max_f32(a.x, b.x)
+    let y0 = max_f32(a.y, b.y)
+    let x1 = min_f32(a.x + a.w, b.x + b.w)
+    let y1 = min_f32(a.y + a.h, b.y + b.h)
+    if x1 <= x0 || y1 <= y0 {
+        Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    } else {
+        Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+    }
+}
+
+pub fn Rect.union_rect(a: Rect, b: Rect) -> Rect {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    let x0 = min_f32(a.x, b.x)
+    let y0 = min_f32(a.y, b.y)
+    let x1 = max_f32(a.x + a.w, b.x + b.w)
+    let y1 = max_f32(a.y + a.h, b.y + b.h)
+    Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+/// Signed integer rectangle for monitor bounds and scissor rects.
+@repr(C)
+@derive(Eq, Copy)
+pub struct RectI {
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub w: i32 = 0
+    pub h: i32 = 0
+}
+
+@inline
+pub fn RectI.new(x: i32, y: i32, w: i32, h: i32) -> RectI {
+    RectI { x, y, w, h }
+}
+
+/// Unsigned pixel dimensions.
+@repr(C)
+@derive(Eq, Copy)
+pub struct SizeU32 {
+    pub w: u32 = 0
+    pub h: u32 = 0
+}
+
+@inline
+pub fn SizeU32.new(w: u32, h: u32) -> SizeU32 {
+    SizeU32 { w, h }
+}
+
+/// Wallpaper framing alignment mode.
+@derive(Eq, Copy)
+pub enum Alignment {
+    Fill
+    Fit
+    Stretch
+    Center
+    Tile
+}
+
+/// Wallpaper flip mode.
+@derive(Eq, Copy)
+pub enum FlipMode {
+    None
+    Horizontal
+    Vertical
+    Both
+}
+
+@inline
+pub fn FlipMode.flip_x(f: FlipMode) -> bool {
+    match f {
+        .Horizontal => true
+        .Both => true
+        .None => false
+        .Vertical => false
+    }
+}
+
+@inline
+pub fn FlipMode.flip_y(f: FlipMode) -> bool {
+    match f {
+        .Vertical => true
+        .Both => true
+        .None => false
+        .Horizontal => false
+    }
+}
+
+/// Per-wallpaper color tone adjustment parameters (`@repr(C)`, matches GPU uniform layout).
+@repr(C)
+@derive(Eq, Copy)
+pub struct ToneAdjust {
+    pub brightness: f32 = 1.0
+    pub contrast: f32 = 1.0
+    pub saturation: f32 = 1.0
+    pub hue_deg: f32 = 0.0
+    pub gamma: f32 = 1.0
+}
+
+pub const ToneAdjust.IDENTITY: ToneAdjust = ToneAdjust {
+    brightness: 1.0,
+    contrast: 1.0,
+    saturation: 1.0,
+    hue_deg: 0.0,
+    gamma: 1.0,
+}
+
+@inline
+pub fn ToneAdjust.is_identity(t: ToneAdjust) -> bool {
+    abs_f32(t.brightness - 1.0) < 1e-5
+        && abs_f32(t.contrast - 1.0) < 1e-5
+        && abs_f32(t.saturation - 1.0) < 1e-5
+        && abs_f32(t.hue_deg) < 1e-4
+        && abs_f32(t.gamma - 1.0) < 1e-5
+}
+
+/// Applies brightness, contrast, and saturation to a linear RGB color (hue/gamma handled by shaders).
+pub fn ToneAdjust.apply_rgb(t: ToneAdjust, c: Color) -> Color {
+    let br = c.r * t.brightness
+    let bg = c.g * t.brightness
+    let bb = c.b * t.brightness
+    let cr = (br - 0.5) * t.contrast + 0.5
+    let cg = (bg - 0.5) * t.contrast + 0.5
+    let cb = (bb - 0.5) * t.contrast + 0.5
+    let luma = cr * 0.2126 + cg * 0.7152 + cb * 0.0722
+    Color {
+        r: clamp_f32(lerp_f32(luma, cr, t.saturation), 0.0, 1.0),
+        g: clamp_f32(lerp_f32(luma, cg, t.saturation), 0.0, 1.0),
+        b: clamp_f32(lerp_f32(luma, cb, t.saturation), 0.0, 1.0),
+        a: c.a,
+    }
+}
+
+/// Supported wallpaper media categories.
+@derive(Eq, Copy)
+pub enum MediaKind {
+    Scene
+    Video
+    Image
+    Web
+    Live2d
+    App
+    Audio
+    Unknown
+}
+
+/// Active wallpaper playback state.
+@derive(Eq, Copy)
+pub enum PlaybackState {
+    Playing
+    Paused
+    Stopped
+}
+
+/// Multi-monitor layout strategy.
+@derive(Eq, Copy)
+pub enum SpanMode {
+    PerDisplay
+    Clone
+    Span
+}
+
+/// Automatic wallpaper pause policy flags.
+@derive(Eq, Copy)
+pub struct PauseRules {
+    pub on_fullscreen: bool = true
+    pub on_maximized: bool = true
+    pub on_battery: bool = false
+    pub on_other_audio: bool = false
+    pub on_lock_screen: bool = true
+}
+
+/// Shared runtime wallpaper configuration passed across `frame-blood` packages.
+@derive(Eq, Copy)
+pub struct FrameConfig {
+    pub target_fps: u32 = 30
+    pub audio_volume: f32 = 1.0
+    pub muted: bool = false
+    pub speed: f32 = 1.0
+    pub alignment: Alignment = .Fill
+    pub flip: FlipMode = .None
+    pub tone: ToneAdjust = ToneAdjust.IDENTITY
+    pub span_mode: SpanMode = .PerDisplay
+    pub pause_rules: PauseRules = PauseRules {
+        on_fullscreen: true,
+        on_maximized: true,
+        on_battery: false,
+        on_other_audio: false,
+        on_lock_screen: true,
+    }
+    pub prefer_igpu: bool = true
+}
+
+pub fn FrameConfig.default() -> FrameConfig {
+    FrameConfig {
+        target_fps: 30,
+        audio_volume: 1.0,
+        muted: false,
+        speed: 1.0,
+        alignment: .Fill,
+        flip: .None,
+        tone: ToneAdjust.IDENTITY,
+        span_mode: .PerDisplay,
+        pause_rules: PauseRules {
+            on_fullscreen: true,
+            on_maximized: true,
+            on_battery: false,
+            on_other_audio: false,
+            on_lock_screen: true,
+        },
+        prefer_igpu: true,
+    }
+}

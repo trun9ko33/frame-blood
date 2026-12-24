@@ -1,0 +1,960 @@
+﻿// Generated clean-room Wallpaper Engine JSONC benchmark scene
+/* 32 layers, 27 effects, 11 particles, 4 shadow lights, SSAO */
+{
+  // Schema header
+  "version": 1,
+  "camera": {
+    "center": "0 0 -1",
+    "eye": "0 0 0",
+    "up": "0 1 0"
+  },
+  "general": {
+    "ambientcolor": "0.3 0.32 0.38",
+    "skylightcolor": "0.5 0.55 0.65",
+    "clearcolor": "0.04 0.05 0.08",
+    "clearenabled": true,
+    "bloom": true,
+    "bloomstrength": 1.6,
+    "bloomthreshold": 0.65,
+    "bloomhdrfeather": 0.1,
+    "bloomhdriterations": 8,
+    "bloomhdrscatter": 1.6,
+    "bloomhdrstrength": 1.8,
+    "bloomhdrthreshold": 1.0,
+    "camerafade": true,
+    "cameraparallax": true,
+    "cameraparallaxamount": 0.4,
+    "cameraparallaxdelay": 0.1,
+    "cameraparallaxmouseinfluence": 0.5,
+    "camerashake": true,
+    "camerashakeamplitude": 0.25,
+    "camerashakeroughness": 0.3,
+    "camerashakespeed": 0.8,
+    "fov": 50.0,
+    "nearz": 0.01,
+    "farz": 10000.0,
+    "orthogonalprojection": {
+      "width": 1920,
+      "height": 1080
+    },
+    "zoom": 1.0,
+    "ssao": {
+      "enabled": true,
+      "resolution": "half",
+      "radius": 0.5,
+      "intensity": 0.8
+    },
+    "note_url": "https://example.com/*not_a_comment*, }"
+  },
+  "objects": [
+    {
+      "id": 1,
+      "name": "layer_image_00",
+      "image": "models/layer_00.json",
+      "origin": "720.0 510.0 -0.0",
+      "scale": "1.0 1.0 1.0",
+      "angles": "0.0 0.0 0.0",
+      "size": "1920.0 1080.0",
+      "alpha": {
+        "value": 0.95,
+        "script": "export function update(value) { return 0.8 + 0.2 * Math.sin(engine.runtime); }"
+      },
+      "visible": true,
+      "color": "1.0 1.0 1.0",
+      "colorBlendMode": 0,
+      "parallaxDepth": "0.00 0.00",
+      "effects": [
+        {
+          "id": 1001,
+          "name": "waterwaves",
+          "file": "effects/waterwaves/effect.json",
+          "visible": true,
+          "passes": [
+            {
+              "combos": {
+                "BLENDMODE": 1
+              },
+              "constantshadervalues": {
+                "strength": 0.25
+              }
+            }
+          ]
+        },
+        {
+          "id": 1002,
+          "name": "godrays",
+          "file": "effects/godrays/effect.json",
+          "visible": true,
+          "passes": [
+            {
+              "combos": {
+                "BLENDMODE": 2
+              },
+              "constantshadervalues": {
+                "strength": 0.35
+              }
+            }
+          ]
+        },
+        {
+          "id": 1003,
+          "name": "foliagesway",
+          "file": "effects/foliagesway/effect.json",
+          "visible": true,
+          "passes": [
+            {
+              "combos": {
+                "BLENDMODE": 0
+              },
+              "constantshadervalues": {
+                "strength": 0.45
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "name": "layer_image_01",
+      "image": "models/layer_01.json",
+      "origin": "760.0 540.0 -2.0",
+      "scale": "1.0 1.0 1.0",
+      "angles": "0.0 0.0 0.0",
+      "size": "1920.0 1080.0",
+      "alpha": 1.0,
+      "visible": true,
+      "color": "1.0 1.0 1.0",
+      "colorBlendMode": 1,
+      "parallaxDepth": "0.05 0.03",
+      "effects": [
+        {
+          "id": 1004,
+          "name": "clouds",
+          "file": "effects/clouds/effect.json",
+          "visible": true,
+          "passes": [
+            {
+              "combos": {
+                "BLENDMODE": 1
+              },
+              "constantshadervalues": {
+                "strength": 0.55
+              }
+            }
+          ]
+        },
+        {
+          "id": 1005,
+          "name": "shake",
+          "file": "effects/shake/effect.json",
+          "visible": true,
+          "passes": [
+            {
+              "combos": {
+                "BLENDMODE": 2
+              },
+              "constantshadervalues": {
+                "strength": 0.15
+              }
+            }
+          ]
+        }
+      ],
+      "animationlayers": [
+        {
+          "animation": 101,
+          "rate": 1.0,
+          "blend": 1.0,
+          "visible": true,
+          "additive": false
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "name": "layer_image_02",
+      "image": "models/layer_02.json",
+      "origin": "800.0 570.0 -4.0",
+      "scale": "1.0 1.0 1.0",
+      "angles": "0.0 0.0 0.0",
+      "size": "1920.0 1080.0",
+      "alpha": 1.0,
+      "visible": true,
+      "color": "1.0 1.0 1.0",
+      "colorBlendMode": 2,
+      "parallaxDepth": "0.10 0.06",
+      "effects": [
+        {
+          "id": 1006,
+          "name": "filmgrain",
+          "file": "effects/filmgrain/effect.json",
+          "visible": true,
+          "passes": [
+            {
+              "combos": {
+                "BLENDMODE": 0
+              },
+              "constantshadervalues": {
+                "strength": 0.25
+              }
+            }
+          ]
+        },
+        {
+          "id": 1007,
+          "name": "chromaticaberration",
+          "file": "effects/chromaticaberration/effect.json",
+          "visible": true,
+          "passes": [
+            {
+              "combos": {
+                "BLENDMODE": 1
+              },
+              "constantshadervalues": {
+                "strength": 0.35
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "name": "layer_image_03",
+      "image": "models/layer_03.json",
+      "origin": "840.0 510.0 -6.0",
+      "scale": "1.0 1.0 1.0",
+      "angles": "0.0 0.0 0.0",
+      "size": "1920.0 1080.0",
+      "alpha": 1.0,
+      "visible": true,
+      "color": "1.0 1.0 1.0",
+      "colorBlendMode": 3,
+      "parallaxDepth": "0.15 0.09",
+      "effects": [
+        {
+          "id": 1008,
+          "name": "vignette",
+          "file": "effects/vignette/effect.json",
+          "visible": true,
+          "passes": [
+            {
+              "combos": {
+                "BLENDMODE": 2
+              },
+              "constantshadervalues": {
+                "strength": 0.45
+              }
+            }
+          ]
+        },
+        {
+          "id": 1009,
+          "name": "colorgrading",
+          "file": "effects/colorgrading/effect.json",
+          "visible": true,
+          "passes": [
+            {
+              "combos": {
+                "BLENDMODE": 0
+              },
+              "constantshadervalues": {
+                "strength": 0.55
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "name": "layer_image_04",
+      "image": "models/layer_04.json",
+      "origin": "880.0 540.0 -8.0",
+      "scale": "1.0 1.0 1.0",
+      "angles": "0.0 0.0 0.0",
+      "size": "1920.0 1080.0",
+      "alpha": {
+        "value": 0.95,
+        "script": "export function update(value) { return 0.8 + 0.2 * Math.sin(engine.runtime); }"
+      },
+      "visible": true,
+      "color": "1.0 1.0 1.0",
+      "colorBlendMode": 0,
+      "parallaxDepth": "0.20 0.12",
+      "effects": [
+        {
+          "id": 1010,
+          "name": "ripple",
+          "file": "effects/ripple/effect.json",
+          "visible": true,
+          "passes": [
+            {
+              "combos": {
+                "BLENDMODE": 1
+              },
+              "constantshadervalues": {
+                "strength": 0.15
+              }
+            }
+          ]
+        },
+        {
+          "id": 1011,
+          "name": "scroll",
+          "file": "effects/scroll/effect.json",
+          "visible": true,
+          "passes": [
+            {
+              "combos": {
+                "BLENDMODE": 2
+              },
+              "constantshadervalues": {
+                "strength": 0.25
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "name": "layer_image_05",
+      "image": "models/layer_05.json",
+      "origin": "920.0 570.0 -10.0",
+      "scale": "1.0 1.0 1.0",
+      "angles": "0.0 0.0 0.0",
+      "size": "1920.0 1080.0",
+      "alpha": 1.0,
+      "visible": true,
+      "color": "1.0 1.0 1.0",
+      "colorBlendMode": 1,
+      "parallaxDepth": "0.25 0.15",
+      "effects": [
+        {
+          "id": 1012,
+          "name": "tint",
+          "file": "effects/tint/effect.json",
+          "visible": true,
+          "passes": [
+            {
+              "combos": {
+                "BLENDMODE": 0
+              },
+              "constantshadervalues": {
+                "strength": 0.35
+              }
+            }
+          ]
+        },
+        {
+          "id": 1013,
+          "name": "opacity",
+          "file": "effects/opacity/effect.json",
+          "visible": true,
+          "passes": [
+            {
+              "combos": {
+                "BLENDMODE": 1
+              },
+              "constantshadervalues": {
+                "strength": 0.45
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "name": "layer_image_06",
+      "image": "models/layer_06.json",
+      "origin": "960.0 510.0 -12.0",
+      "scale": "1.0 1.0 1.0",
+      "angles": "0.0 0.0 0.0",
+      "size": "1920.0 1080.0",
+      "alpha": 1.0,
+      "visible": true,
+      "color": "1.0 1.0 1.0",
+      "colorBlendMode": 2,
+      "parallaxDepth": "0.30 0.18",
+      "effects": [
+        {
+          "id": 1014,
+          "name": "pulse",
+          "file": "effects/pulse/effect.json",
+          "visible": true,
+          "passes": [
+            {
+              "combos": {
+                "BLENDMODE": 2
+              },
+              "constantshadervalues": {
+                "strength": 0.55
+              }
+            }
+          ]
+        },
+        {
+          "id": 1015,
+          "name": "fire",
+          "file": "effects/fire/effect.json",
+          "visible": true,
+          "passes": [
+            {
+              "combos": {
+                "BLENDMODE": 0
+              },
+              "constantshadervalues": {
+                "strength": 0.15
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "name": "layer_image_07",
+      "image": "models/layer_07.json",
+      "origin": "1000.0 540.0 -14.0",
+      "scale": "1.0 1.0 1.0",
+      "angles": "0.0 0.0 0.0",
+      "size": "1920.0 1080.0",
+      "alpha": 1.0,
+      "visible": true,
+      "color": "1.0 1.0 1.0",
+      "colorBlendMode": 3,
+      "parallaxDepth": "0.35 0.21",
+      "effects": [
+        {
+          "id": 1016,
+          "name": "smoke",
+          "file": "effects/smoke/effect.json",
+          "visible": true,
+          "passes": [
+            {
+              "combos": {
+                "BLENDMODE": 1
+              },
+              "constantshadervalues": {
+                "strength": 0.25
+              }
+            }
+          ]
+        },
+        {
+          "id": 1017,
+          "name": "rain",
+          "file": "effects/rain/effect.json",
+          "visible": true,
+          "passes": [
+            {
+              "combos": {
+                "BLENDMODE": 2
+              },
+              "constantshadervalues": {
+                "strength": 0.35
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "name": "layer_image_08",
+      "image": "models/layer_08.json",
+      "origin": "1040.0 570.0 -16.0",
+      "scale": "1.0 1.0 1.0",
+      "angles": "0.0 0.0 0.0",
+      "size": "1920.0 1080.0",
+      "alpha": {
+        "value": 0.95,
+        "script": "export function update(value) { return 0.8 + 0.2 * Math.sin(engine.runtime); }"
+      },
+      "visible": true,
+      "color": "1.0 1.0 1.0",
+      "colorBlendMode": 0,
+      "parallaxDepth": "0.40 0.24",
+      "effects": [
+        {
+          "id": 1018,
+          "name": "sparkles",
+          "file": "effects/sparkles/effect.json",
+          "visible": true,
+          "passes": [
+            {
+              "combos": {
+                "BLENDMODE": 0
+              },
+              "constantshadervalues": {
+                "strength": 0.45
+              }
+            }
+          ]
+        },
+        {
+          "id": 1019,
+          "name": "blur",
+          "file": "effects/blur/effect.json",
+          "visible": true,
+          "passes": [
+            {
+              "combos": {
+                "BLENDMODE": 1
+              },
+              "constantshadervalues": {
+                "strength": 0.55
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "name": "layer_image_09",
+      "image": "models/layer_09.json",
+      "origin": "1080.0 510.0 -18.0",
+      "scale": "1.0 1.0 1.0",
+      "angles": "0.0 0.0 0.0",
+      "size": "1920.0 1080.0",
+      "alpha": 1.0,
+      "visible": true,
+      "color": "1.0 1.0 1.0",
+      "colorBlendMode": 1,
+      "parallaxDepth": "0.45 0.27",
+      "effects": [
+        {
+          "id": 1020,
+          "name": "bloom",
+          "file": "effects/bloom/effect.json",
+          "visible": true,
+          "passes": [
+            {
+              "combos": {
+                "BLENDMODE": 2
+              },
+              "constantshadervalues": {
+                "strength": 0.15
+              }
+            }
+          ]
+        },
+        {
+          "id": 1021,
+          "name": "sharpen",
+          "file": "effects/sharpen/effect.json",
+          "visible": true,
+          "passes": [
+            {
+              "combos": {
+                "BLENDMODE": 0
+              },
+              "constantshadervalues": {
+                "strength": 0.25
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "name": "layer_image_10",
+      "image": "models/layer_10.json",
+      "origin": "1120.0 540.0 -20.0",
+      "scale": "1.0 1.0 1.0",
+      "angles": "0.0 0.0 0.0",
+      "size": "1920.0 1080.0",
+      "alpha": 1.0,
+      "visible": true,
+      "color": "1.0 1.0 1.0",
+      "colorBlendMode": 2,
+      "parallaxDepth": "0.50 0.30",
+      "effects": [
+        {
+          "id": 1022,
+          "name": "edgeglow",
+          "file": "effects/edgeglow/effect.json",
+          "visible": true,
+          "passes": [
+            {
+              "combos": {
+                "BLENDMODE": 1
+              },
+              "constantshadervalues": {
+                "strength": 0.35
+              }
+            }
+          ]
+        },
+        {
+          "id": 1023,
+          "name": "heatwave",
+          "file": "effects/heatwave/effect.json",
+          "visible": true,
+          "passes": [
+            {
+              "combos": {
+                "BLENDMODE": 2
+              },
+              "constantshadervalues": {
+                "strength": 0.45
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "name": "layer_image_11",
+      "image": "models/layer_11.json",
+      "origin": "1160.0 570.0 -22.0",
+      "scale": "1.0 1.0 1.0",
+      "angles": "0.0 0.0 0.0",
+      "size": "1920.0 1080.0",
+      "alpha": 1.0,
+      "visible": true,
+      "color": "1.0 1.0 1.0",
+      "colorBlendMode": 3,
+      "parallaxDepth": "0.55 0.33",
+      "effects": [
+        {
+          "id": 1024,
+          "name": "glitch",
+          "file": "effects/glitch/effect.json",
+          "visible": true,
+          "passes": [
+            {
+              "combos": {
+                "BLENDMODE": 0
+              },
+              "constantshadervalues": {
+                "strength": 0.55
+              }
+            }
+          ]
+        },
+        {
+          "id": 1025,
+          "name": "caustics",
+          "file": "effects/caustics/effect.json",
+          "visible": true,
+          "passes": [
+            {
+              "combos": {
+                "BLENDMODE": 1
+              },
+              "constantshadervalues": {
+                "strength": 0.15
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "name": "layer_image_12",
+      "image": "models/layer_12.json",
+      "origin": "1200.0 510.0 -24.0",
+      "scale": "1.0 1.0 1.0",
+      "angles": "0.0 0.0 0.0",
+      "size": "1920.0 1080.0",
+      "alpha": {
+        "value": 0.95,
+        "script": "export function update(value) { return 0.8 + 0.2 * Math.sin(engine.runtime); }"
+      },
+      "visible": true,
+      "color": "1.0 1.0 1.0",
+      "colorBlendMode": 0,
+      "parallaxDepth": "0.60 0.36",
+      "effects": [
+        {
+          "id": 1026,
+          "name": "twirl",
+          "file": "effects/twirl/effect.json",
+          "visible": true,
+          "passes": [
+            {
+              "combos": {
+                "BLENDMODE": 2
+              },
+              "constantshadervalues": {
+                "strength": 0.25
+              }
+            }
+          ]
+        },
+        {
+          "id": 1027,
+          "name": "perspective",
+          "file": "effects/perspective/effect.json",
+          "visible": true,
+          "passes": [
+            {
+              "combos": {
+                "BLENDMODE": 0
+              },
+              "constantshadervalues": {
+                "strength": 0.35
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "name": "particles_00",
+      "particle": "particles/sys_00.json",
+      "origin": "461.0 376.0 10.0",
+      "scale": "1.0 1.0 1.0",
+      "angles": "0.0 0.0 0.0",
+      "visible": true,
+      "instanceoverride": {
+        "rate": 0.5,
+        "speed": 1.0,
+        "count": 1.0
+      }
+    },
+    {
+      "id": 15,
+      "name": "particles_01",
+      "particle": "particles/sys_01.json",
+      "origin": "1585.0 332.0 11.0",
+      "scale": "1.0 1.0 1.0",
+      "angles": "0.0 0.0 0.0",
+      "visible": true,
+      "instanceoverride": {
+        "rate": 0.65,
+        "speed": 1.0,
+        "count": 1.0
+      }
+    },
+    {
+      "id": 16,
+      "name": "particles_02",
+      "particle": "particles/sys_02.json",
+      "origin": "1813.0 709.0 12.0",
+      "scale": "1.0 1.0 1.0",
+      "angles": "0.0 0.0 0.0",
+      "visible": true,
+      "instanceoverride": {
+        "rate": 0.8,
+        "speed": 1.0,
+        "count": 1.0
+      }
+    },
+    {
+      "id": 17,
+      "name": "particles_03",
+      "particle": "particles/sys_03.json",
+      "origin": "365.0 258.0 13.0",
+      "scale": "1.0 1.0 1.0",
+      "angles": "0.0 0.0 0.0",
+      "visible": true,
+      "instanceoverride": {
+        "rate": 0.95,
+        "speed": 1.0,
+        "count": 1.0
+      }
+    },
+    {
+      "id": 18,
+      "name": "particles_04",
+      "particle": "particles/sys_04.json",
+      "origin": "733.0 455.0 14.0",
+      "scale": "1.0 1.0 1.0",
+      "angles": "0.0 0.0 0.0",
+      "visible": true,
+      "instanceoverride": {
+        "rate": 1.1,
+        "speed": 1.0,
+        "count": 1.0
+      }
+    },
+    {
+      "id": 19,
+      "name": "particles_05",
+      "particle": "particles/sys_05.json",
+      "origin": "572.0 92.0 15.0",
+      "scale": "1.0 1.0 1.0",
+      "angles": "0.0 0.0 0.0",
+      "visible": true,
+      "instanceoverride": {
+        "rate": 1.25,
+        "speed": 1.0,
+        "count": 1.0
+      }
+    },
+    {
+      "id": 20,
+      "name": "particles_06",
+      "particle": "particles/sys_06.json",
+      "origin": "240.0 747.0 16.0",
+      "scale": "1.0 1.0 1.0",
+      "angles": "0.0 0.0 0.0",
+      "visible": true,
+      "instanceoverride": {
+        "rate": 1.4,
+        "speed": 1.0,
+        "count": 1.0
+      }
+    },
+    {
+      "id": 21,
+      "name": "particles_07",
+      "particle": "particles/sys_07.json",
+      "origin": "1118.0 956.0 17.0",
+      "scale": "1.0 1.0 1.0",
+      "angles": "0.0 0.0 0.0",
+      "visible": true,
+      "instanceoverride": {
+        "rate": 1.55,
+        "speed": 1.0,
+        "count": 1.0
+      }
+    },
+    {
+      "id": 22,
+      "name": "particles_08",
+      "particle": "particles/sys_08.json",
+      "origin": "242.0 528.0 18.0",
+      "scale": "1.0 1.0 1.0",
+      "angles": "0.0 0.0 0.0",
+      "visible": true,
+      "instanceoverride": {
+        "rate": 1.7,
+        "speed": 1.0,
+        "count": 1.0
+      }
+    },
+    {
+      "id": 23,
+      "name": "particles_09",
+      "particle": "particles/sys_09.json",
+      "origin": "952.0 500.0 19.0",
+      "scale": "1.0 1.0 1.0",
+      "angles": "0.0 0.0 0.0",
+      "visible": true,
+      "instanceoverride": {
+        "rate": 1.85,
+        "speed": 1.0,
+        "count": 1.0
+      }
+    },
+    {
+      "id": 24,
+      "name": "particles_10",
+      "particle": "particles/sys_10.json",
+      "origin": "866.0 162.0 20.0",
+      "scale": "1.0 1.0 1.0",
+      "angles": "0.0 0.0 0.0",
+      "visible": true,
+      "instanceoverride": {
+        "rate": 2.0,
+        "speed": 1.0,
+        "count": 1.0
+      }
+    },
+    {
+      "id": 25,
+      "name": "light_0",
+      "light": "point",
+      "origin": "300.0 200.0 250.0",
+      "color": "0.80 0.75 0.95",
+      "radius": 650.0,
+      "intensity": 1.2,
+      "castshadow": true,
+      "visible": true,
+    },
+    {
+      "id": 26,
+      "name": "light_1",
+      "light": "spot",
+      "origin": "720.0 550.0 250.0",
+      "color": "0.85 0.79 0.87",
+      "radius": 650.0,
+      "intensity": 1.3499999999999999,
+      "castshadow": true,
+      "visible": true,
+    },
+    {
+      "id": 27,
+      "name": "light_2",
+      "light": "point",
+      "origin": "1140.0 200.0 250.0",
+      "color": "0.90 0.83 0.79",
+      "radius": 650.0,
+      "intensity": 1.5,
+      "castshadow": true,
+      "visible": true,
+    },
+    {
+      "id": 28,
+      "name": "light_3",
+      "light": "spot",
+      "origin": "1560.0 550.0 250.0",
+      "color": "0.95 0.87 0.71",
+      "radius": 650.0,
+      "intensity": 1.65,
+      "castshadow": true,
+      "visible": true,
+    },
+    {
+      "id": 29,
+      "name": "clock_text",
+      "text": {
+        "value": "12:00",
+        "script": "export function update(value) { return new Intl.DateTimeFormat('en-US', {hour:'2-digit',minute:'2-digit'}).format(new Date()); }"
+      },
+      "font": "systemfont_sans",
+      "pointsize": 48,
+      "origin": "960.0 820.0 20.0",
+      "visible": true,
+    },
+    {
+      "id": 30,
+      "name": "now_playing_text",
+      "text": {
+        "value": "Track",
+        "script": "export function update(value) { return engine.mediaTitle || value; }"
+      },
+      "font": "systemfont_sans",
+      "pointsize": 24,
+      "origin": "960.0 880.0 20.0",
+      "visible": true,
+    },
+    {
+      "id": 31,
+      "name": "ambient_sound_0",
+      "sound": [
+        "sounds/loop_0.wav"
+      ],
+      "playbackmode": "loop",
+      "volume": 0.45,
+      "mintime": 0.0,
+      "maxtime": 5.0,
+      "startsilent": false,
+      "visible": true,
+    },
+    {
+      "id": 32,
+      "name": "ambient_sound_1",
+      "sound": [
+        "sounds/loop_1.wav"
+      ],
+      "playbackmode": "loop",
+      "volume": 0.45,
+      "mintime": 0.0,
+      "maxtime": 5.0,
+      "startsilent": false,
+      "visible": true,
+    }
+  ],
+}

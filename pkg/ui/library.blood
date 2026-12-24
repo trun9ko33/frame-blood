@@ -1,0 +1,535 @@
+/// Native library catalog model supporting 500+ wallpapers with O(1) card selection toggling,
+/// zero-rebuild selection updates, fast filtering/search (incl. Steam Workshop ID/URL `#93`),
+/// tag/type/source filters, sorting, and Hide/Remove/Delete state (`#77`).
+namespace ui
+
+/// Wallpaper category matching `project.json` and `library_500.json`.
+@derive(Eq, Copy)
+pub enum ItemType {
+    Scene
+    Video
+    Web
+    Live2d
+    Application
+    Music
+    Image
+    Other
+}
+
+pub fn ItemType.from_str(s: str) -> ItemType {
+    match s {
+        "scene" => .Scene
+        "Scene" => .Scene
+        "video" => .Video
+        "Video" => .Video
+        "web" => .Web
+        "Web" => .Web
+        "live2d" => .Live2d
+        "Live2D" => .Live2d
+        "application" => .Application
+        "Application" => .Application
+        "music" => .Music
+        "Music" => .Music
+        "image" => .Image
+        "Image" => .Image
+        _ => .Other
+    }
+}
+
+/// Wallpaper origin source.
+@derive(Eq, Copy)
+pub enum ItemSource {
+    Workshop
+    WePreset
+    MyProject
+    Custom
+    FreeCatalog
+    External
+}
+
+pub fn ItemSource.from_str(s: str) -> ItemSource {
+    match s {
+        "Workshop" => .Workshop
+        "WE Preset" => .WePreset
+        "My Project" => .MyProject
+        "Custom" => .Custom
+        "Free Catalog" => .FreeCatalog
+        _ => .External
+    }
+}
+
+/// Item visibility lifecycle supporting Hide / Remove / Delete (`#77`).
+@derive(Eq, Copy)
+pub enum VisibilityState {
+    Visible
+    Hidden
+    Removed
+    Deleted
+}
+
+/// Library sort mode.
+@derive(Eq, Copy)
+pub enum SortOrder {
+    TitleAsc
+    TitleDesc
+    UpdatedDesc
+    SizeDesc
+    FavoritesFirst
+}
+
+/// Single wallpaper metadata entry stored in the flat library array.
+pub struct LibraryItem {
+    pub id: str = ""
+    pub id_hash: u64 = 0
+    pub title: str = ""
+    pub title_lower: str = ""
+    pub item_type: ItemType = .Scene
+    pub source: ItemSource = .Workshop
+    pub tags: Vec<str>
+    pub favorite: bool = false
+    pub size_bytes: u64 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub thumb_key: str = ""
+    pub thumb_w: u32 = 0
+    pub thumb_h: u32 = 0
+    pub updated_unix: u64 = 0
+    pub visibility: VisibilityState = .Visible
+    pub selected: bool = false
+}
+
+/// Active query parameters for filtering and sorting the library grid.
+pub struct LibraryFilter {
+    pub search: str = ""
+    pub type_filter: Option<ItemType> = .None
+    pub source_filter: Option<ItemSource> = .None
+    pub tag_filter: str = ""
+    pub favorites_only: bool = false
+    pub include_hidden: bool = false
+    pub sort: SortOrder = .UpdatedDesc
+}
+
+pub fn LibraryFilter.default() -> LibraryFilter {
+    LibraryFilter {
+        search: "",
+        type_filter: .None,
+        source_filter: .None,
+        tag_filter: "",
+        favorites_only: false,
+        include_hidden: false,
+        sort: .UpdatedDesc,
+    }
+}
+
+/// ASCII lowercasing helper (preserves UTF-8 non-ASCII bytes verbatim).
+pub fn to_ascii_lower(s: str) -> str {
+    let bytes: [u8] = s
+    let n = bytes.len()
+    let has_upper = for i in 0u64..n {
+        if bytes[i] >= 65u8 && bytes[i] <= 90u8 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_upper {
+        return s.clone()
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0u64..n {
+        let b = bytes[i]
+        out.push(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+    }
+    std.text.from_utf8(out) catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Zero-alloc case-insensitive ASCII substring search inside `[u8]`.
+priv fn contains_ascii_ci(haystack: str, needle_lower: str) -> bool {
+    let h: [u8] = haystack
+    let p: [u8] = needle_lower
+    let hn = h.len()
+    let pn = p.len()
+    if pn == 0u64 { return true }
+    if pn > hn { return false }
+    let limit = hn - pn + 1u64
+    for i in 0u64..limit {
+        let ok = for j in 0u64..pn {
+            let hb = h[i + j]
+            let hl = if hb >= 65u8 && hb <= 90u8 { hb + 32u8 } else { hb }
+            if hl != p[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn scan_digits_slice(s: str, start: u64) -> Option<str> {
+    let bytes: [u8] = s
+    let n = bytes.len()
+    let end = start
+    while end < n && is_ascii_digit(bytes[end]) {
+        end += 1u64
+    }
+    let dlen = end - start
+    if dlen >= 6u64 && dlen <= 15u64 {
+        let sub: view str = s[start..end]
+        return .Some(sub.to_owned())
+    }
+    .None
+}
+
+priv fn find_ascii_ci(haystack: str, needle_lower: str) -> Option<u64> {
+    let h: [u8] = haystack
+    let p: [u8] = needle_lower
+    let hn = h.len()
+    let pn = p.len()
+    if pn == 0u64 || pn > hn { return .None }
+    let limit = hn - pn + 1u64
+    for i in 0u64..limit {
+        let ok = for j in 0u64..pn {
+            let hb = h[i + j]
+            let hl = if hb >= 65u8 && hb <= 90u8 { hb + 32u8 } else { hb }
+            if hl != p[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok { return .Some(i) }
+    }
+    .None
+}
+
+/// Extracts a 6..15-digit Steam Workshop ID from a raw ID, `sharedfiles/filedetails/?id=...`,
+/// or `steam://url/CommunityFilePage/...` string (`#93`).
+pub fn extract_workshop_id(search: str) -> Option<str> {
+    let trimmed = search.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let tb: [u8] = trimmed
+    let tn = tb.len()
+    if tn >= 6u64 && tn <= 15u64 {
+        let all_digits = for i in 0u64..tn {
+            if !is_ascii_digit(tb[i]) {
+                break false
+            }
+        } else {
+            true
+        }
+        if all_digits {
+            return .Some(trimmed)
+        }
+    }
+    if find_ascii_ci(trimmed, "id=") is .Some(pos) {
+        if scan_digits_slice(trimmed, pos + 3u64) is .Some(id) {
+            return .Some(id)
+        }
+    }
+    if find_ascii_ci(trimmed, "communityfilepage/") is .Some(pos) {
+        if scan_digits_slice(trimmed, pos + 18u64) is .Some(id) {
+            return .Some(id)
+        }
+    }
+    .None
+}
+
+/// Indexed library state separating `grid_version` (filter/sort rebuilds) from
+/// `selection_version` (O(1) card selection toggles).
+pub struct LibraryModel {
+    pub items: Vec<LibraryItem>
+    pub visible_indices: Vec<u64>
+    pub selected_index: Option<u64> = .None
+    pub selected_count: u64 = 0
+    pub grid_version: u64 = 1
+    pub selection_version: u64 = 0
+}
+
+pub fn LibraryModel.new(cap: u64) -> LibraryModel {
+    LibraryModel {
+        items: Vec.with_capacity<LibraryItem>(cap),
+        visible_indices: Vec.with_capacity<u64>(cap),
+        selected_index: .None,
+        selected_count: 0u64,
+        grid_version: 1u64,
+        selection_version: 0u64,
+    }
+}
+
+pub fn LibraryModel.push_item(mut lib: LibraryModel, move item: LibraryItem) -> u64 {
+    let idx = lib.items.len()
+    lib.items.push(move item)
+    lib.visible_indices.push(idx)
+    idx
+}
+
+/// O(1) single-card selection toggle — updates only the previous and target item flags.
+/// NEVER rebuilds `visible_indices` or increments `grid_version` (zero heap allocations).
+pub fn LibraryModel.select_item_o1(mut lib: LibraryModel, item_idx: u64) -> bool {
+    if item_idx >= lib.items.len() {
+        return false
+    }
+    if lib.selected_index is .Some(prev) {
+        if prev == item_idx && lib.selected_count == 1u64 {
+            return true
+        }
+        if prev < lib.items.len() {
+            lib.items[prev].selected = false
+        }
+    }
+    lib.items[item_idx].selected = true
+    lib.selected_index = .Some(item_idx)
+    lib.selected_count = 1u64
+    lib.selection_version += 1u64
+    true
+}
+
+/// O(1) multi-select toggle for one item without touching the grid layout.
+pub fn LibraryModel.toggle_select_o1(mut lib: LibraryModel, item_idx: u64) -> bool {
+    if item_idx >= lib.items.len() {
+        return false
+    }
+    let next = !lib.items[item_idx].selected
+    lib.items[item_idx].selected = next
+    if next {
+        lib.selected_count += 1u64
+        lib.selected_index = .Some(item_idx)
+    } else if lib.selected_count > 0u64 {
+        lib.selected_count -= 1u64
+        if lib.selected_index == .Some(item_idx) {
+            lib.selected_index = .None
+        }
+    }
+    lib.selection_version += 1u64
+    next
+}
+
+pub fn LibraryModel.hide_item(mut lib: LibraryModel, item_idx: u64) -> bool {
+    if item_idx >= lib.items.len() { return false }
+    lib.items[item_idx].visibility = .Hidden
+    lib.grid_version += 1u64
+    true
+}
+
+pub fn LibraryModel.unhide_item(mut lib: LibraryModel, item_idx: u64) -> bool {
+    if item_idx >= lib.items.len() { return false }
+    lib.items[item_idx].visibility = .Visible
+    lib.grid_version += 1u64
+    true
+}
+
+pub fn LibraryModel.remove_item(mut lib: LibraryModel, item_idx: u64) -> bool {
+    if item_idx >= lib.items.len() { return false }
+    lib.items[item_idx].visibility = .Removed
+    lib.items[item_idx].selected = false
+    lib.grid_version += 1u64
+    true
+}
+
+pub fn LibraryModel.delete_item(mut lib: LibraryModel, item_idx: u64) -> bool {
+    if item_idx >= lib.items.len() { return false }
+    lib.items[item_idx].visibility = .Deleted
+    lib.items[item_idx].selected = false
+    lib.grid_version += 1u64
+    true
+}
+
+priv fn item_has_tag_ci(item: LibraryItem, tag_lower: str) -> bool {
+    for i in 0u64..item.tags.len() {
+        let tb: [u8] = item.tags[i]
+        let pb: [u8] = tag_lower
+        if tb.len() == pb.len() && contains_ascii_ci(item.tags[i], tag_lower) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn compare_str_asc(a: str, b: str) -> i32 {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let an = ab.len()
+    let bn = bb.len()
+    let n = if an < bn { an } else { bn }
+    for i in 0u64..n {
+        if ab[i] < bb[i] { return -1 }
+        if ab[i] > bb[i] { return 1 }
+    }
+    if an < bn { -1 } else if an > bn { 1 } else { 0 }
+}
+
+priv fn item_before(a: LibraryItem, b: LibraryItem, order: SortOrder) -> bool {
+    match order {
+        .TitleAsc => compare_str_asc(a.title_lower, b.title_lower) < 0
+        .TitleDesc => compare_str_asc(a.title_lower, b.title_lower) > 0
+        .UpdatedDesc => a.updated_unix > b.updated_unix
+        .SizeDesc => a.size_bytes > b.size_bytes
+        .FavoritesFirst => {
+            if a.favorite != b.favorite {
+                a.favorite
+            } else {
+                a.updated_unix > b.updated_unix
+            }
+        }
+    }
+}
+
+/// Filters and sorts `lib.visible_indices` in place without cloning `LibraryItem` structs.
+pub fn LibraryModel.apply_filter(mut lib: LibraryModel, filter: LibraryFilter) {
+    lib.visible_indices.clear()
+    let q_lower = to_ascii_lower(filter.search.trim())
+    let ws_id = extract_workshop_id(filter.search)
+    let tag_lower = to_ascii_lower(filter.tag_filter.trim())
+
+    for i in 0u64..lib.items.len() {
+        let vis = lib.items[i].visibility
+        if vis == .Removed || vis == .Deleted {
+            continue
+        }
+        if vis == .Hidden && !filter.include_hidden {
+            continue
+        }
+        if filter.favorites_only && !lib.items[i].favorite {
+            continue
+        }
+        if filter.type_filter is .Some(tf) {
+            if lib.items[i].item_type != tf {
+                continue
+            }
+        }
+        if filter.source_filter is .Some(sf) {
+            if lib.items[i].source != sf {
+                continue
+            }
+        }
+        if !tag_lower.is_empty() && !item_has_tag_ci(lib.items[i], tag_lower) {
+            continue
+        }
+        if !q_lower.is_empty() {
+            let match_ws = match ws_id {
+                .Some(id) => lib.items[i].id == id
+                .None => false
+            }
+            let match_text = match_ws
+                || contains_ascii_ci(lib.items[i].title_lower, q_lower)
+                || contains_ascii_ci(lib.items[i].id, q_lower)
+                || item_has_tag_ci(lib.items[i], q_lower)
+            if !match_text {
+                continue
+            }
+        }
+        lib.visible_indices.push(i)
+    }
+
+    // Insertion/shell sort over indices (fast & zero-alloc for 500..10k items).
+    let n = lib.visible_indices.len()
+    let gap = n / 2u64
+    while gap > 0u64 {
+        for i in gap..n {
+            let idx_val = lib.visible_indices[i]
+            let j = i
+            while j >= gap && item_before(lib.items[idx_val], lib.items[lib.visible_indices[j - gap]], filter.sort) {
+                lib.visible_indices[j] = lib.visible_indices[j - gap]
+                j -= gap
+            }
+            lib.visible_indices[j] = idx_val
+        }
+        gap /= 2u64
+    }
+    lib.grid_version += 1u64
+}
+
+/// Releases all library items and index storage (Close-to-Tray teardown).
+pub fn LibraryModel.clear(mut lib: LibraryModel) {
+    lib.items.clear()
+    lib.visible_indices.clear()
+    lib.selected_index = .None
+    lib.selected_count = 0u64
+    lib.grid_version += 1u64
+}
+
+/// Streams a `library_500.json` document into `LibraryModel` using zero-DOM `std.json.Cursor`.
+pub fn parse_library_json(bytes: [u8]) -> LibraryModel fails { std.json.Bad } {
+    let root = std.json.Cursor.new(bytes)
+    let lib = LibraryModel.new(512u64)
+    let .Some(items_cur) = root.get_field("items")? else {
+        return lib
+    }
+    while (items_cur.next_elem()?) is .Some(elem) {
+        let id: str = ""
+        let title: str = ""
+        let item_type: ItemType = .Scene
+        let source: ItemSource = .Workshop
+        let tags: Vec<str> = []
+        let favorite: bool = false
+        let size_bytes: u64 = 0u64
+        let width: u32 = 0u32
+        let height: u32 = 0u32
+        let thumb_key: str = ""
+        let thumb_w: u32 = 0u32
+        let thumb_h: u32 = 0u32
+        let updated_unix: u64 = 0u64
+
+        while (elem.next_field()?) is .Some(f) {
+            if f.key_eq("id") {
+                id = f.value.as_str()?
+            } else if f.key_eq("title") {
+                title = f.value.as_str()?
+            } else if f.key_eq("type") {
+                item_type = ItemType.from_str(f.value.as_str()?)
+            } else if f.key_eq("source") {
+                source = ItemSource.from_str(f.value.as_str()?)
+            } else if f.key_eq("tags") {
+                while (f.value.next_elem()?) is .Some(te) {
+                    tags.push(te.as_str()?)
+                }
+            } else if f.key_eq("favorite") {
+                favorite = f.value.as_bool()?
+            } else if f.key_eq("size_bytes") {
+                size_bytes = f.value.as_u64()?
+            } else if f.key_eq("width") {
+                width = f.value.as_u64()?.to_u32()
+            } else if f.key_eq("height") {
+                height = f.value.as_u64()?.to_u32()
+            } else if f.key_eq("thumb_key") {
+                thumb_key = f.value.as_str()?
+            } else if f.key_eq("thumb_w") {
+                thumb_w = f.value.as_u64()?.to_u32()
+            } else if f.key_eq("thumb_h") {
+                thumb_h = f.value.as_u64()?.to_u32()
+            } else if f.key_eq("updated_unix") {
+                updated_unix = f.value.as_u64()?
+            }
+        }
+        let id_hash = core.fnv1a_64_str(id)
+        let title_lower = to_ascii_lower(title)
+        let _ = lib.push_item(LibraryItem {
+            id,
+            id_hash,
+            title,
+            title_lower,
+            item_type,
+            source,
+            tags,
+            favorite,
+            size_bytes,
+            width,
+            height,
+            thumb_key,
+            thumb_w,
+            thumb_h,
+            updated_unix,
+            visibility: .Visible,
+            selected: false,
+        })
+    }
+    lib
+}

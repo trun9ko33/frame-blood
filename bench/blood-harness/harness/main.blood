@@ -1,0 +1,904 @@
+/// Standalone 12-benchmark (+ shader-cold/cache + ablation) Blood harness.
+/// Calls REAL `frame-blood/pkg/*` code on the EXACT SAME `bench/fixtures/data/` bytes as `rust-harness`.
+namespace harness
+
+priv const DEFAULT_FIXTURES: str = "/home/antigravity/frame-blood/bench/fixtures/data"
+
+priv const SHADER_NAMES: [str; 27] = [
+    "genericimage4", "generic4", "puppettexturechannels", "waterwaves", "godrays",
+    "blur_precise_gaussian", "bloom_downsample", "bloom_combine", "ssao_halfres",
+    "shadow_depth", "foliagesway", "clouds", "shake", "filmgrain",
+    "chromaticaberration", "vignette", "colorgrading", "ripple", "scroll",
+    "tint", "opacity", "pulse", "fire", "smoke",
+    "rain", "sparkles", "particle_sprite",
+]
+
+priv const TEX_NAMES: [str; 10] = [
+    "dxt1_256.tex",
+    "dxt3_256.tex",
+    "dxt5_lz4_texb3_256.tex",
+    "dxt5_lz4_texb4_256.tex",
+    "rg88_256.tex",
+    "rgba8888_256.tex",
+    "rgba8888_1024.tex",
+    "rgba8888_lz4_2048.tex",
+    "spritesheet_16f_1024.tex",
+    "spritesheet_16f_2048.tex",
+]
+
+priv fn parse_u64_str(s: str, fallback: u64) -> u64 {
+    let bs: [u8] = s
+    if bs.is_empty() { return fallback }
+    let acc: u64 = 0u64
+    for i in 0u64..bs.len() {
+        let b = bs[i]
+        if b < 48u8 || b > 57u8 { return fallback }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+    }
+    acc
+}
+
+priv fn percentile(sorted: [u64], pct: u64) -> u64 {
+    let n = sorted.len()
+    if n == 0u64 { return 0u64 }
+    sorted[((n - 1u64) * pct) / 100u64]
+}
+
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    let line = s.clone()
+    line.push("\n")
+    let b: [u8] = line
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(b) catch { std.sys.IoError { .. } => false }
+}
+
+priv fn fmt_f64_3(v: f64) -> str {
+    let scaled = (v * 1000.0).to_i64()
+    let neg = scaled < 0i64
+    let abs_v = if neg { (0i64 - scaled).to_u64() } else { scaled.to_u64() }
+    let whole = abs_v / 1000u64
+    let frac = abs_v % 1000u64
+    let fs = if frac < 10u64 { "00$frac" } else if frac < 100u64 { "0$frac" } else { "$frac" }
+    if neg { "-$whole.$fs" } else { "$whole.$fs" }
+}
+
+priv fn rec_to_json(name: str, iters: u64, warmup: u64, bytes_per_op: u64, r: BenchRec, note: str) -> str {
+    let s = r.samples.view_of()
+    let p50 = percentile(s, 50u64)
+    let p95 = percentile(s, 95u64)
+    let p99 = percentile(s, 99u64)
+    let min_v = if s.is_empty() { 0u64 } else { s[0u64] }
+    let max_v = if s.is_empty() { 0u64 } else { s[s.len() - 1u64] }
+    let rss = match std.perf.peak_rss_bytes() { .Some(v) => v, .None => 0u64 }
+    let mb_s: f64 = if bytes_per_op > 0u64 && p50 > 0u64 {
+        (bytes_per_op.to_f64() / 1048576.0) / (p50.to_f64() * 1e-9)
+    } else { 0.0 }
+    let di = if iters == 0u64 { 1.0 } else { iters.to_f64() }
+    let apo = r.ta.to_f64() / di
+    let abpo = r.tb.to_f64() / di
+    let cpo = r.tc.to_f64() / di
+    "{\"bench\":\"$name\",\"iters\":$iters,\"warmup\":$warmup,\"bytes_per_op\":$bytes_per_op,\"p50_ns\":$p50,\"p95_ns\":$p95,\"p99_ns\":$p99,\"min_ns\":$min_v,\"max_ns\":$max_v,\"total_ns\":${r.total_ns},\"mb_per_s\":${fmt_f64_3(mb_s)},\"allocs_per_op\":${fmt_f64_3(apo)},\"alloc_bytes_per_op\":${fmt_f64_3(abpo)},\"copies_per_op\":${fmt_f64_3(cpo)},\"total_allocs\":${r.ta},\"total_alloc_bytes\":${r.tb},\"total_buffer_copies\":${r.tc},\"peak_rss_bytes\":$rss,\"checksum\":${r.last_ck},\"note\":\"$note\"}"
+}
+
+// --- 1. pkg ---
+priv fn pkg_step(raw: [u8], norm_paths: [Vec<u8>]) -> u64 {
+    let idx = try { pkg.PkgIndex.parse(raw)? } catch { _ => return 0u64 }
+    let sum: u64 = 0u64
+    for p in 0u64..norm_paths.len() {
+        match idx.find_entry_bytes(raw, norm_paths[p].view_of()) {
+            .Some(e) => {
+                let sl = pkg.entry_bytes(raw, e)
+                sum = sum + sl.len()
+                if !sl.is_empty() {
+                    sum = sum + sl[0u64].to_u64() + sl[sl.len() - 1u64].to_u64()
+                }
+            },
+            .None => ()
+        }
+    }
+    sum
+}
+
+priv fn bench_pkg(fx: str, iters: u64, warmup: u64) -> str needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read("$fx/sample.pkg")? } catch { _ => return "{}" }
+    let init = try { pkg.PkgIndex.parse(raw.view_of())? } catch { _ => return "{}" }
+    let norm_paths: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(init.len())
+    for i in 0u64..init.len() {
+        let rp = pkg.entry_raw_path(raw.view_of(), init.entries[i])
+        let np: Vec<u8> = []
+        pkg.normalize_virtual_path_into(rp, mut np)
+        norm_paths.push(move np)
+    }
+    let r = BenchRec.new(iters)
+    for _ in 0u64..warmup { r.last_ck = black_box_u64(pkg_step(raw.view_of(), norm_paths.view_of())) }
+    r.start()
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        r.last_ck = black_box_u64(pkg_step(raw.view_of(), norm_paths.view_of()))
+        r.samples.push(std.perf.now_ns() - t0)
+    }
+    r.stop()
+    rec_to_json("pkg", iters, warmup, raw.len(), r, "pkg.PkgIndex.parse zero-copy + 69-entry FNV1a lookup/sum")
+}
+
+// --- 2. pkg-tex ---
+priv fn tex_step(blobs: [Vec<u8>], mut unp_buf: [u8], mut dst_buf: [u8]) -> u64 {
+    let sum: u64 = 0u64
+    for i in 0u64..blobs.len() {
+        let raw = blobs[i].view_of()
+        let len = try {
+            let tf = pkg.TexFile.parse(raw)?
+            pkg.TexFile.decode_mipmap_rgba_into(tf, raw, 0u32, 0u32, mut unp_buf, mut dst_buf)?.bytes_written
+        } catch { _ => 0u64 }
+        sum = sum + len
+        let k: u64 = 0u64
+        while k < len {
+            sum = sum + dst_buf[k].to_u64()
+            k += 257u64
+        }
+    }
+    sum
+}
+
+priv fn bench_pkg_tex(fx: str, iters: u64, warmup: u64) -> str needs { std.sys.Fs } {
+    let blobs: Vec<Vec<u8>> = []
+    let max_unp: u64 = 1u64
+    let max_dst: u64 = 1u64
+    let total_out: u64 = 0u64
+    for i in 0u64..10u64 {
+        let nm = TEX_NAMES[i]
+        let b = try { std.sys.Fs.read("$fx/tex/$nm")? } catch { _ => return "{}" }
+        let (u_l, d_l) = try {
+            let tf = pkg.TexFile.parse(b.view_of())?
+            match tf.mipmap_meta(0u32, 0u32) {
+                .Some(m) => ((if m.decompressed_bytes > 0u64 { m.decompressed_bytes } else { m.data_len }), m.width.to_u64() * m.height.to_u64() * 4u64),
+                .None => (0u64, 0u64)
+            }
+        } catch { _ => (0u64, 0u64) }
+        if u_l > max_unp { max_unp = u_l }
+        if d_l > max_dst { max_dst = d_l }
+        total_out = total_out + d_l
+        blobs.push(move b)
+    }
+    let unp_buf: Vec<u8> = Vec.filled<u8>(max_unp, 0u8)
+    let dst_buf: Vec<u8> = Vec.filled<u8>(max_dst, 0u8)
+    let r = BenchRec.new(iters)
+    for _ in 0u64..warmup {
+        r.last_ck = black_box_u64(tex_step(blobs.view_of(), mut unp_buf.items.slice_mut(0u64, max_unp), mut dst_buf.items.slice_mut(0u64, max_dst)))
+    }
+    r.start()
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        r.last_ck = black_box_u64(tex_step(blobs.view_of(), mut unp_buf.items.slice_mut(0u64, max_unp), mut dst_buf.items.slice_mut(0u64, max_dst)))
+        r.samples.push(std.perf.now_ns() - t0)
+    }
+    r.stop()
+    rec_to_json("pkg-tex", iters, warmup, total_out, r, "pkg.TexFile.parse + decode_mipmap_rgba_into (SIMD LZ4+DXT1/3/5, reused scratch buffers) across 10 .tex fixtures")
+}
+
+// --- 3. pkg-mdl ---
+priv fn mdl_step(raw: [u8]) -> u64 {
+    let mdl = try { pkg.MdlFile.parse(raw)? } catch { _ => return 0u64 }
+    let vcnt: u64 = 0u64
+    for i in 0u64..mdl.submeshes.len() {
+        vcnt = vcnt + mdl.submeshes[i].vertex_count.to_u64()
+    }
+    let bcnt: u64 = if mdl.has_skeleton { mdl.skeleton.bones.len() } else { 0u64 }
+    let acnt = mdl.animations.len()
+    let kcnt: u64 = mdl.extra_tracks.len() + mdl.bone_tracks.len()
+    vcnt * 10000u64 + bcnt * 100u64 + acnt * 10u64 + mdl.attachments.len() + kcnt
+}
+
+priv fn bench_pkg_mdl(fx: str, iters: u64, warmup: u64) -> str needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read("$fx/sample.mdl")? } catch { _ => return "{}" }
+    let r = BenchRec.new(iters)
+    for _ in 0u64..warmup { r.last_ck = black_box_u64(mdl_step(raw.view_of())) }
+    r.start()
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        r.last_ck = black_box_u64(mdl_step(raw.view_of()))
+        r.samples.push(std.perf.now_ns() - t0)
+    }
+    r.stop()
+    rec_to_json("pkg-mdl", iters, warmup, raw.len(), r, "pkg.MdlFile.parse zero-copy (21 bones, 4096v, 2 submeshes, 3 att, 2 MDLA0005 clips)")
+}
+
+// --- 4. scene ---
+priv fn scene_step(s_raw: [u8], p_raw: [u8]) -> u64 {
+    try {
+        let doc = scene.SceneDocument.parse(s_raw)?
+        let proj = scene.WallpaperProject.parse(p_raw)?
+        let objs = doc.objects.len()
+        let fx_cnt: u64 = 0u64
+        let scr_cnt: u64 = 0u64
+        for i in 0u64..objs {
+            fx_cnt = fx_cnt + doc.objects[i].effects.len()
+            scr_cnt = scr_cnt + doc.objects[i].script_binding_count().to_u64()
+        }
+        objs * 1000000u64 + fx_cnt * 1000u64 + scr_cnt * 10u64 + proj.general.properties.len()
+    } catch { _ => 0u64 }
+}
+
+priv fn bench_scene(fx: str, iters: u64, warmup: u64) -> str needs { std.sys.Fs } {
+    let s_raw = try { std.sys.Fs.read("$fx/scene/scene.json")? } catch { _ => return "{}" }
+    let p_raw = try { std.sys.Fs.read("$fx/scene/project.json")? } catch { _ => return "{}" }
+    let r = BenchRec.new(iters)
+    for _ in 0u64..warmup { r.last_ck = black_box_u64(scene_step(s_raw.view_of(), p_raw.view_of())) }
+    r.start()
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        r.last_ck = black_box_u64(scene_step(s_raw.view_of(), p_raw.view_of()))
+        r.samples.push(std.perf.now_ns() - t0)
+    }
+    r.stop()
+    rec_to_json("scene", iters, warmup, s_raw.len() + p_raw.len(), r, "scene.SceneDocument.parse + WallpaperProject.parse (single-pass zero-copy JSONC lexer)")
+}
+
+// --- 5. shader ---
+priv fn load_shaders(fx: str) -> (Vec<Vec<u8>>, Vec<Vec<u8>>, str, str) needs { std.sys.Fs } {
+    let vs_list: Vec<Vec<u8>> = []
+    let fs_list: Vec<Vec<u8>> = []
+    for i in 0u64..27u64 {
+        let nm = SHADER_NAMES[i]
+        let vb = try { std.sys.Fs.read("$fx/shaders/$nm.vert")? } catch { _ => [] }
+        let fb = try { std.sys.Fs.read("$fx/shaders/$nm.frag")? } catch { _ => [] }
+        vs_list.push(move vb)
+        fs_list.push(move fb)
+    }
+    let lighting = try { std.sys.Fs.read_text("$fx/shaders/common/lighting.h")? } catch { _ => "" }
+    let blending = try { std.sys.Fs.read_text("$fx/shaders/common/blending.h")? } catch { _ => "" }
+    (vs_list, fs_list, lighting, blending)
+}
+
+priv fn shader_cold_step(vs_list: [Vec<u8>], fs_list: [Vec<u8>], incs: [shader.IncludeEntry], combos: [shader.ComboValue], mut sc: shader.TranspileScratch) -> u64 {
+    let hlsl_bytes: u64 = 0u64
+    let ok: u64 = 0u64
+    for i in 0u64..27u64 {
+        let nm = SHADER_NAMES[i]
+        let v_len = try { shader.transpile_into(vs_list[i].view_of(), .Vertex, nm, "main", incs, combos, false, mut sc)?.hlsl_len } catch { _ => 0u64 }
+        let f_len = try { shader.transpile_into(fs_list[i].view_of(), .Fragment, nm, "main", incs, combos, false, mut sc)?.hlsl_len } catch { _ => 0u64 }
+        hlsl_bytes = hlsl_bytes + v_len + f_len
+        if v_len > 0u64 && f_len > 0u64 { ok += 1u64 }
+    }
+    ok * 1000000u64 + hlsl_bytes
+}
+
+priv fn bench_shader_cold(fx: str, iters: u64, warmup: u64) -> str needs { std.sys.Fs } {
+    let (vs_list, fs_list, lighting, blending) = load_shaders(fx)
+    let incs: Vec<shader.IncludeEntry> = []
+    incs.push(shader.IncludeEntry { path: "common/lighting.h", source: lighting })
+    incs.push(shader.IncludeEntry { path: "common/blending.h", source: blending })
+    let combos: Vec<shader.ComboValue> = []
+    let total_bytes: u64 = 0u64
+    for i in 0u64..27u64 { total_bytes = total_bytes + vs_list[i].len() + fs_list[i].len() }
+    let sc = shader.TranspileScratch.new()
+    let r = BenchRec.new(iters)
+    for _ in 0u64..warmup {
+        r.last_ck = black_box_u64(shader_cold_step(vs_list.view_of(), fs_list.view_of(), incs.view_of(), combos.view_of(), mut sc))
+    }
+    r.start()
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        r.last_ck = black_box_u64(shader_cold_step(vs_list.view_of(), fs_list.view_of(), incs.view_of(), combos.view_of(), mut sc))
+        r.samples.push(std.perf.now_ns() - t0)
+    }
+    r.stop()
+    rec_to_json("shader-cold", iters, warmup, total_bytes, r, "shader.transpile_into direct GLSL->HLSL (zero WGSL IR, reused TranspileScratch) across 27 pairs")
+}
+
+priv fn bench_shader_cache(fx: str, iters: u64, warmup: u64) -> str needs { std.sys.Fs } {
+    let (vs_list, fs_list, lighting, blending) = load_shaders(fx)
+    let incs: Vec<shader.IncludeEntry> = []
+    incs.push(shader.IncludeEntry { path: "common/lighting.h", source: lighting })
+    incs.push(shader.IncludeEntry { path: "common/blending.h", source: blending })
+    let combos: Vec<shader.ComboValue> = []
+    let total_bytes: u64 = 0u64
+    let mcache = shader.ShaderMemCache.new()
+    let keys_v: Vec<core.Hash128> = []
+    let keys_f: Vec<core.Hash128> = []
+    let ser = core.ScratchBuf.with_capacity(16384u64)
+    for i in 0u64..27u64 {
+        total_bytes = total_bytes + vs_list[i].len() + fs_list[i].len()
+        let nm = SHADER_NAMES[i]
+        let kv = shader.compute_cache_key(.Vertex, vs_list[i].view_of(), incs.view_of(), combos.view_of())
+        let kf = shader.compute_cache_key(.Fragment, fs_list[i].view_of(), incs.view_of(), combos.view_of())
+        let _ = try {
+            let rv = shader.transpile(vs_list[i].view_of(), shader.TranspileOptions { stage: .Vertex, name: nm.clone(), entry_point: "main", includes: incs.clone(), combos: combos.clone(), force_alpha_opaque: false })?
+            ser.clear()
+            shader.cache_serialize(rv, mut ser)
+            mcache.insert(kv, ser.view_of())
+            0u64
+        } catch { _ => 0u64 }
+        let _ = try {
+            let rf = shader.transpile(fs_list[i].view_of(), shader.TranspileOptions { stage: .Fragment, name: nm.clone(), entry_point: "main", includes: incs.clone(), combos: combos.clone(), force_alpha_opaque: false })?
+            ser.clear()
+            shader.cache_serialize(rf, mut ser)
+            mcache.insert(kf, ser.view_of())
+            0u64
+        } catch { _ => 0u64 }
+        keys_v.push(kv)
+        keys_f.push(kf)
+    }
+    let r = BenchRec.new(iters)
+    for _ in 0u64..warmup {
+        let bytes: u64 = 0u64
+        let ok: u64 = 0u64
+        for i in 0u64..27u64 {
+            let lv = match mcache.lookup(keys_v[i]) { .Some(b) => b.len(), .None => 0u64 }
+            let lf = match mcache.lookup(keys_f[i]) { .Some(b) => b.len(), .None => 0u64 }
+            bytes = bytes + lv + lf
+            if lv > 0u64 && lf > 0u64 { ok += 1u64 }
+        }
+        r.last_ck = black_box_u64(ok * 1000000u64 + bytes)
+    }
+    r.start()
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        let bytes: u64 = 0u64
+        let ok: u64 = 0u64
+        for i in 0u64..27u64 {
+            let lv = match mcache.lookup(keys_v[i]) { .Some(b) => b.len(), .None => 0u64 }
+            let lf = match mcache.lookup(keys_f[i]) { .Some(b) => b.len(), .None => 0u64 }
+            bytes = bytes + lv + lf
+            if lv > 0u64 && lf > 0u64 { ok += 1u64 }
+        }
+        r.last_ck = black_box_u64(ok * 1000000u64 + bytes)
+        r.samples.push(std.perf.now_ns() - t0)
+    }
+    r.stop()
+    rec_to_json("shader-cache", iters, warmup, total_bytes, r, "shader.ShaderMemCache O(1) warm FBHL lookup across 27 pairs (0 heap allocs)")
+}
+
+// --- 6. render-particles (steady-state 1,000-frame step across 11 systems) ---
+priv fn make_11_particle_pools() -> Vec<render.ParticlePool> {
+    let pools: Vec<render.ParticlePool> = Vec.with_capacity<render.ParticlePool>(11u64)
+    for si in 0u64..11u64 {
+        let is_rope = si == 10u64
+        let cap: u64 = if is_rope { 64u64 } else { 128u64 }
+        let em = if is_rope {
+            render.EmitterConfig.rope(core.Vec3.new(-200.0, 0.0, 0.0), core.Vec3.new(200.0, 0.0, 0.0), 64u32)
+        } else {
+            render.EmitterConfig.box_area(core.Vec3.new(-400.0, -250.0, 0.0), core.Vec3.new(400.0, 250.0, 0.0), 60.0)
+        }
+        let init = render.InitializerConfig.default()
+        init.life_min = 4.0
+        init.life_max = 6.0
+        let op = render.OperatorConfig.default()
+        op.gravity = core.Vec3.new(0.0, -18.0, 0.0)
+        op.drag = 0.15
+        op.size_change_enabled = true
+        op.size_start_mult = 0.8
+        op.size_end_mult = 1.4
+        op.osc_alpha_enabled = true
+        if !is_rope {
+            op.color_change_enabled = true
+            op.color_end = core.Vec3.new(0.2, 0.6, 1.0)
+            op.vortex_enabled = true
+            op.vortex_speed_inner = 240.0
+            op.vortex_speed_outer = 40.0
+        }
+        let kind = if is_rope { render.ParticleRendererKind.Rope } else { render.ParticleRendererKind.Sprite }
+        let p = render.ParticlePool.new(cap, move em, move init, move op, kind, 1337u64 + si * 97u64)
+        p.spawn_burst(cap.to_u32())
+        pools.push(move p)
+    }
+    pools
+}
+
+priv fn step_11_pools(mut pools: [render.ParticlePool]) -> u64 {
+    let dt: f32 = 1.0 / 60.0
+    let acc: f32 = 0.0
+    let live_sum: u64 = 0u64
+    for _ in 0u64..1000u64 {
+        for si in 0u64..11u64 {
+            pools[si].step(dt)
+            live_sum = live_sum + pools[si].count
+            acc = acc + pools[si].alpha[0u64] * pools[si].size[0u64] * 0.01
+        }
+    }
+    (live_sum * 1000u64) + (acc.to_bits().to_u64() & 0xffffu64)
+}
+
+priv fn bench_particles(iters: u64, warmup: u64) -> str {
+    let total_particles: u64 = (10u64 * 128u64 + 64u64) * 1000u64
+    let pools = make_11_particle_pools()
+    let r = BenchRec.new(iters)
+    for _ in 0u64..warmup { r.last_ck = black_box_u64(step_11_pools(mut pools.items.slice_mut(0u64, 11u64))) }
+    r.start()
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        r.last_ck = black_box_u64(step_11_pools(mut pools.items.slice_mut(0u64, 11u64)))
+        r.samples.push(std.perf.now_ns() - t0)
+    }
+    r.stop()
+    rec_to_json("render-particles", iters, warmup, total_particles, r, "render.ParticlePool SoA f32x4 SIMD (10x128 sprite + 1x64 rope w/ vortex, steady-state 1000 frames, 0 alloc)")
+}
+
+// --- 7. render-puppet ---
+priv fn bench_puppet(fx: str, iters: u64, warmup: u64) -> str needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read("$fx/sample.mdl")? } catch { _ => return "{}" }
+    let mdl = try { pkg.MdlFile.parse(raw.view_of())? } catch { _ => return "{}" }
+    let sub = match mdl.primary_submesh() { .Some(s) => s, .None => return "{}" }
+    let vcnt = sub.vertex_count.to_u64()
+    let in_v: Vec<render.SkinnedVertexIn> = Vec.with_capacity<render.SkinnedVertexIn>(vcnt)
+    for i in 0u64..vcnt {
+        let mv = pkg.read_mdl_vertex(raw.view_of(), sub, i)
+        in_v.push(render.SkinnedVertexIn {
+            pos: mv.position, normal: mv.normal, uv: mv.tex_coord,
+            i0: mv.blend_idx0, i1: mv.blend_idx1,
+            i2: mv.blend_idx2, i3: mv.blend_idx3,
+            w0: mv.blend_weights.x, w1: mv.blend_weights.y,
+            w2: mv.blend_weights.z, w3: mv.blend_weights.w,
+        })
+    }
+    let rig = make_bench_puppet_rig()
+    let out_v: Vec<render.SkinnedVertexOut> = Vec.filled<render.SkinnedVertexOut>(vcnt, render.SkinnedVertexOut {})
+    let std140: Vec<u8> = Vec.filled<u8>(21u64 * 64u64, 0u8)
+    let bw: Vec<f32> = Vec.filled<f32>(4u64, 0.0)
+    let ovr: [f32; 1] = [1.0]
+    let frames: u64 = 1000u64
+    let r = BenchRec.new(iters)
+    for _ in 0u64..warmup {
+        let sum: f32 = 0.0
+        let t: f32 = 0.0
+        for _ in 0u64..frames {
+            rig.evaluate_pose(t, ovr[0..1])
+            let _ = rig.evaluate_blend_weights(t, ovr[0..1], mut bw.items.slice_mut(0u64, 4u64))
+            let _ = try { rig.pack_skin_std140(mut std140.items.slice_mut(0u64, 21u64 * 64u64))? } catch { _ => 0u64 }
+            let _ = rig.skin_vertices_simd(in_v.view_of(), mut out_v.items.slice_mut(0u64, vcnt))
+            sum = sum + out_v[0u64].pos.x + out_v[vcnt - 1u64].pos.y
+            t = t + 1.0 / 60.0
+        }
+        r.last_ck = black_box_u64(core.abs_f32(sum).to_bits().to_u64())
+    }
+    r.start()
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        let sum: f32 = 0.0
+        let t: f32 = 0.0
+        for _ in 0u64..frames {
+            rig.evaluate_pose(t, ovr[0..1])
+            let _ = rig.evaluate_blend_weights(t, ovr[0..1], mut bw.items.slice_mut(0u64, 4u64))
+            let _ = try { rig.pack_skin_std140(mut std140.items.slice_mut(0u64, 21u64 * 64u64))? } catch { _ => 0u64 }
+            let _ = rig.skin_vertices_simd(in_v.view_of(), mut out_v.items.slice_mut(0u64, vcnt))
+            sum = sum + out_v[0u64].pos.x + out_v[vcnt - 1u64].pos.y
+            t = t + 1.0 / 60.0
+        }
+        r.last_ck = black_box_u64(core.abs_f32(sum).to_bits().to_u64())
+        r.samples.push(std.perf.now_ns() - t0)
+    }
+    r.stop()
+    rec_to_json("render-puppet", iters, warmup, vcnt * frames * 12u64, r, "render.PuppetRig 21-bone pose+blend+std140 + skin_vertices_simd 4096v x 1000 frames (0 alloc)")
+}
+
+// --- 8. render-live2d ---
+priv fn live2d_step(moc_bytes: [u8]) -> u64 {
+    let model = try { render.parse_moc3(moc_bytes)? } catch { _ => return 0u64 }
+    let rt = render.Live2DRuntime.new(move model)
+    rt.set_cursor(0.75, -0.5)
+    let acc: f32 = 0.0
+    for i in 0u64..1000u64 {
+        let t = i.to_f32() * (1.0 / 60.0)
+        rt.set_param(0u64, 0.5 + 0.4 * core.sin_f32(t))
+        rt.update(1.0 / 60.0)
+        acc = acc + rt.out_verts_x[0u64] + rt.out_verts_y[0u64]
+    }
+    core.abs_f32(acc).to_bits().to_u64()
+}
+
+priv fn bench_live2d(fx: str, iters: u64, warmup: u64) -> str needs { std.sys.Fs } {
+    let moc_bytes = try { std.sys.Fs.read("$fx/live2d/sample.moc3")? } catch { _ => return "{}" }
+    let r = BenchRec.new(iters)
+    for _ in 0u64..warmup { r.last_ck = black_box_u64(live2d_step(moc_bytes.view_of())) }
+    r.start()
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        r.last_ck = black_box_u64(live2d_step(moc_bytes.view_of()))
+        r.samples.push(std.perf.now_ns() - t0)
+    }
+    r.stop()
+    rec_to_json("render-live2d", iters, warmup, moc_bytes.len(), r, "render.parse_moc3 + Live2DRuntime.update (breath/blink/lookat/physics/deformers) x 1000 frames (CPU eval, 0 alloc/step)")
+}
+
+// --- 9. render-frame ---
+priv fn render_frame_step(
+    pkg_raw: [u8], mdl_raw: [u8], s_raw: [u8], p_raw: [u8],
+    pcm: [f32], vs_list: [Vec<u8>], fs_list: [Vec<u8>], incs: [shader.IncludeEntry],
+    combos: [shader.ComboValue], scr_sources: [Vec<u8>],
+    mut sc: shader.TranspileScratch, mut fb: render.Framebuffer,
+) -> u64 {
+    let pi_len = try { pkg.PkgIndex.parse(pkg_raw)?.len() } catch { _ => 0u64 }
+    let doc_len = try { scene.SceneDocument.parse(s_raw)?.objects.len() } catch { _ => 0u64 }
+    let _ = try { scene.WallpaperProject.parse(p_raw)?.general.properties.len() } catch { _ => 0u64 }
+    let pools = make_11_particle_pools()
+    for si in 0u64..11u64 { pools[si].step(1.0 / 60.0) }
+    let _ = try { pkg.MdlFile.parse(mdl_raw)?.attachments.len() } catch { _ => 0u64 }
+    let acc: u64 = 0u64
+    for i in 0u64..27u64 {
+        let nm = SHADER_NAMES[i]
+        acc = acc + (try { shader.transpile_into(vs_list[i].view_of(), .Vertex, nm, "main", incs, combos, false, mut sc)?.hlsl_len } catch { _ => 0u64 })
+        acc = acc + (try { shader.transpile_into(fs_list[i].view_of(), .Fragment, nm, "main", incs, combos, false, mut sc)?.hlsl_len } catch { _ => 0u64 })
+    }
+    let sa = audio.SpectrumAnalyzer.new(48000u32)
+    let snap = sa.process_frame(pcm[0u64..4096u64])
+    let env = script.ScriptEnv.default()
+    for b in 0u64..64u64 {
+        env.audio_left[b] = snap.left_64[b]
+        env.audio_right[b] = snap.right_64[b]
+    }
+    for i in 0u64..scr_sources.len() {
+        acc = acc + (try {
+            let (prog, st) = script.compile_and_init(scr_sources[i].view_of(), mut env)?
+            let v = script.tick(prog, 1.0 / 60.0, script.Val.num(1.0), mut env, mut st)?
+            v.x.to_bits() & 255u64
+        } catch { _ => 0u64 })
+    }
+    let rig = make_bench_puppet_rig()
+    let ovr: [f32; 1] = [1.0]
+    rig.evaluate_pose(0.5, ovr[0..1])
+    fb.clear(core.ColorU8 { r: 10u8, g: 14u8, b: 22u8, a: 255u8 })
+    let tex = render.TextureRgba.solid(8u32, 8u32, core.ColorU8 { r: 80u8, g: 160u8, b: 240u8, a: 255u8 })
+    let insts: Vec<render.ParticleInstance> = Vec.filled<render.ParticleInstance>(128u64, render.ParticleInstance {})
+    let ninst = pools[0u64].build_instances(mut insts.items.slice_mut(0u64, 128u64))
+    fb.draw_particles(insts.view_of()[0u64..ninst], tex, .Normal)
+    acc + pi_len + doc_len + fb.pixels[0u64].to_u64()
+}
+
+priv fn bench_render_frame(fx: str, iters: u64, warmup: u64) -> str needs { std.sys.Fs } {
+    let pkg_raw = try { std.sys.Fs.read("$fx/sample.pkg")? } catch { _ => return "{}" }
+    let mdl_raw = try { std.sys.Fs.read("$fx/sample.mdl")? } catch { _ => return "{}" }
+    let s_raw = try { std.sys.Fs.read("$fx/scene/scene.json")? } catch { _ => return "{}" }
+    let p_raw = try { std.sys.Fs.read("$fx/scene/project.json")? } catch { _ => return "{}" }
+    let audio_raw = try { std.sys.Fs.read("$fx/audio/sine_peaks_48k_stereo_10s.f32")? } catch { _ => return "{}" }
+    let pcm: Vec<f32> = Vec.with_capacity<f32>(8192u64)
+    for i in 0u64..8192u64 {
+        pcm.push(std.f32.from_bits(std.bytes.load_u32_le(audio_raw.view_of(), i * 4u64)))
+    }
+    let (vs_list, fs_list, lighting, blending) = load_shaders(fx)
+    let incs: Vec<shader.IncludeEntry> = []
+    incs.push(shader.IncludeEntry { path: "common/lighting.h", source: lighting })
+    incs.push(shader.IncludeEntry { path: "common/blending.h", source: blending })
+    let combos: Vec<shader.ComboValue> = []
+    let scr_sources: Vec<Vec<u8>> = []
+    let sn: [str; 4] = ["audio_bars.js", "color_oscillation.js", "spring_physics.js", "transform_oscillation.js"]
+    for i in 0u64..4u64 {
+        let nm = sn[i]
+        let sb = try { std.sys.Fs.read("$fx/scripts/$nm")? } catch { _ => [] }
+        scr_sources.push(move sb)
+    }
+    let total_bytes = pkg_raw.len() + mdl_raw.len() + s_raw.len() + p_raw.len()
+    let sc = shader.TranspileScratch.new()
+    let fb = render.Framebuffer.new(320u32, 180u32)
+    let r = BenchRec.new(iters)
+    for _ in 0u64..warmup {
+        r.last_ck = black_box_u64(render_frame_step(
+            pkg_raw.view_of(), mdl_raw.view_of(), s_raw.view_of(), p_raw.view_of(),
+            pcm.view_of(), vs_list.view_of(), fs_list.view_of(), incs.view_of(),
+            combos.view_of(), scr_sources.view_of(), mut sc, mut fb,
+        ))
+    }
+    r.start()
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        r.last_ck = black_box_u64(render_frame_step(
+            pkg_raw.view_of(), mdl_raw.view_of(), s_raw.view_of(), p_raw.view_of(),
+            pcm.view_of(), vs_list.view_of(), fs_list.view_of(), incs.view_of(),
+            combos.view_of(), scr_sources.view_of(), mut sc, mut fb,
+        ))
+        r.samples.push(std.perf.now_ns() - t0)
+    }
+    r.stop()
+    rec_to_json("render-frame", iters, warmup, total_bytes, r, "frame-blood CPU cold-load + 4-tier scene prep + 320x180 tile software raster frame (pkg+scene+mdl+27 shaders+11 particles+puppet+4 scripts+audio)")
+}
+
+// --- 10. script ---
+priv fn bench_script(fx: str, iters: u64, warmup: u64) -> str needs { std.sys.Fs } {
+    let names: [str; 5] = [
+        "audio_bars.js",
+        "clock_intl.js",
+        "color_oscillation.js",
+        "spring_physics.js",
+        "transform_oscillation.js",
+    ]
+    let env = script.ScriptEnv.default()
+    for b in 0u64..64u64 {
+        env.audio_left[b] = 0.25 + (b.to_f32() * 0.01)
+        env.audio_right[b] = 0.35 + (b.to_f32() * 0.008)
+    }
+    let progs: Vec<script.Program> = []
+    let states: Vec<script.VmState> = []
+    for i in 0u64..5u64 {
+        let nm = names[i]
+        let src = try { std.sys.Fs.read("$fx/scripts/$nm")? } catch { _ => return "{}" }
+        let ok = try {
+            let (p, st) = script.compile_and_init(src.view_of(), mut env)?
+            progs.push(move p)
+            states.push(move st)
+            true
+        } catch { _ => false }
+        if !ok { return "{}" }
+    }
+    let out_buf = core.ScratchBuf.with_capacity(256u64)
+    let ticks_per: u64 = 2000u64
+    let dt: f64 = 1.0 / 60.0
+    let r = BenchRec.new(iters)
+    for _ in 0u64..warmup {
+        let acc: f64 = 0.0
+        let slen: u64 = 0u64
+        for t in 0u64..ticks_per {
+            let rt = t.to_f64() * dt
+            env.runtime = rt
+            env.cursor_x = 0.5 + 0.2 * core.sin_f32(rt.to_f32()).to_f64()
+            acc = acc + (try { script.tick(progs[0u64], dt, script.Val.num(1.0), mut env, mut states[0u64])?.x } catch { _ => 0.0 })
+            out_buf.clear()
+            slen = slen + (try { script.tick_str_into(progs[1u64], dt, mut env, mut states[1u64], mut out_buf)? } catch { _ => 0u64 })
+            acc = acc + (try { let v = script.tick(progs[2u64], dt, script.Val.undef(), mut env, mut states[2u64])?; v.x + v.y + v.z } catch { _ => 0.0 })
+            acc = acc + (try { script.tick(progs[3u64], dt, script.Val.num(1.0), mut env, mut states[3u64])?.x } catch { _ => 0.0 })
+            acc = acc + (try { let v = script.tick(progs[4u64], dt, script.Val.undef(), mut env, mut states[4u64])?; v.x + v.y + v.z } catch { _ => 0.0 })
+        }
+        r.last_ck = black_box_u64(std.f64.abs(acc).to_u64() + slen)
+    }
+    r.start()
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        let acc: f64 = 0.0
+        let slen: u64 = 0u64
+        for t in 0u64..ticks_per {
+            let rt = t.to_f64() * dt
+            env.runtime = rt
+            env.cursor_x = 0.5 + 0.2 * core.sin_f32(rt.to_f32()).to_f64()
+            acc = acc + (try { script.tick(progs[0u64], dt, script.Val.num(1.0), mut env, mut states[0u64])?.x } catch { _ => 0.0 })
+            out_buf.clear()
+            slen = slen + (try { script.tick_str_into(progs[1u64], dt, mut env, mut states[1u64], mut out_buf)? } catch { _ => 0u64 })
+            acc = acc + (try { let v = script.tick(progs[2u64], dt, script.Val.undef(), mut env, mut states[2u64])?; v.x + v.y + v.z } catch { _ => 0.0 })
+            acc = acc + (try { script.tick(progs[3u64], dt, script.Val.num(1.0), mut env, mut states[3u64])?.x } catch { _ => 0.0 })
+            acc = acc + (try { let v = script.tick(progs[4u64], dt, script.Val.undef(), mut env, mut states[4u64])?; v.x + v.y + v.z } catch { _ => 0.0 })
+        }
+        r.last_ck = black_box_u64(std.f64.abs(acc).to_u64() + slen)
+        r.samples.push(std.perf.now_ns() - t0)
+    }
+    r.stop()
+    rec_to_json("script", iters, warmup, 5u64 * ticks_per, r, "script register-bytecode VM 10,000 ticks (2000 x 5 scripts incl. Intl.DateTimeFormat, 0 alloc/tick)")
+}
+
+// --- 11. audio (steady-state 2048-pt stereo FFT frames, 0 alloc) ---
+priv fn audio_step(mut sa: audio.SpectrumAnalyzer, pcm: [f32], steps: u64) -> u64 {
+    let hop: u64 = 4096u64
+    let sum: f64 = 0.0
+    for s in 0u64..steps {
+        let base = s * hop
+        let snap = sa.process_frame(pcm[base..base + hop])
+        sum = sum + snap.left_64[10u64].to_f64() + snap.right_64[20u64].to_f64() + snap.peak.to_f64()
+    }
+    sum.to_bits()
+}
+
+priv fn bench_audio(fx: str, iters: u64, warmup: u64) -> str needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read("$fx/audio/sine_peaks_48k_stereo_10s.f32")? } catch { _ => return "{}" }
+    let n_f32 = raw.len() / 4u64
+    let pcm: Vec<f32> = Vec.with_capacity<f32>(n_f32)
+    for i in 0u64..n_f32 {
+        pcm.push(std.f32.from_bits(std.bytes.load_u32_le(raw.view_of(), i * 4u64)))
+    }
+    let steps = n_f32 / 4096u64
+    let sa = audio.SpectrumAnalyzer.new(48000u32)
+    let r = BenchRec.new(iters)
+    for _ in 0u64..warmup { r.last_ck = black_box_u64(audio_step(mut sa, pcm.view_of(), steps)) }
+    r.start()
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        r.last_ck = black_box_u64(audio_step(mut sa, pcm.view_of(), steps))
+        r.samples.push(std.perf.now_ns() - t0)
+    }
+    r.stop()
+    rec_to_json("audio", iters, warmup, raw.len(), r, "audio.SpectrumAnalyzer 2048-pt f32x4 SIMD FFT + 64-band log spectrum over 10s 48kHz stereo PCM (steady-state, 0 alloc)")
+}
+
+// --- 12. desktop-ui-web-video ---
+priv fn bench_duwv(fx: str, iters: u64, warmup: u64) -> str needs { std.sys.Fs } {
+    let lib_raw = try { std.sys.Fs.read("$fx/ui/library_500.json")? } catch { _ => return "{}" }
+    let mons_a: Vec<desktop.MonitorPauseInput> = []
+    mons_a.push(desktop.MonitorPauseInput { handle: 1i64, bounds: desktop.PixelRect.new(0i32, 0i32, 2560i32, 1440i32), has_maximized_window: false, has_fullscreen_window: false })
+    mons_a.push(desktop.MonitorPauseInput { handle: 2i64, bounds: desktop.PixelRect.new(2560i32, 0i32, 4480i32, 1080i32), has_maximized_window: true, has_fullscreen_window: false })
+    let topo_a: Vec<desktop.MonitorInfo> = []
+    topo_a.push(desktop.MonitorInfo.new("DISPLAY1", 1i64, desktop.PixelRect.new(0i32, 0i32, 2560i32, 1440i32), desktop.PixelRect.new(0i32, 0i32, 2560i32, 1392i32), 120u32, 120u32, true))
+    topo_a.push(desktop.MonitorInfo.new("DISPLAY2", 2i64, desktop.PixelRect.new(2560i32, 0i32, 4480i32, 1080i32), desktop.PixelRect.new(2560i32, 0i32, 4480i32, 1032i32), 96u32, 96u32, false))
+    let topo_b: Vec<desktop.MonitorInfo> = []
+    topo_b.push(topo_a[0u64].clone())
+    let rules: Vec<desktop.AppRule> = []
+    rules.push(desktop.AppRule.from_exe("obs64.exe", .KeepRunning))
+    rules.push(desktop.AppRule.from_exe("game.exe", .Pause))
+    let policy = desktop.PausePolicy.default()
+    let signals = desktop.PauseSignals {
+        session_locked: false, battery_saver_active: false, on_battery_power: false,
+        exclusive_fullscreen: false, other_audio_active: false,
+        fg: desktop.ForegroundWindowSnapshot {
+            present: true, monitor_handle: 1i64,
+            bounds: desktop.PixelRect.new(0i32, 0i32, 2560i32, 1440i32),
+            style: 0u32, ex_style: 0u32, cloaked: false, minimized: false,
+            has_owner: false, is_shell_class: false, layered_alpha_flags: 0u32,
+            layered_alpha: 255u8, exe_hash: desktop.hash_exe_basename_ci("game.exe"),
+        },
+    }
+    let pause_out: Vec<desktop.PauseResult> = Vec.filled<desktop.PauseResult>(2u64, desktop.PauseResult {})
+    let bands_128: Vec<f32> = Vec.with_capacity<f32>(128u64)
+    for i in 0u64..128u64 {
+        bands_128.push(core.abs_f32(core.sin_f32(i.to_f32() * 0.13)) * 0.8)
+    }
+    let web_buf = core.ScratchBuf.with_capacity(2048u64)
+    let web_ser = web.AudioSpectrumSerializer.new(33000000u64)
+    let filter = ui.LibraryFilter.default()
+    filter.type_filter = .Some(.Scene)
+    let langs: [ui.Lang; 5] = [.En, .Tr, .Es, .Ar, .ZhCn]
+    let modes: [video.VideoScaleMode; 4] = [.Stretch, .Center, .Fit, .Fill]
+
+    let r = BenchRec.new(iters)
+    for _ in 0u64..warmup {
+        let acc: u64 = 0u64
+        for _ in 0u64..100u64 {
+            acc = acc + desktop.evaluate_monitor_pause_into(mons_a.view_of(), rules.view_of(), signals, policy, mut pause_out.items.slice_mut(0u64, 2u64))
+        }
+        let diff = desktop.compute_topology_diff(topo_a.view_of(), topo_b.view_of())
+        acc = acc + (if diff.is_empty() { 0u64 } else { 1u64 })
+        acc = acc + (try {
+            let lib = ui.parse_library_json(lib_raw.view_of())?
+            lib.apply_filter(filter)
+            let _ = lib.select_item_o1(0u64)
+            lib.visible_indices.len()
+        } catch { _ => 0u64 })
+        for li in 0u64..5u64 { acc = acc + ui.tr(langs[li], .NavLibrary).len() }
+        for wi in 0u64..10u64 {
+            web_buf.clear()
+            let _ = web_ser.encode_if_due((wi + 1u64) * 50000000u64, bands_128.view_of(), 0.8, mut web_buf)
+            acc = acc + web_buf.len()
+        }
+        match web.percent_decode("assets/my%20wallpaper%20%281%29.html") { .Some(s) => { acc = acc + s.len() + web.guess_mime_type(s).len() }, .None => () }
+        match web.build_entry_url("index.html") { .Some(u) => acc = acc + u.len(), .None => () }
+        for mi in 0u64..4u64 {
+            let rc = modes[mi].compute_dest_rect(1920u32, 1080u32, 2560u32, 1080u32)
+            let ax: u64 = if rc.x < 0i32 { (0i32 - rc.x).to_u64() } else { rc.x.to_u64() }
+            let ay: u64 = if rc.y < 0i32 { (0i32 - rc.y).to_u64() } else { rc.y.to_u64() }
+            acc = acc + ax + ay + rc.w.to_u64() + rc.h.to_u64()
+        }
+        r.last_ck = black_box_u64(acc)
+    }
+    r.start()
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        let acc: u64 = 0u64
+        for _ in 0u64..100u64 {
+            acc = acc + desktop.evaluate_monitor_pause_into(mons_a.view_of(), rules.view_of(), signals, policy, mut pause_out.items.slice_mut(0u64, 2u64))
+        }
+        let diff = desktop.compute_topology_diff(topo_a.view_of(), topo_b.view_of())
+        acc = acc + (if diff.is_empty() { 0u64 } else { 1u64 })
+        acc = acc + (try {
+            let lib = ui.parse_library_json(lib_raw.view_of())?
+            lib.apply_filter(filter)
+            let _ = lib.select_item_o1(0u64)
+            lib.visible_indices.len()
+        } catch { _ => 0u64 })
+        for li in 0u64..5u64 { acc = acc + ui.tr(langs[li], .NavLibrary).len() }
+        for wi in 0u64..10u64 {
+            web_buf.clear()
+            let _ = web_ser.encode_if_due((wi + 1u64) * 50000000u64, bands_128.view_of(), 0.8, mut web_buf)
+            acc = acc + web_buf.len()
+        }
+        match web.percent_decode("assets/my%20wallpaper%20%281%29.html") { .Some(s) => { acc = acc + s.len() + web.guess_mime_type(s).len() }, .None => () }
+        match web.build_entry_url("index.html") { .Some(u) => acc = acc + u.len(), .None => () }
+        for mi in 0u64..4u64 {
+            let rc = modes[mi].compute_dest_rect(1920u32, 1080u32, 2560u32, 1080u32)
+            let ax: u64 = if rc.x < 0i32 { (0i32 - rc.x).to_u64() } else { rc.x.to_u64() }
+            let ay: u64 = if rc.y < 0i32 { (0i32 - rc.y).to_u64() } else { rc.y.to_u64() }
+            acc = acc + ax + ay + rc.w.to_u64() + rc.h.to_u64()
+        }
+        r.last_ck = black_box_u64(acc)
+        r.samples.push(std.perf.now_ns() - t0)
+    }
+    r.stop()
+    rec_to_json("desktop-ui-web-video", iters, warmup, lib_raw.len(), r, "desktop zero-alloc pause+topo + ui Cursor library_500 filter/sort/O(1) select + i18n + web ScratchBuf audio/url + video scaling")
+}
+
+priv fn default_iters(name: str) -> (u64, u64) {
+    match name {
+        "pkg" => (200u64, 10u64),
+        "pkg-tex" => (30u64, 5u64),
+        "pkg-mdl" => (300u64, 20u64),
+        "scene" => (300u64, 20u64),
+        "shader-cold" => (15u64, 2u64),
+        "shader-cache" => (40u64, 5u64),
+        "render-particles" => (30u64, 5u64),
+        "render-puppet" => (15u64, 2u64),
+        "render-live2d" => (50u64, 5u64),
+        "render-frame" => (15u64, 2u64),
+        "script" => (15u64, 2u64),
+        "audio" => (40u64, 5u64),
+        "desktop-ui-web-video" => (100u64, 10u64),
+        _ => (20u64, 2u64)
+    }
+}
+
+priv fn run_one(name: str, fx: str, iters_opt: u64, warmup_opt: u64, has_warmup: bool) -> str needs { std.sys.Fs } {
+    let (di, dw) = default_iters(name)
+    let iters = if iters_opt > 0u64 { iters_opt } else { di }
+    let warmup = if has_warmup { warmup_opt } else { dw }
+    match name {
+        "pkg" => bench_pkg(fx, iters, warmup),
+        "pkg-tex" => bench_pkg_tex(fx, iters, warmup),
+        "pkg-mdl" => bench_pkg_mdl(fx, iters, warmup),
+        "scene" => bench_scene(fx, iters, warmup),
+        "shader-cold" => bench_shader_cold(fx, iters, warmup),
+        "shader-cache" => bench_shader_cache(fx, iters, warmup),
+        "render-particles" => bench_particles(iters, warmup),
+        "render-puppet" => bench_puppet(fx, iters, warmup),
+        "render-live2d" => bench_live2d(fx, iters, warmup),
+        "render-frame" => bench_render_frame(fx, iters, warmup),
+        "script" => bench_script(fx, iters, warmup),
+        "audio" => bench_audio(fx, iters, warmup),
+        "desktop-ui-web-video" => bench_duwv(fx, iters, warmup),
+        _ => "{\"error\":\"unknown benchmark\"}"
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let args = std.os.args()
+    if args.is_empty() {
+        write_line("usage: blood-harness <bench|all|ablation|list> [--iters N] [--warmup W] [--fixture-dir PATH] [--tag TAG]")
+        return 2u8
+    }
+    let cmd = args[0u64]
+    let iters_opt: u64 = 0u64
+    let warmup_opt: u64 = 0u64
+    let has_warmup = false
+    let fx: str = DEFAULT_FIXTURES
+    let tag: str = "lto-thin"
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--iters" && i + 1u64 < args.len() {
+            iters_opt = parse_u64_str(args[i + 1u64], 0u64)
+            i += 2u64
+        } else if a == "--warmup" && i + 1u64 < args.len() {
+            warmup_opt = parse_u64_str(args[i + 1u64], 0u64)
+            has_warmup = true
+            i += 2u64
+        } else if a == "--fixture-dir" && i + 1u64 < args.len() {
+            fx = args[i + 1u64]
+            i += 2u64
+        } else if a == "--tag" && i + 1u64 < args.len() {
+            tag = args[i + 1u64]
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    if cmd == "list" {
+        let all: [str; 13] = [
+            "pkg", "pkg-tex", "pkg-mdl", "scene", "shader-cold", "shader-cache",
+            "render-particles", "render-puppet", "render-live2d", "render-frame",
+            "script", "audio", "desktop-ui-web-video",
+        ]
+        for k in 0u64..13u64 { write_line(all[k]) }
+        return 0u8
+    }
+    if cmd == "ablation" {
+        run_all_ablations(fx, tag)
+        return 0u8
+    }
+    if cmd == "all" {
+        let all: [str; 13] = [
+            "pkg", "pkg-tex", "pkg-mdl", "scene", "shader-cold", "shader-cache",
+            "render-particles", "render-puppet", "render-live2d", "render-frame",
+            "script", "audio", "desktop-ui-web-video",
+        ]
+        let out = std.bytes.Bytes.with_capacity(16384u64)
+        out.push_str("[")
+        for k in 0u64..13u64 {
+            if k > 0u64 { out.push_str(",") }
+            out.push_str(run_one(all[k], fx, iters_opt, warmup_opt, has_warmup))
+        }
+        out.push_str("]\n")
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(out.view_of()) catch { std.sys.IoError { .. } => false }
+        return 0u8
+    }
+    write_line(run_one(cmd, fx, iters_opt, warmup_opt, has_warmup))
+    0u8
+}

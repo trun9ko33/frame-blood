@@ -1,0 +1,1137 @@
+/// Zero-copy `.mdl` (`MDLV0004..0026`, `MDMP`, `MDLS0002`, `MDAT0001`, `MDLA0003..0006`)
+/// puppet & 3D mesh binary parser.
+/// Stores flat byte offsets/lengths rather than unpacking thousands of vertices/keyframes up front.
+namespace pkg
+
+pub const MDL_MAX_MAGIC_LEN: u64 = 16u64
+pub const MDL_MAX_PATH_LEN: u64 = 4096u64
+pub const MDL_MAX_JSON_LEN: u64 = 65536u64
+pub const MDL_MAX_SUBMESHES: u32 = 256u32
+pub const MDL_MAX_BONES: u32 = 1024u32
+pub const MDL_MAX_ATTACHMENTS: u16 = 512u16
+pub const MDL_MAX_ANIMATIONS: u32 = 1024u32
+pub const MDL_MAX_VERTEX_BYTES: u64 = 67108864u64
+pub const MDL_MAX_INDEX_BYTES: u64 = 16777216u64
+pub const MDL_MAX_TRACK_BYTES: u64 = 16777216u64
+
+pub const MDL_VFLAG_POSITION: u32 = 0x0000_0001u32
+pub const MDL_VFLAG_POSITION4: u32 = 0x0001_0000u32
+pub const MDL_VFLAG_NORMAL: u32 = 0x0000_0002u32
+pub const MDL_VFLAG_TANGENT4: u32 = 0x0000_0004u32
+pub const MDL_VFLAG_TEXCOORD: u32 = 0x0000_0008u32
+pub const MDL_VFLAG_TEXCOORD_VEC4: u32 = 0x0000_0020u32
+pub const MDL_VFLAG_BLEND_INDICES: u32 = 0x0080_0000u32
+pub const MDL_VFLAG_BLEND_WEIGHTS: u32 = 0x0100_0000u32
+
+pub const MDL_KNOWN_VERTEX_FLAGS: u32 = MDL_VFLAG_POSITION
+    | MDL_VFLAG_POSITION4
+    | MDL_VFLAG_NORMAL
+    | MDL_VFLAG_TANGENT4
+    | MDL_VFLAG_TEXCOORD
+    | MDL_VFLAG_TEXCOORD_VEC4
+    | MDL_VFLAG_BLEND_INDICES
+    | MDL_VFLAG_BLEND_WEIGHTS
+
+/// Playback wrap mode for a skeletal animation clip.
+@derive(Eq, Copy)
+pub enum MdlAnimationMode {
+    Loop
+    Mirror
+    Single
+}
+
+/// Unpacked vertex record read on demand from zero-copy `.mdl` vertex data.
+@derive(Copy)
+pub struct MdlVertex {
+    pub position: core.Vec3
+    pub normal: core.Vec3
+    pub tangent: core.Vec4
+    pub tex_coord: core.Vec2
+    pub tex_coord_extra: core.Vec2
+    pub blend_idx0: u32
+    pub blend_idx1: u32
+    pub blend_idx2: u32
+    pub blend_idx3: u32
+    pub blend_weights: core.Vec4
+}
+
+/// Sampled TRS bone keyframe (`36` bytes = `9 * f32`).
+@derive(Copy)
+pub struct MdlBoneKeyframe {
+    pub position: core.Vec3
+    pub rotation: core.Vec3
+    pub scale: core.Vec3
+}
+
+/// Zero-copy submesh descriptor inside `MDLV####`.
+@derive(Copy)
+pub struct MdlSubmesh {
+    pub material_path_offset: u64
+    pub material_path_len: u64
+    pub submesh_kind: u32
+    pub blend_channel_count: u32
+    pub aabb_min: core.Vec3
+    pub aabb_max: core.Vec3
+    pub vertex_flags: u32
+    pub vertex_stride: u32
+    pub vertex_count: u32
+    pub vertex_data_offset: u64
+    pub vertex_data_len: u64
+    pub index_count: u32
+    pub index_data_offset: u64
+    pub index_data_len: u64
+}
+
+@inline
+pub fn MdlSubmesh.is_skinned(s: MdlSubmesh) -> bool {
+    (s.vertex_flags & MDL_VFLAG_BLEND_INDICES) != 0u32
+        && (s.vertex_flags & MDL_VFLAG_BLEND_WEIGHTS) != 0u32
+}
+
+@inline
+pub fn MdlSubmesh.is_channelmap(s: MdlSubmesh) -> bool {
+    s.submesh_kind == 2u32
+}
+
+/// Zero-copy bone descriptor in `MDLS0002`.
+@derive(Eq, Copy)
+pub struct MdlBone {
+    pub name_offset: u64
+    pub name_len: u64
+    pub flags: u32
+    pub parent: i32
+    pub bind_matrix_offset: u64
+    pub constraints_offset: u64
+    pub constraints_len: u64
+}
+
+/// Parsed `MDLS####` skeleton section.
+pub struct MdlSkeleton {
+    pub mdls_version: u32
+    pub bones: Vec<MdlBone>
+    pub has_default_local_poses: bool
+    pub default_poses_offset: u64
+}
+
+/// Zero-copy named attachment descriptor from `MDAT0001`.
+@derive(Eq, Copy)
+pub struct MdlAttachment {
+    pub bone_index: u16
+    pub name_offset: u64
+    pub name_len: u64
+    pub local_matrix_offset: u64
+}
+
+/// Zero-copy span of packed keyframe or scalar float track samples inside `.mdl`.
+@derive(Eq, Copy)
+pub struct MdlTrackSpan {
+    pub data_offset: u64
+    pub data_len: u64
+    pub count: u32
+}
+
+/// Morph weight track span referencing a target inside `MDMP`.
+@derive(Eq, Copy)
+pub struct MdlMorphTrack {
+    pub hash: u32
+    pub target: u16
+    pub span: MdlTrackSpan
+}
+
+/// Zero-copy morph target descriptor from `MDMP####`.
+@derive(Eq, Copy)
+pub struct MdlMorphTarget {
+    pub name_offset: u64
+    pub name_len: u64
+    pub offsets_data_offset: u64
+    pub offsets_count: u32
+    pub opacity_offset: u64
+    pub opacity_len: u64
+}
+
+/// Parsed `MDMP####` morph target section.
+pub struct MdlMorphs {
+    pub hash: u32
+    pub scale: f32
+    pub targets: Vec<MdlMorphTarget>
+}
+
+/// Zero-copy animation clip descriptor referencing flat pools in `MdlFile`.
+@derive(Copy)
+pub struct MdlAnimation {
+    pub id: u32
+    pub name_offset: u64
+    pub name_len: u64
+    pub mode: MdlAnimationMode
+    pub fps: f32
+    pub frame_count: u32
+    pub bone_track_start: u32
+    pub bone_track_count: u32
+    pub extra_track_start: u32
+    pub extra_track_count: u32
+    pub alpha_track_start: u32
+    pub alpha_track_count: u32
+    pub morph_track_start: u32
+    pub morph_track_count: u32
+}
+
+/// Fully parsed zero-copy `.mdl` file descriptor with flat track pools.
+pub struct MdlFile {
+    pub mdlv_version: u32
+    pub model_flags: u32
+    pub submeshes: Vec<MdlSubmesh>
+    pub has_skeleton: bool
+    pub skeleton: MdlSkeleton
+    pub attachments: Vec<MdlAttachment>
+    pub animations: Vec<MdlAnimation>
+    pub bone_tracks: Vec<MdlTrackSpan>
+    pub extra_tracks: Vec<MdlTrackSpan>
+    pub alpha_tracks: Vec<MdlTrackSpan>
+    pub morph_tracks: Vec<MdlMorphTrack>
+    pub has_morphs: bool
+    pub morphs: MdlMorphs
+}
+
+/// Zero-allocation summary returned by `scan_mdl_header`.
+@derive(Eq, Copy)
+pub struct MdlHeaderScan {
+    pub mdlv_version: u32
+    pub model_flags: u32
+    pub material_count: u32
+    pub submesh_count: u32
+    pub first_submesh_kind: u32
+    pub first_vertex_flags: u32
+    pub first_vertex_stride: u32
+    pub first_vertex_count: u32
+    pub first_vertex_offset: u64
+    pub first_index_count: u32
+    pub first_index_offset: u64
+    pub has_skeleton: bool
+    pub bone_count: u32
+    pub attachment_count: u32
+    pub animation_count: u32
+    pub has_morphs: bool
+}
+
+/// Computes vertex stride in bytes from the interleaved `MDL_VFLAG_*` bitmask.
+@inline
+pub fn mdl_vertex_stride(flags: u32) -> u32 {
+    let stride: u32 = 0u32
+    if (flags & MDL_VFLAG_POSITION) != 0u32 { stride += 12u32 }
+    if (flags & MDL_VFLAG_POSITION4) != 0u32 { stride += 16u32 }
+    if (flags & MDL_VFLAG_NORMAL) != 0u32 { stride += 12u32 }
+    if (flags & MDL_VFLAG_TANGENT4) != 0u32 { stride += 16u32 }
+    if (flags & MDL_VFLAG_BLEND_INDICES) != 0u32 { stride += 16u32 }
+    if (flags & MDL_VFLAG_BLEND_WEIGHTS) != 0u32 { stride += 16u32 }
+    if (flags & MDL_VFLAG_TEXCOORD) != 0u32 { stride += 8u32 }
+    if (flags & MDL_VFLAG_TEXCOORD_VEC4) != 0u32 { stride += 16u32 }
+    stride
+}
+
+/// Parses an ASCII animation mode string (`"loop"`, `"mirror"`, `"single"`, case-insensitive).
+priv fn parse_anim_mode(bytes: [u8]) -> MdlAnimationMode {
+    let n = bytes.len()
+    if n == 6u64 {
+        let b0 = bytes[0u64] | 32u8
+        let b1 = bytes[1u64] | 32u8
+        let b2 = bytes[2u64] | 32u8
+        let b3 = bytes[3u64] | 32u8
+        let b4 = bytes[4u64] | 32u8
+        let b5 = bytes[5u64] | 32u8
+        if b0 == 109u8 && b1 == 105u8 && b2 == 114u8 && b3 == 114u8 && b4 == 111u8 && b5 == 114u8 {
+            return .Mirror
+        }
+        if b0 == 115u8 && b1 == 105u8 && b2 == 110u8 && b3 == 103u8 && b4 == 108u8 && b5 == 101u8 {
+            return .Single
+        }
+    }
+    .Loop
+}
+
+/// Reads an IEEE-754 little-endian `f32` at `at` from `data`.
+@inline
+priv fn load_f32_le(data: [u8], at: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(data, at))
+}
+
+/// Reads a column-major 4x4 matrix (64 bytes) from `data[at..at + 64]`.
+pub fn read_mat4_le(data: [u8], at: u64) -> core.Mat4 {
+    core.Mat4 {
+        c0: core.Vec4.new(
+            load_f32_le(data, at),
+            load_f32_le(data, at + 4u64),
+            load_f32_le(data, at + 8u64),
+            load_f32_le(data, at + 12u64),
+        ),
+        c1: core.Vec4.new(
+            load_f32_le(data, at + 16u64),
+            load_f32_le(data, at + 20u64),
+            load_f32_le(data, at + 24u64),
+            load_f32_le(data, at + 28u64),
+        ),
+        c2: core.Vec4.new(
+            load_f32_le(data, at + 32u64),
+            load_f32_le(data, at + 36u64),
+            load_f32_le(data, at + 40u64),
+            load_f32_le(data, at + 44u64),
+        ),
+        c3: core.Vec4.new(
+            load_f32_le(data, at + 48u64),
+            load_f32_le(data, at + 52u64),
+            load_f32_le(data, at + 56u64),
+            load_f32_le(data, at + 60u64),
+        ),
+    }
+}
+
+/// Reads a single vertex on demand from zero-copy `.mdl` bytes.
+pub fn read_mdl_vertex(data: [u8], sub: MdlSubmesh, vertex_index: u64) -> MdlVertex {
+    let flags = sub.vertex_flags
+    let p = sub.vertex_data_offset + vertex_index * sub.vertex_stride.to_u64()
+    let pos = core.Vec3.new(0.0, 0.0, 0.0)
+    if (flags & MDL_VFLAG_POSITION) != 0u32 {
+        pos = core.Vec3.new(load_f32_le(data, p), load_f32_le(data, p + 4u64), load_f32_le(data, p + 8u64))
+        p += 12u64
+    }
+    if (flags & MDL_VFLAG_POSITION4) != 0u32 {
+        if (flags & MDL_VFLAG_POSITION) == 0u32 {
+            pos = core.Vec3.new(load_f32_le(data, p), load_f32_le(data, p + 4u64), load_f32_le(data, p + 8u64))
+        }
+        p += 16u64
+    }
+    let norm = core.Vec3.new(0.0, 0.0, 1.0)
+    if (flags & MDL_VFLAG_NORMAL) != 0u32 {
+        norm = core.Vec3.new(load_f32_le(data, p), load_f32_le(data, p + 4u64), load_f32_le(data, p + 8u64))
+        p += 12u64
+    }
+    let tan = core.Vec4.new(1.0, 0.0, 0.0, 1.0)
+    if (flags & MDL_VFLAG_TANGENT4) != 0u32 {
+        tan = core.Vec4.new(
+            load_f32_le(data, p),
+            load_f32_le(data, p + 4u64),
+            load_f32_le(data, p + 8u64),
+            load_f32_le(data, p + 12u64),
+        )
+        p += 16u64
+    }
+    let bi0: u32 = 0u32
+    let bi1: u32 = 0u32
+    let bi2: u32 = 0u32
+    let bi3: u32 = 0u32
+    if (flags & MDL_VFLAG_BLEND_INDICES) != 0u32 {
+        bi0 = std.bytes.load_u32_le(data, p)
+        bi1 = std.bytes.load_u32_le(data, p + 4u64)
+        bi2 = std.bytes.load_u32_le(data, p + 8u64)
+        bi3 = std.bytes.load_u32_le(data, p + 12u64)
+        p += 16u64
+    }
+    let bw = core.Vec4.new(1.0, 0.0, 0.0, 0.0)
+    if (flags & MDL_VFLAG_BLEND_WEIGHTS) != 0u32 {
+        bw = core.Vec4.new(
+            load_f32_le(data, p),
+            load_f32_le(data, p + 4u64),
+            load_f32_le(data, p + 8u64),
+            load_f32_le(data, p + 12u64),
+        )
+        p += 16u64
+    }
+    let uv = core.Vec2.new(0.0, 0.0)
+    let uv_extra = core.Vec2.new(0.0, 0.0)
+    if (flags & MDL_VFLAG_TEXCOORD) != 0u32 {
+        uv = core.Vec2.new(load_f32_le(data, p), load_f32_le(data, p + 4u64))
+        p += 8u64
+    }
+    if (flags & MDL_VFLAG_TEXCOORD_VEC4) != 0u32 {
+        uv = core.Vec2.new(load_f32_le(data, p), load_f32_le(data, p + 4u64))
+        uv_extra = core.Vec2.new(load_f32_le(data, p + 8u64), load_f32_le(data, p + 12u64))
+    }
+    MdlVertex {
+        position: pos,
+        normal: norm,
+        tangent: tan,
+        tex_coord: uv,
+        tex_coord_extra: uv_extra,
+        blend_idx0: bi0,
+        blend_idx1: bi1,
+        blend_idx2: bi2,
+        blend_idx3: bi3,
+        blend_weights: bw,
+    }
+}
+
+/// Reads a single `u16` triangle index from `sub`.
+@inline
+pub fn read_mdl_index(data: [u8], sub: MdlSubmesh, index_i: u64) -> u16 {
+    std.bytes.load_u16_le(data, sub.index_data_offset + index_i * 2u64)
+}
+
+/// Reads a single TRS keyframe (`36` bytes) from a bone track span.
+@inline
+pub fn read_bone_keyframe(data: [u8], span: MdlTrackSpan, frame_i: u64) -> MdlBoneKeyframe {
+    let p = span.data_offset + frame_i * 36u64
+    MdlBoneKeyframe {
+        position: core.Vec3.new(load_f32_le(data, p), load_f32_le(data, p + 4u64), load_f32_le(data, p + 8u64)),
+        rotation: core.Vec3.new(load_f32_le(data, p + 12u64), load_f32_le(data, p + 16u64), load_f32_le(data, p + 20u64)),
+        scale: core.Vec3.new(load_f32_le(data, p + 24u64), load_f32_le(data, p + 28u64), load_f32_le(data, p + 32u64)),
+    }
+}
+
+/// Reads a single scalar `f32` sample from an extra/alpha/morph track span.
+@inline
+pub fn read_track_f32(data: [u8], span: MdlTrackSpan, frame_i: u64) -> f32 {
+    load_f32_le(data, span.data_offset + frame_i * 4u64)
+}
+
+/// Returns a bone's bind-pose local matrix.
+@inline
+pub fn read_bone_bind_matrix(data: [u8], bone: MdlBone) -> core.Mat4 {
+    read_mat4_le(data, bone.bind_matrix_offset)
+}
+
+/// Returns a bone's assembled `default_local_pose` matrix when present.
+@inline
+pub fn read_default_local_pose(data: [u8], skel: MdlSkeleton, bone_i: u64) -> Option<core.Mat4> {
+    if !skel.has_default_local_poses || bone_i >= skel.bones.len() {
+        return .None
+    }
+    .Some(read_mat4_le(data, skel.default_poses_offset + bone_i * 64u64))
+}
+
+/// Returns the zero-copy raw byte slice for `sub.vertex_data`.
+@inline
+pub fn submesh_vertex_bytes(data: [u8], sub: MdlSubmesh) -> [u8] {
+    data[sub.vertex_data_offset..sub.vertex_data_offset + sub.vertex_data_len]
+}
+
+/// Returns the zero-copy raw byte slice for `sub.index_data`.
+@inline
+pub fn submesh_index_bytes(data: [u8], sub: MdlSubmesh) -> [u8] {
+    data[sub.index_data_offset..sub.index_data_offset + sub.index_data_len]
+}
+
+/// Checks whether `data[at..at + 9]` is a valid `MDLS|MDAT|MDLA|MDMP` + 4 digits + `\0` header.
+@inline
+priv fn is_mdl_section_tag(data: [u8], at: u64) -> bool {
+    if data.len() < 9u64 || at > data.len() - 9u64 {
+        return false
+    }
+    if data[at] != 77u8 || data[at + 1u64] != 68u8 || data[at + 8u64] != 0u8 {
+        return false
+    }
+    let b2 = data[at + 2u64]
+    let b3 = data[at + 3u64]
+    let ok = (b2 == 76u8 && (b3 == 83u8 || b3 == 65u8))
+        || (b2 == 65u8 && b3 == 84u8)
+        || (b2 == 77u8 && b3 == 80u8)
+    if !ok {
+        return false
+    }
+    is_ascii_digit(data[at + 4u64])
+        && is_ascii_digit(data[at + 5u64])
+        && is_ascii_digit(data[at + 6u64])
+        && is_ascii_digit(data[at + 7u64])
+}
+
+/// Scans forward zero-alloc from `start` for the next `MDLS|MDAT|MDLA|MDMP` section tag.
+priv fn find_next_mdl_section(data: [u8], start: u64) -> Option<u64> {
+    let n = data.len()
+    if n < 9u64 || start > n - 9u64 {
+        return .None
+    }
+    let end = n - 9u64
+    let i: u64 = start
+    while i <= end {
+        if data[i] == 77u8 && is_mdl_section_tag(data, i) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn skip_submesh_trailer(mut r: core.SliceReader, mdlv_version: u32) fails { Error } {
+    if mdlv_version < 21u32 {
+        return
+    }
+    let has_second = r.read_u8() catch { e => fail map_core_error(e) }
+    if has_second != 0u8 {
+        let _unk = r.read_u32_le() catch { e => fail map_core_error(e) }
+        let blen = (r.read_u32_le() catch { e => fail map_core_error(e) }).to_u64()
+        r.skip(blen) catch { e => fail map_core_error(e) }
+    }
+    let has_parts = r.read_u8() catch { e => fail map_core_error(e) }
+    if has_parts != 0u8 {
+        let blen = (r.read_u32_le() catch { e => fail map_core_error(e) }).to_u64()
+        r.skip(blen) catch { e => fail map_core_error(e) }
+    }
+    if mdlv_version >= 23u32 {
+        r.skip(4u64) catch { e => fail map_core_error(e) }
+    }
+}
+
+/// Parses the submesh header, vertex span, and index span at `r` (shared by full parse & zero-alloc scan).
+priv fn read_submesh_header(
+    mut r: core.SliceReader,
+    mdlv_version: u32,
+    model_flags: u32,
+    material_count: u32,
+) -> MdlSubmesh fails { Error } {
+    let mat_off = r.pos()
+    let mat_bytes = r.read_cstr_nul_bytes(MDL_MAX_PATH_LEN) catch { e => fail map_core_error(e) }
+    let mat_len = mat_bytes.len()
+    let m: u32 = 1u32
+    while m < material_count {
+        let _ = r.read_cstr_nul_bytes(MDL_MAX_PATH_LEN) catch { e => fail map_core_error(e) }
+        m += 1u32
+    }
+    let submesh_kind = r.read_u32_le() catch { e => fail map_core_error(e) }
+    let blend_channel_count: u32 = 0u32
+    if submesh_kind == 2u32 {
+        blend_channel_count = r.read_u32_le() catch { e => fail map_core_error(e) }
+    }
+
+    let aabb_min = core.Vec3.new(0.0, 0.0, 0.0)
+    let aabb_max = core.Vec3.new(0.0, 0.0, 0.0)
+    let vertex_flags = model_flags
+    if mdlv_version >= 17u32 {
+        aabb_min = core.Vec3.new(
+            r.read_f32_le() catch { e => fail map_core_error(e) },
+            r.read_f32_le() catch { e => fail map_core_error(e) },
+            r.read_f32_le() catch { e => fail map_core_error(e) },
+        )
+        aabb_max = core.Vec3.new(
+            r.read_f32_le() catch { e => fail map_core_error(e) },
+            r.read_f32_le() catch { e => fail map_core_error(e) },
+            r.read_f32_le() catch { e => fail map_core_error(e) },
+        )
+        vertex_flags = r.read_u32_le() catch { e => fail map_core_error(e) }
+    } else if r.remaining() >= 4u64 {
+        let peek = r.peek_bytes(4u64) catch { e => fail map_core_error(e) }
+        if std.bytes.load_u32_le(peek, 0u64) == model_flags {
+            let _ = r.read_u32_le() catch { e => fail map_core_error(e) }
+        }
+    }
+
+    let unknown_bits = vertex_flags & (0xFFFF_FFFFu32 ^ MDL_KNOWN_VERTEX_FLAGS)
+    if unknown_bits != 0u32 {
+        fail .UnsupportedVertexFlags { flags: vertex_flags, unknown_bits }
+    }
+    let stride = mdl_vertex_stride(vertex_flags)
+    if stride == 0u32 {
+        fail .UnsupportedVertexFlags { flags: vertex_flags, unknown_bits: 0u32 }
+    }
+
+    let vlen = (r.read_u32_le() catch { e => fail map_core_error(e) }).to_u64()
+    if vlen > MDL_MAX_VERTEX_BYTES {
+        fail .LengthLimit { len: vlen, limit: MDL_MAX_VERTEX_BYTES }
+    }
+    if vlen % stride.to_u64() != 0u64 {
+        fail .InvalidParam { code: stride }
+    }
+    let voff = r.pos()
+    r.skip(vlen) catch { e => fail map_core_error(e) }
+
+    let ilen = (r.read_u32_le() catch { e => fail map_core_error(e) }).to_u64()
+    if ilen > MDL_MAX_INDEX_BYTES || (ilen & 1u64) != 0u64 {
+        fail .LengthLimit { len: ilen, limit: MDL_MAX_INDEX_BYTES }
+    }
+    let ioff = r.pos()
+    r.skip(ilen) catch { e => fail map_core_error(e) }
+
+    MdlSubmesh {
+        material_path_offset: mat_off,
+        material_path_len: mat_len,
+        submesh_kind,
+        blend_channel_count,
+        aabb_min,
+        aabb_max,
+        vertex_flags,
+        vertex_stride: stride,
+        vertex_count: (vlen / stride.to_u64()).to_u32(),
+        vertex_data_offset: voff,
+        vertex_data_len: vlen,
+        index_count: (ilen >> 1u64).to_u32(),
+        index_data_offset: ioff,
+        index_data_len: ilen,
+    }
+}
+
+priv fn parse_mdls(mut r: core.SliceReader) -> MdlSkeleton fails { Error } {
+    let magic = r.read_cstr_nul_bytes(MDL_MAX_MAGIC_LEN) catch { e => fail map_core_error(e) }
+    let mdls_version = match parse_tagged_version(magic, 77u8, 68u8, 76u8, 83u8) {
+        .Some(v) => v
+        .None => fail .UnsupportedMagic { code: 0x4D44_4C53u32 }
+    }
+    let section_end = (r.read_u32_le() catch { e => fail map_core_error(e) }).to_u64()
+    let bone_count = r.read_u32_le() catch { e => fail map_core_error(e) }
+    if bone_count > MDL_MAX_BONES {
+        fail .LengthLimit { len: bone_count.to_u64(), limit: MDL_MAX_BONES.to_u64() }
+    }
+    let bc = bone_count.to_u64()
+    let bones: Vec<MdlBone> = Vec.with_capacity<MdlBone>(bc)
+    let i: u64 = 0u64
+    while i < bc {
+        let name_off = r.pos()
+        let name_bytes = r.read_cstr_nul_bytes(MDL_MAX_PATH_LEN) catch { e => fail map_core_error(e) }
+        let name_len = name_bytes.len()
+        let flags = r.read_u32_le() catch { e => fail map_core_error(e) }
+        let parent = r.read_i32_le() catch { e => fail map_core_error(e) }
+        let mat_bytes = r.read_u32_le() catch { e => fail map_core_error(e) }
+        if mat_bytes != 64u32 {
+            fail .InvalidParam { code: mat_bytes }
+        }
+        let bind_off = r.pos()
+        r.skip(64u64) catch { e => fail map_core_error(e) }
+        let cons_off = r.pos()
+        let cons_bytes = r.read_cstr_nul_bytes(MDL_MAX_JSON_LEN) catch { e => fail map_core_error(e) }
+        let cons_len = cons_bytes.len()
+        bones.push(MdlBone {
+            name_offset: name_off,
+            name_len,
+            flags,
+            parent,
+            bind_matrix_offset: bind_off,
+            constraints_offset: cons_off,
+            constraints_len: cons_len,
+        })
+        i += 1u64
+    }
+
+    let has_default = false
+    let poses_off: u64 = 0u64
+    if section_end >= r.pos() && section_end - r.pos() >= 3u64 {
+        let _f0 = r.read_u8() catch { e => fail map_core_error(e) }
+        let _f1 = r.read_u8() catch { e => fail map_core_error(e) }
+        let flag = r.read_u8() catch { e => fail map_core_error(e) }
+        let needed = bc * 64u64
+        if flag != 0u8 && section_end >= r.pos() && section_end - r.pos() >= needed {
+            poses_off = r.pos()
+            r.skip(needed) catch { e => fail map_core_error(e) }
+            has_default = true
+        }
+    }
+    if section_end >= r.pos() && section_end <= r.len() {
+        r.seek(section_end) catch { e => fail map_core_error(e) }
+    }
+    MdlSkeleton { mdls_version, bones, has_default_local_poses: has_default, default_poses_offset: poses_off }
+}
+
+priv fn parse_mdat(mut r: core.SliceReader, mut attachments: Vec<MdlAttachment>) fails { Error } {
+    let magic = r.read_cstr_nul_bytes(MDL_MAX_MAGIC_LEN) catch { e => fail map_core_error(e) }
+    let _ver = match parse_tagged_version(magic, 77u8, 68u8, 65u8, 84u8) {
+        .Some(v) => v
+        .None => fail .UnsupportedMagic { code: 0x4D44_4154u32 }
+    }
+    let section_end = (r.read_u32_le() catch { e => fail map_core_error(e) }).to_u64()
+    let count = r.read_u16_le() catch { e => fail map_core_error(e) }
+    if count > MDL_MAX_ATTACHMENTS {
+        fail .LengthLimit { len: count.to_u64(), limit: MDL_MAX_ATTACHMENTS.to_u64() }
+    }
+    let c = count.to_u64()
+    attachments.reserve(c)
+    let i: u64 = 0u64
+    while i < c {
+        let bone_index = r.read_u16_le() catch { e => fail map_core_error(e) }
+        let name_off = r.pos()
+        let name_bytes = r.read_cstr_nul_bytes(MDL_MAX_PATH_LEN) catch { e => fail map_core_error(e) }
+        let name_len = name_bytes.len()
+        let mat_off = r.pos()
+        r.skip(64u64) catch { e => fail map_core_error(e) }
+        attachments.push(MdlAttachment {
+            bone_index,
+            name_offset: name_off,
+            name_len,
+            local_matrix_offset: mat_off,
+        })
+        i += 1u64
+    }
+    if section_end >= r.pos() && section_end <= r.len() {
+        r.seek(section_end) catch { e => fail map_core_error(e) }
+    }
+}
+
+priv fn parse_mdmp(mut r: core.SliceReader) -> MdlMorphs fails { Error } {
+    let _tag = r.read_bytes(9u64) catch { e => fail map_core_error(e) }
+    let section_end = (r.read_u32_le() catch { e => fail map_core_error(e) }).to_u64()
+    let target_count = r.read_u16_le() catch { e => fail map_core_error(e) }
+    let hash = r.read_u32_le() catch { e => fail map_core_error(e) }
+    let scale_raw = r.read_u32_le() catch { e => fail map_core_error(e) }
+    let scale = scale_raw.to_f32() / 32767.0
+    let tc = target_count.to_u64()
+    let targets: Vec<MdlMorphTarget> = Vec.with_capacity<MdlMorphTarget>(tc)
+    let i: u64 = 0u64
+    while i < tc {
+        let _id = r.read_u32_le() catch { e => fail map_core_error(e) }
+        let _unk = r.read_u32_le() catch { e => fail map_core_error(e) }
+        let name_off = r.pos()
+        let name_bytes = r.read_cstr_nul_bytes(1024u64) catch { e => fail map_core_error(e) }
+        let name_len = name_bytes.len()
+        let blen = (r.read_u32_le() catch { e => fail map_core_error(e) }).to_u64()
+        if blen > MDL_MAX_TRACK_BYTES || blen % 6u64 != 0u64 {
+            fail .LengthLimit { len: blen, limit: MDL_MAX_TRACK_BYTES }
+        }
+        let off_data = r.pos()
+        r.skip(blen) catch { e => fail map_core_error(e) }
+        let op_len = (r.read_u32_le() catch { e => fail map_core_error(e) }).to_u64()
+        let op_off = r.pos()
+        r.skip(op_len) catch { e => fail map_core_error(e) }
+        targets.push(MdlMorphTarget {
+            name_offset: name_off,
+            name_len,
+            offsets_data_offset: off_data,
+            offsets_count: (blen / 6u64).to_u32(),
+            opacity_offset: op_off,
+            opacity_len: op_len,
+        })
+        i += 1u64
+    }
+    if section_end >= r.pos() && section_end <= r.len() {
+        r.seek(section_end) catch { e => fail map_core_error(e) }
+    }
+    MdlMorphs { hash, scale, targets }
+}
+
+priv fn parse_mdla(
+    mut r: core.SliceReader,
+    mut animations: Vec<MdlAnimation>,
+    mut bone_tracks: Vec<MdlTrackSpan>,
+    mut extra_tracks: Vec<MdlTrackSpan>,
+    mut alpha_tracks: Vec<MdlTrackSpan>,
+    mut morph_tracks: Vec<MdlMorphTrack>,
+) fails { Error } {
+    let magic = r.read_cstr_nul_bytes(MDL_MAX_MAGIC_LEN) catch { e => fail map_core_error(e) }
+    let mdla_version = match parse_tagged_version(magic, 77u8, 68u8, 76u8, 65u8) {
+        .Some(v) => v
+        .None => fail .UnsupportedMagic { code: 0x4D44_4C41u32 }
+    }
+    let section_end = (r.read_u32_le() catch { e => fail map_core_error(e) }).to_u64()
+    let anim_count = r.read_u32_le() catch { e => fail map_core_error(e) }
+    if anim_count > MDL_MAX_ANIMATIONS {
+        fail .LengthLimit { len: anim_count.to_u64(), limit: MDL_MAX_ANIMATIONS.to_u64() }
+    }
+    let ac = anim_count.to_u64()
+    animations.reserve(ac)
+    let ai: u64 = 0u64
+    while ai < ac {
+        let id = r.read_u32_le() catch { e => fail map_core_error(e) }
+        let _unk0 = r.read_u32_le() catch { e => fail map_core_error(e) }
+        let name_off = r.pos()
+        let name_bytes = r.read_cstr_nul_bytes(MDL_MAX_PATH_LEN) catch { e => fail map_core_error(e) }
+        let name_len = name_bytes.len()
+        let mode_bytes = r.read_cstr_nul_bytes(MDL_MAX_MAGIC_LEN) catch { e => fail map_core_error(e) }
+        let mode = parse_anim_mode(mode_bytes)
+        let fps = r.read_f32_le() catch { e => fail map_core_error(e) }
+        let frame_count = r.read_u32_le() catch { e => fail map_core_error(e) }
+        let _unk1 = r.read_u32_le() catch { e => fail map_core_error(e) }
+        let bone_track_count = r.read_u32_le() catch { e => fail map_core_error(e) }
+        if bone_track_count > MDL_MAX_BONES {
+            fail .LengthLimit { len: bone_track_count.to_u64(), limit: MDL_MAX_BONES.to_u64() }
+        }
+
+        let bt_start = bone_tracks.len().to_u32()
+        let btc = bone_track_count.to_u64()
+        bone_tracks.reserve(btc)
+        let bi: u64 = 0u64
+        while bi < btc {
+            let _tunk = r.read_u32_le() catch { e => fail map_core_error(e) }
+            let blen = (r.read_u32_le() catch { e => fail map_core_error(e) }).to_u64()
+            if blen > MDL_MAX_TRACK_BYTES || blen % 36u64 != 0u64 {
+                fail .LengthLimit { len: blen, limit: MDL_MAX_TRACK_BYTES }
+            }
+            let doff = r.pos()
+            r.skip(blen) catch { e => fail map_core_error(e) }
+            bone_tracks.push(MdlTrackSpan { data_offset: doff, data_len: blen, count: (blen / 36u64).to_u32() })
+            bi += 1u64
+        }
+
+        let extra_track_count = r.read_u32_le() catch { e => fail map_core_error(e) }
+        if extra_track_count > MDL_MAX_BONES {
+            fail .LengthLimit { len: extra_track_count.to_u64(), limit: MDL_MAX_BONES.to_u64() }
+        }
+        let et_start = extra_tracks.len().to_u32()
+        let etc = extra_track_count.to_u64()
+        extra_tracks.reserve(etc)
+        let ei: u64 = 0u64
+        while ei < etc {
+            let _eunk = r.read_u32_le() catch { e => fail map_core_error(e) }
+            let blen = (r.read_u32_le() catch { e => fail map_core_error(e) }).to_u64()
+            if blen > MDL_MAX_TRACK_BYTES || (blen & 3u64) != 0u64 {
+                fail .LengthLimit { len: blen, limit: MDL_MAX_TRACK_BYTES }
+            }
+            let doff = r.pos()
+            r.skip(blen) catch { e => fail map_core_error(e) }
+            extra_tracks.push(MdlTrackSpan { data_offset: doff, data_len: blen, count: (blen >> 2u64).to_u32() })
+            ei += 1u64
+        }
+
+        let at_start = alpha_tracks.len().to_u32()
+        let at_count: u32 = 0u32
+        let mt_start = morph_tracks.len().to_u32()
+        let mt_count: u32 = 0u32
+
+        if mdla_version >= 6u32 {
+            if section_end > r.pos() {
+                let has_alpha = r.read_u8() catch { e => fail map_core_error(e) }
+                if has_alpha != 0u8 {
+                    alpha_tracks.reserve(btc)
+                    let k: u64 = 0u64
+                    while k < btc {
+                        let _aunk = r.read_u32_le() catch { e => fail map_core_error(e) }
+                        let blen = (r.read_u32_le() catch { e => fail map_core_error(e) }).to_u64()
+                        if blen > MDL_MAX_TRACK_BYTES || (blen & 3u64) != 0u64 {
+                            fail .LengthLimit { len: blen, limit: MDL_MAX_TRACK_BYTES }
+                        }
+                        let doff = r.pos()
+                        r.skip(blen) catch { e => fail map_core_error(e) }
+                        alpha_tracks.push(MdlTrackSpan { data_offset: doff, data_len: blen, count: (blen >> 2u64).to_u32() })
+                        k += 1u64
+                    }
+                    at_count = bone_track_count
+                }
+            }
+            if section_end > r.pos() {
+                let has_morph = r.read_u8() catch { e => fail map_core_error(e) }
+                if has_morph != 0u8 {
+                    let morph_count = r.read_u32_le() catch { e => fail map_core_error(e) }
+                    if morph_count > MDL_MAX_BONES {
+                        fail .LengthLimit { len: morph_count.to_u64(), limit: MDL_MAX_BONES.to_u64() }
+                    }
+                    let mc: u64 = 0u64
+                    while mc < morph_count.to_u64() {
+                        let hash = r.read_u32_le() catch { e => fail map_core_error(e) }
+                        let tcount = r.read_u16_le() catch { e => fail map_core_error(e) }
+                        let ti: u64 = 0u64
+                        while ti < tcount.to_u64() {
+                            let target = r.read_u16_le() catch { e => fail map_core_error(e) }
+                            let blen = (r.read_u32_le() catch { e => fail map_core_error(e) }).to_u64()
+                            if blen > MDL_MAX_TRACK_BYTES || (blen & 3u64) != 0u64 {
+                                fail .LengthLimit { len: blen, limit: MDL_MAX_TRACK_BYTES }
+                            }
+                            let doff = r.pos()
+                            r.skip(blen) catch { e => fail map_core_error(e) }
+                            morph_tracks.push(MdlMorphTrack {
+                                hash,
+                                target,
+                                span: MdlTrackSpan { data_offset: doff, data_len: blen, count: (blen >> 2u64).to_u32() },
+                            })
+                            mt_count += 1u32
+                            ti += 1u64
+                        }
+                        mc += 1u64
+                    }
+                }
+            }
+            if section_end >= r.pos() && section_end - r.pos() >= 25u64 {
+                r.skip(24u64) catch { e => fail map_core_error(e) }
+                let has_extra = r.read_u8() catch { e => fail map_core_error(e) }
+                if has_extra != 0u8 {
+                    let x: u64 = 0u64
+                    while x < btc {
+                        let _xunk = r.read_u32_le() catch { e => fail map_core_error(e) }
+                        let blen = (r.read_u32_le() catch { e => fail map_core_error(e) }).to_u64()
+                        if blen > MDL_MAX_TRACK_BYTES {
+                            fail .LengthLimit { len: blen, limit: MDL_MAX_TRACK_BYTES }
+                        }
+                        r.skip(blen) catch { e => fail map_core_error(e) }
+                        x += 1u64
+                    }
+                }
+            }
+            if section_end >= r.pos() && section_end - r.pos() >= 4u64 {
+                r.skip(4u64) catch { e => fail map_core_error(e) }
+            }
+        } else {
+            let trailer: u64 = match mdla_version {
+                3u32 => 5u64
+                4u32 => 6u64
+                5u32 => 30u64
+                _ => 0u64
+            }
+            if section_end >= r.pos() && section_end - r.pos() >= trailer {
+                r.skip(trailer) catch { e => fail map_core_error(e) }
+            }
+        }
+
+        animations.push(MdlAnimation {
+            id,
+            name_offset: name_off,
+            name_len,
+            mode,
+            fps,
+            frame_count,
+            bone_track_start: bt_start,
+            bone_track_count,
+            extra_track_start: et_start,
+            extra_track_count,
+            alpha_track_start: at_start,
+            alpha_track_count: at_count,
+            morph_track_start: mt_start,
+            morph_track_count: mt_count,
+        })
+        ai += 1u64
+    }
+    if section_end >= r.pos() && section_end <= r.len() {
+        r.seek(section_end) catch { e => fail map_core_error(e) }
+    }
+}
+
+/// Zero-allocation header & section index scan for `.mdl` files (passes `@budget(max_heap_allocs: 0)`).
+pub fn scan_mdl_header(bytes: [u8]) -> MdlHeaderScan fails { Error } {
+    let r = core.SliceReader.new(bytes)
+    let magic = r.read_cstr_nul_bytes(MDL_MAX_MAGIC_LEN) catch { e => fail map_core_error(e) }
+    let mdlv_version = match parse_tagged_version(magic, 77u8, 68u8, 76u8, 86u8) {
+        .Some(v) => v
+        .None => fail .UnsupportedMagic { code: 0x4D44_4C56u32 }
+    }
+    let model_flags = r.read_u32_le() catch { e => fail map_core_error(e) }
+    let raw_mat_count = r.read_u32_le() catch { e => fail map_core_error(e) }
+    let material_count = if raw_mat_count == 0u32 { 1u32 } else { raw_mat_count }
+    if material_count > MDL_MAX_SUBMESHES {
+        fail .LengthLimit { len: material_count.to_u64(), limit: MDL_MAX_SUBMESHES.to_u64() }
+    }
+    let submesh_count = r.read_u32_le() catch { e => fail map_core_error(e) }
+    if submesh_count > MDL_MAX_SUBMESHES {
+        fail .LengthLimit { len: submesh_count.to_u64(), limit: MDL_MAX_SUBMESHES.to_u64() }
+    }
+
+    let first_kind: u32 = 0u32
+    let first_flags: u32 = 0u32
+    let first_stride: u32 = 0u32
+    let first_vcount: u32 = 0u32
+    let first_voff: u64 = 0u64
+    let first_icount: u32 = 0u32
+    let first_ioff: u64 = 0u64
+
+    let si: u32 = 0u32
+    while si < submesh_count {
+        let sub = read_submesh_header(mut r, mdlv_version, model_flags, material_count)?
+        if si == 0u32 {
+            first_kind = sub.submesh_kind
+            first_flags = sub.vertex_flags
+            first_stride = sub.vertex_stride
+            first_vcount = sub.vertex_count
+            first_voff = sub.vertex_data_offset
+            first_icount = sub.index_count
+            first_ioff = sub.index_data_offset
+        }
+        if si + 1u32 < submesh_count {
+            skip_submesh_trailer(mut r, mdlv_version)?
+        }
+        si += 1u32
+    }
+
+    let has_skeleton = false
+    let bone_count: u32 = 0u32
+    let attachment_count: u32 = 0u32
+    let animation_count: u32 = 0u32
+    let has_morphs = false
+
+    while r.remaining() >= 9u64 {
+        let pos = r.pos()
+        if eq4(bytes, pos, 77u8, 68u8, 76u8, 83u8) && is_mdl_section_tag(bytes, pos) {
+            r.skip(9u64) catch { e => fail map_core_error(e) }
+            let sec_end = (r.read_u32_le() catch { e => fail map_core_error(e) }).to_u64()
+            bone_count = r.read_u32_le() catch { e => fail map_core_error(e) }
+            has_skeleton = true
+            if sec_end > pos && sec_end <= bytes.len() {
+                r.seek(sec_end) catch { e => fail map_core_error(e) }
+            } else {
+                break
+            }
+        } else if eq4(bytes, pos, 77u8, 68u8, 65u8, 84u8) && is_mdl_section_tag(bytes, pos) {
+            r.skip(9u64) catch { e => fail map_core_error(e) }
+            let sec_end = (r.read_u32_le() catch { e => fail map_core_error(e) }).to_u64()
+            attachment_count += (r.read_u16_le() catch { e => fail map_core_error(e) }).to_u32()
+            if sec_end > pos && sec_end <= bytes.len() {
+                r.seek(sec_end) catch { e => fail map_core_error(e) }
+            } else {
+                break
+            }
+        } else if eq4(bytes, pos, 77u8, 68u8, 76u8, 65u8) && is_mdl_section_tag(bytes, pos) {
+            r.skip(9u64) catch { e => fail map_core_error(e) }
+            let sec_end = (r.read_u32_le() catch { e => fail map_core_error(e) }).to_u64()
+            animation_count += r.read_u32_le() catch { e => fail map_core_error(e) }
+            if sec_end > pos && sec_end <= bytes.len() {
+                r.seek(sec_end) catch { e => fail map_core_error(e) }
+            } else {
+                break
+            }
+        } else if eq4(bytes, pos, 77u8, 68u8, 77u8, 80u8) && is_mdl_section_tag(bytes, pos) {
+            r.skip(9u64) catch { e => fail map_core_error(e) }
+            let sec_end = (r.read_u32_le() catch { e => fail map_core_error(e) }).to_u64()
+            has_morphs = true
+            if sec_end > pos && sec_end <= bytes.len() {
+                r.seek(sec_end) catch { e => fail map_core_error(e) }
+            } else {
+                break
+            }
+        } else {
+            match find_next_mdl_section(bytes, pos + 1u64) {
+                .Some(next_at) => r.seek(next_at) catch { e => fail map_core_error(e) }
+                .None => break
+            }
+        }
+    }
+
+    MdlHeaderScan {
+        mdlv_version,
+        model_flags,
+        material_count,
+        submesh_count,
+        first_submesh_kind: first_kind,
+        first_vertex_flags: first_flags,
+        first_vertex_stride: first_stride,
+        first_vertex_count: first_vcount,
+        first_vertex_offset: first_voff,
+        first_index_count: first_icount,
+        first_index_offset: first_ioff,
+        has_skeleton,
+        bone_count,
+        attachment_count,
+        animation_count,
+        has_morphs,
+    }
+}
+
+/// Parses a full `.mdl` file zero-copy into offset descriptors and flat track pools.
+pub fn MdlFile.parse(bytes: [u8]) -> MdlFile fails { Error } {
+    let r = core.SliceReader.new(bytes)
+    let magic = r.read_cstr_nul_bytes(MDL_MAX_MAGIC_LEN) catch { e => fail map_core_error(e) }
+    let mdlv_version = match parse_tagged_version(magic, 77u8, 68u8, 76u8, 86u8) {
+        .Some(v) => v
+        .None => fail .UnsupportedMagic { code: 0x4D44_4C56u32 }
+    }
+    let model_flags = r.read_u32_le() catch { e => fail map_core_error(e) }
+    let raw_mat_count = r.read_u32_le() catch { e => fail map_core_error(e) }
+    let material_count = if raw_mat_count == 0u32 { 1u32 } else { raw_mat_count }
+    if material_count > MDL_MAX_SUBMESHES {
+        fail .LengthLimit { len: material_count.to_u64(), limit: MDL_MAX_SUBMESHES.to_u64() }
+    }
+    let submesh_count = r.read_u32_le() catch { e => fail map_core_error(e) }
+    if submesh_count > MDL_MAX_SUBMESHES {
+        fail .LengthLimit { len: submesh_count.to_u64(), limit: MDL_MAX_SUBMESHES.to_u64() }
+    }
+
+    let submeshes: Vec<MdlSubmesh> = Vec.with_capacity<MdlSubmesh>(submesh_count.to_u64())
+    let si: u32 = 0u32
+    while si < submesh_count {
+        let sub = read_submesh_header(mut r, mdlv_version, model_flags, material_count)?
+        if si + 1u32 < submesh_count {
+            skip_submesh_trailer(mut r, mdlv_version)?
+        }
+        submeshes.push(sub)
+        si += 1u32
+    }
+
+    let has_skeleton = false
+    let skeleton = MdlSkeleton {
+        mdls_version: 0u32,
+        bones: [],
+        has_default_local_poses: false,
+        default_poses_offset: 0u64,
+    }
+    let attachments: Vec<MdlAttachment> = []
+    let animations: Vec<MdlAnimation> = []
+    let bone_tracks: Vec<MdlTrackSpan> = []
+    let extra_tracks: Vec<MdlTrackSpan> = []
+    let alpha_tracks: Vec<MdlTrackSpan> = []
+    let morph_tracks: Vec<MdlMorphTrack> = []
+    let has_morphs = false
+    let morphs = MdlMorphs { hash: 0u32, scale: 0.0, targets: [] }
+
+    while r.remaining() >= 9u64 {
+        let pos = r.pos()
+        if eq4(bytes, pos, 77u8, 68u8, 76u8, 83u8) && is_mdl_section_tag(bytes, pos) {
+            skeleton = parse_mdls(mut r)?
+            has_skeleton = true
+        } else if eq4(bytes, pos, 77u8, 68u8, 65u8, 84u8) && is_mdl_section_tag(bytes, pos) {
+            parse_mdat(mut r, mut attachments)?
+        } else if eq4(bytes, pos, 77u8, 68u8, 76u8, 65u8) && is_mdl_section_tag(bytes, pos) {
+            // Preserve earlier clips if a later animation section is truncated or malformed.
+            let saved = r.pos()
+            let _ok = try {
+                parse_mdla(
+                    mut r,
+                    mut animations,
+                    mut bone_tracks,
+                    mut extra_tracks,
+                    mut alpha_tracks,
+                    mut morph_tracks,
+                )?
+                true
+            } catch {
+                Error.UnexpectedEof { .. } => false
+                Error.OutOfBounds { .. } => false
+                Error.InvalidUtf8 { .. } => false
+                Error.LengthLimit { .. } => false
+                Error.UnsupportedVersion { .. } => false
+                Error.UnsupportedMagic { .. } => false
+                Error.InvalidParam { .. } => false
+                e => fail e
+            }
+            if !_ok {
+                match find_next_mdl_section(bytes, saved + 1u64) {
+                    .Some(next_at) => r.seek(next_at) catch { e => fail map_core_error(e) }
+                    .None => break
+                }
+            }
+        } else if eq4(bytes, pos, 77u8, 68u8, 77u8, 80u8) && is_mdl_section_tag(bytes, pos) {
+            let saved = r.pos()
+            let _ok = try {
+                morphs = parse_mdmp(mut r)?
+                has_morphs = true
+                true
+            } catch {
+                Error.UnexpectedEof { .. } => false
+                Error.OutOfBounds { .. } => false
+                Error.InvalidUtf8 { .. } => false
+                Error.LengthLimit { .. } => false
+                Error.UnsupportedVersion { .. } => false
+                Error.UnsupportedMagic { .. } => false
+                Error.InvalidParam { .. } => false
+                e => fail e
+            }
+            if !_ok {
+                match find_next_mdl_section(bytes, saved + 1u64) {
+                    .Some(next_at) => r.seek(next_at) catch { e => fail map_core_error(e) }
+                    .None => break
+                }
+            }
+        } else {
+            match find_next_mdl_section(bytes, pos + 1u64) {
+                .Some(next_at) => r.seek(next_at) catch { e => fail map_core_error(e) }
+                .None => break
+            }
+        }
+    }
+
+    MdlFile {
+        mdlv_version,
+        model_flags,
+        submeshes,
+        has_skeleton,
+        skeleton,
+        attachments,
+        animations,
+        bone_tracks,
+        extra_tracks,
+        alpha_tracks,
+        morph_tracks,
+        has_morphs,
+        morphs,
+    }
+}
+
+/// Returns the first primary (`submesh_kind == 0`) submesh, falling back to `submeshes[0]`.
+@inline
+pub fn MdlFile.primary_submesh(mdl: MdlFile) -> Option<MdlSubmesh> {
+    let n = mdl.submeshes.len()
+    let i: u64 = 0u64
+    while i < n {
+        if mdl.submeshes[i].submesh_kind == 0u32 {
+            return .Some(mdl.submeshes[i])
+        }
+        i += 1u64
+    }
+    if n > 0u64 { .Some(mdl.submeshes[0u64]) } else { .None }
+}

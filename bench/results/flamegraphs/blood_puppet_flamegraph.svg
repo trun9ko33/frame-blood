@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 246" width="100%" height="246" data-fg="55885c" style="font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background:#0f172a; border-radius:8px;">
+<text x="14" y="24" fill="#f8fafc" font-size="14" font-weight="700">frame-blood: render-puppet (21-bone pose + 4096v LBS4 SIMD x 1000)</text>
+<text x="14" y="42" fill="#94a3b8" font-size="11">Blood v0.0.20 --opt 3 --lto thin --symbols — total Ir: 604,992,553</text>
+<g class="fg-frame" data-name="all" data-val="604992553"><title>all — 604,992,553 Ir (100.00%)</title><rect x="10.0" y="198" width="1179.5" height="17" rx="2" fill="#334155" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="211" fill="#f8fafc" font-size="10.5">all</text>
+</g>
+<g class="fg-frame" data-name="0x000000000001f530" data-val="604992553"><title>0x000000000001f530 — 604,992,553 Ir (100.00%)</title><rect x="10.0" y="180" width="1179.5" height="17" rx="2" fill="hsl(197,78%,57%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="193" fill="#f8fafc" font-size="10.5">0x000000000001f530</text>
+</g>
+<g class="fg-frame" data-name="(below main)" data-val="604992553"><title>(below main) — 604,992,553 Ir (100.00%)</title><rect x="10.0" y="162" width="1179.5" height="17" rx="2" fill="hsl(184,64%,57%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="175" fill="#f8fafc" font-size="10.5">(below main)</text>
+</g>
+<g class="fg-frame" data-name="main" data-val="604992553"><title>main — 604,992,553 Ir (100.00%)</title><rect x="10.0" y="144" width="1179.5" height="17" rx="2" fill="hsl(159,71%,51%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="157" fill="#f8fafc" font-size="10.5">main</text>
+</g>
+<g class="fg-frame" data-name="blood$harness_harness.main$6a344c793a05921fcbaf2339d7a35868" data-val="604992553"><title>blood$harness_harness.main$6a344c793a05921fcbaf2339d7a35868 — 604,992,553 Ir (100.00%)</title><rect x="10.0" y="126" width="1179.5" height="17" rx="2" fill="hsl(174,70%,42%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="139" fill="#f8fafc" font-size="10.5">blood$harness_harness.main$6a344c793a05921fcbaf2339d7a35868</text>
+</g>
+<g class="fg-frame" data-name="blood$harness_harness.run_one_2f61dc03582685e52595c5c66c2017382a5aa8f7$d2484788c212390808e36895a24da695" data-val="604992553"><title>blood$harness_harness.run_one_2f61dc03582685e52595c5c66c2017382a5aa8f7$d2484788c212390808e36895a24da695 — 604,992,553 Ir (100.00%)</title><rect x="10.0" y="108" width="1179.5" height="17" rx="2" fill="hsl(170,80%,54%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="121" fill="#f8fafc" font-size="10.5">blood$harness_harness.run_one_2f61dc03582685e52595c5c66c2017382a5aa8f7$d2484788c212390808e36895a24da695</text>
+</g>
+<g class="fg-frame" data-name="blood$harness_harness.bench_puppet_448cceb2d50346bd3f42358bef60fa665b2$7746c9759f289e3d958b9983c3a2cd6e" data-val="604992553"><title>blood$harness_harness.bench_puppet_448cceb2d50346bd3f42358bef60fa665b2$7746c9759f289e3d958b9983c3a2cd6e — 604,992,553 Ir (100.00%)</title><rect x="10.0" y="90" width="1179.5" height="17" rx="2" fill="hsl(188,70%,41%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="13.0" y="103" fill="#f8fafc" font-size="10.5">blood$harness_harness.bench_puppet_448cceb2d50346bd3f42358bef60fa665b2$7746c9759f289e3d958b9983c3a2cd6e</text>
+</g>
+<g class="fg-frame" data-name="blood$render_render.PuppetRig.evaluate_pose$c0bc1c5d7a5bd89979f688e24c7564f6" data-val="15148753"><title>blood$render_render.PuppetRig.evaluate_pose$c0bc1c5d7a5bd89979f688e24c7564f6 — 15,148,753 Ir (2.50%)</title><rect x="10.0" y="72" width="29.0" height="17" rx="2" fill="hsl(175,69%,46%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$render_render.compute_world_pose$06cd1a8de7f82555a252006b517d0395" data-val="2806501"><title>blood$render_render.compute_world_pose$06cd1a8de7f82555a252006b517d0395 — 2,806,501 Ir (0.46%)</title><rect x="10.0" y="54" width="5.0" height="17" rx="2" fill="hsl(179,58%,40%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$render_render.PuppetRig.pack_skin_std140$d67e1d1d7d9fec15950d876aec430e9c" data-val="3637502"><title>blood$render_render.PuppetRig.pack_skin_std140$d67e1d1d7d9fec15950d876aec430e9c — 3,637,502 Ir (0.60%)</title><rect x="39.5" y="72" width="6.6" height="17" rx="2" fill="hsl(185,59%,47%)" stroke="#0f172a" stroke-width="0.6"/>
+</g>
+<g class="fg-frame" data-name="blood$render_render.PuppetRig.skin_vertices_simd$8122885a31c276eff213c735481da5cb" data-val="586206298"><title>blood$render_render.PuppetRig.skin_vertices_simd$8122885a31c276eff213c735481da5cb — 586,206,298 Ir (96.89%)</title><rect x="46.6" y="72" width="1142.9" height="17" rx="2" fill="hsl(158,59%,53%)" stroke="#0f172a" stroke-width="0.6"/>
+<text x="49.6" y="85" fill="#f8fafc" font-size="10.5">blood$render_render.PuppetRig.skin_vertices_simd$8122885a31c276eff213c735481da5cb</text>
+</g>
+<text x="14" y="236" fill="#64748b" font-size="10">Hover any bar for exact symbol &amp; instruction count (Valgrind Callgrind Ir).</text>
+</svg>

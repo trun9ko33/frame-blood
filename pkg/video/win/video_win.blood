@@ -1,0 +1,38 @@
+/// Windows-only bindings documentation mirroring `pkg/video/c/video_win.h`.
+/// Isolated under `pkg/video/win/` so Linux builds never link Media Foundation or D3D libraries.
+namespace video
+
+/// Status codes returned by `fb_mf_player_*` and `fb_mpv_player_*` in `pkg/video/c/video_win.c`.
+pub enum WinVideoStatus {
+    Ok
+    InvalidArg
+    MfInit
+    D3d
+    Open
+    Format
+    MpvMissing
+    MpvInit
+    OutOfMemory
+}
+
+pub fn win_video_status_from_i32(code: i32) -> WinVideoStatus {
+    if code == 0i32 {
+        .Ok
+    } else if code == -1i32 {
+        .InvalidArg
+    } else if code == -2i32 {
+        .MfInit
+    } else if code == -3i32 {
+        .D3d
+    } else if code == -4i32 {
+        .Open
+    } else if code == -5i32 {
+        .Format
+    } else if code == -6i32 {
+        .MpvMissing
+    } else if code == -7i32 {
+        .MpvInit
+    } else {
+        .OutOfMemory
+    }
+}

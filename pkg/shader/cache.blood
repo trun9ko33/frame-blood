@@ -1,0 +1,377 @@
+/// Pure binary disk-cache wire format (`FBHL`) and zero-alloc in-memory warm lookup slab for `shader`.
+namespace shader
+
+priv const CACHE_MAGIC: u32 = 0x4C48_4246u32
+priv const CACHE_FORMAT_VERSION: u32 = 1u32
+priv const CACHE_MAX_STR: u64 = 16_777_216u64
+priv const CACHE_MAX_ENTRIES: u32 = 4096u32
+
+/// Writes a deterministic cache filename (`fb-hlsl-v1_<vs|fs>_<hi16><lo16>.fbhl`) into `out`.
+pub fn cache_filename_into(key: core.Hash128, stage: Stage, mut out: std.bytes.Bytes) {
+    out.push_str(SHADER_CACHE_VERSION)
+    match stage {
+        .Vertex => out.push_str("_vs_")
+        .Fragment => out.push_str("_fs_")
+    }
+    out.push_hex(key.hi, 16u64, .Lower)
+    out.push_hex(key.lo, 16u64, .Lower)
+    out.push_str(".fbhl")
+}
+
+/// Returns the cache filename string for a `(key, stage)` pair.
+pub fn cache_filename(key: core.Hash128, stage: Stage) -> str {
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    cache_filename_into(key, stage, mut buf)
+    buf.to_str() ?? "fb-hlsl-v1.fbhl"
+}
+
+priv fn push_len_str(mut out: core.ScratchBuf, s: str) {
+    let b: [u8] = s
+    out.push_u32_le(b.len().to_u32())
+    out.push_bytes(b)
+}
+
+priv fn uniform_kind_to_u8(k: UniformKind) -> u8 {
+    match k {
+        .Float => 0u8
+        .Float2 => 1u8
+        .Float3 => 2u8
+        .Float4 => 3u8
+        .Int => 4u8
+        .Int2 => 5u8
+        .Int3 => 6u8
+        .Int4 => 7u8
+        .Uint => 8u8
+        .Bool => 9u8
+        .Mat2 => 10u8
+        .Mat3 => 11u8
+        .Mat4 => 12u8
+        .Mat4x3 => 13u8
+        .Mat3x4 => 14u8
+    }
+}
+
+priv fn uniform_kind_from_u8(v: u8) -> UniformKind fails { Error } {
+    match v {
+        0u8 => .Float
+        1u8 => .Float2
+        2u8 => .Float3
+        3u8 => .Float4
+        4u8 => .Int
+        5u8 => .Int2
+        6u8 => .Int3
+        7u8 => .Int4
+        8u8 => .Uint
+        9u8 => .Bool
+        10u8 => .Mat2
+        11u8 => .Mat3
+        12u8 => .Mat4
+        13u8 => .Mat4x3
+        14u8 => .Mat3x4
+        _ => fail .CacheCorrupt { code: 10u32 }
+    }
+}
+
+/// Serializes a `TranspileResult` into a compact binary cache blob with trailing FNV1a-64 checksum.
+pub fn cache_serialize(res: TranspileResult, mut out: core.ScratchBuf) {
+    let start = out.len()
+    out.push_u32_le(CACHE_MAGIC)
+    out.push_u32_le(CACHE_FORMAT_VERSION)
+    out.push_u64_le(res.cache_key.lo)
+    out.push_u64_le(res.cache_key.hi)
+    let r = res.reflection
+    let stage_byte: u8 = match r.stage {
+        .Vertex => 1u8
+        .Fragment => 2u8
+    }
+    let flags: u8 = (if r.uses_skinning { 1u8 } else { 0u8 })
+        | (if r.uses_audio { 2u8 } else { 0u8 })
+        | (if r.uses_ssao { 4u8 } else { 0u8 })
+    out.push_byte(stage_byte)
+    out.push_byte(flags)
+    out.push_u32_le(r.cbuffer_size)
+    out.push_u64_le(r.combo_mask)
+    push_len_str(mut out, r.entry_point)
+    push_len_str(mut out, r.module_label)
+    push_len_str(mut out, res.hlsl)
+
+    out.push_u32_le(r.uniforms.len().to_u32())
+    for u in r.uniforms {
+        push_len_str(mut out, u.name)
+        push_len_str(mut out, u.hlsl_type)
+        out.push_byte(uniform_kind_to_u8(u.kind))
+        let uflags: u8 = (if u.has_material_key { 1u8 } else { 0u8 })
+            | (if u.has_default { 2u8 } else { 0u8 })
+        out.push_byte(uflags)
+        out.push_u32_le(u.array_len)
+        out.push_u32_le(u.offset)
+        out.push_u32_le(u.size)
+        push_len_str(mut out, u.material_key)
+        out.push_f32_le(u.default_f32)
+    }
+
+    out.push_u32_le(r.samplers.len().to_u32())
+    for s in r.samplers {
+        push_len_str(mut out, s.name)
+        out.push_u32_le(s.slot)
+        out.push_u32_le(s.texture_reg)
+        out.push_u32_le(s.sampler_reg)
+        out.push_byte(if s.is_cube { 1u8 } else { 0u8 })
+        push_len_str(mut out, s.default_texture)
+        push_len_str(mut out, s.combo_name)
+    }
+
+    out.push_u32_le(r.inputs.len().to_u32())
+    for v in r.inputs {
+        push_len_str(mut out, v.name)
+        push_len_str(mut out, v.glsl_type)
+        push_len_str(mut out, v.hlsl_type)
+        push_len_str(mut out, v.semantic)
+        out.push_u32_le(v.semantic_index)
+    }
+
+    out.push_u32_le(r.outputs.len().to_u32())
+    for v in r.outputs {
+        push_len_str(mut out, v.name)
+        push_len_str(mut out, v.glsl_type)
+        push_len_str(mut out, v.hlsl_type)
+        push_len_str(mut out, v.semantic)
+        out.push_u32_le(v.semantic_index)
+    }
+
+    out.push_u32_le(r.combos.len().to_u32())
+    for c in r.combos {
+        push_len_str(mut out, c.name)
+        push_len_str(mut out, c.material)
+        out.push_u64_le(c.default_value.to_u64())
+    }
+
+    let payload = out.view_of()[start..out.len()]
+    let checksum = core.fnv1a_64(payload)
+    out.push_u64_le(checksum)
+}
+
+priv fn read_str_checked(mut sr: core.SliceReader) -> str fails { Error } {
+    try {
+        sr.read_len_prefixed_str(CACHE_MAX_STR)?
+    } catch {
+        core.Error.InvalidUtf8 { .. } => fail .InvalidUtf8
+        core.Error.LengthLimit { .. } => fail .CacheCorrupt { code: 2u32 }
+        _ => fail .CacheCorrupt { code: 3u32 }
+    }
+}
+
+priv fn read_u8_checked(mut sr: core.SliceReader) -> u8 fails { Error } {
+    try { sr.read_u8()? } catch { _ => fail .CacheCorrupt { code: 4u32 } }
+}
+
+priv fn read_u32_checked(mut sr: core.SliceReader) -> u32 fails { Error } {
+    try { sr.read_u32_le()? } catch { _ => fail .CacheCorrupt { code: 5u32 } }
+}
+
+priv fn read_u64_checked(mut sr: core.SliceReader) -> u64 fails { Error } {
+    try { sr.read_u64_le()? } catch { _ => fail .CacheCorrupt { code: 6u32 } }
+}
+
+priv fn read_f32_checked(mut sr: core.SliceReader) -> f32 fails { Error } {
+    try { sr.read_f32_le()? } catch { _ => fail .CacheCorrupt { code: 7u32 } }
+}
+
+/// Deserializes and validates a `TranspileResult` from binary cache bytes.
+pub fn cache_deserialize(data: [u8]) -> TranspileResult fails { Error } {
+    let total = data.len()
+    if total < 24u64 {
+        fail .CacheCorrupt { code: 1u32 }
+    }
+    let payload_len = total - 8u64
+    let payload = data[0u64..payload_len]
+    let expected = std.bytes.load_u64_le(data, payload_len)
+    if core.fnv1a_64(payload) != expected {
+        fail .CacheCorrupt { code: 8u32 }
+    }
+    let sr = core.SliceReader.new(payload)
+    let magic = read_u32_checked(mut sr)?
+    if magic != CACHE_MAGIC {
+        fail .CacheCorrupt { code: 9u32 }
+    }
+    let ver = read_u32_checked(mut sr)?
+    if ver != CACHE_FORMAT_VERSION {
+        fail .CacheCorrupt { code: 11u32 }
+    }
+    let key_lo = read_u64_checked(mut sr)?
+    let key_hi = read_u64_checked(mut sr)?
+    let stage_byte = read_u8_checked(mut sr)?
+    let stage = match stage_byte {
+        1u8 => Stage.Vertex
+        2u8 => Stage.Fragment
+        _ => fail .CacheCorrupt { code: 12u32 }
+    }
+    let flags = read_u8_checked(mut sr)?
+    let cbuffer_size = read_u32_checked(mut sr)?
+    let combo_mask = read_u64_checked(mut sr)?
+    let entry_point = read_str_checked(mut sr)?
+    let module_label = read_str_checked(mut sr)?
+    let hlsl = read_str_checked(mut sr)?
+
+    let ucount = read_u32_checked(mut sr)?
+    if ucount > CACHE_MAX_ENTRIES { fail .CacheCorrupt { code: 13u32 } }
+    let uniforms: Vec<ReflectedUniform> = Vec.with_capacity<ReflectedUniform>(ucount.to_u64())
+    for _i in 0u32..ucount {
+        let name = read_str_checked(mut sr)?
+        let hlsl_type = read_str_checked(mut sr)?
+        let kind = uniform_kind_from_u8(read_u8_checked(mut sr)?)?
+        let uflags = read_u8_checked(mut sr)?
+        let array_len = read_u32_checked(mut sr)?
+        let offset = read_u32_checked(mut sr)?
+        let size = read_u32_checked(mut sr)?
+        let material_key = read_str_checked(mut sr)?
+        let default_f32 = read_f32_checked(mut sr)?
+        uniforms.push(ReflectedUniform {
+            name,
+            hlsl_type,
+            kind,
+            array_len,
+            offset,
+            size,
+            material_key,
+            has_material_key: (uflags & 1u8) != 0u8,
+            default_f32,
+            has_default: (uflags & 2u8) != 0u8,
+        })
+    }
+
+    let scount = read_u32_checked(mut sr)?
+    if scount > CACHE_MAX_ENTRIES { fail .CacheCorrupt { code: 14u32 } }
+    let samplers: Vec<ReflectedSampler> = Vec.with_capacity<ReflectedSampler>(scount.to_u64())
+    for _i in 0u32..scount {
+        let name = read_str_checked(mut sr)?
+        let slot = read_u32_checked(mut sr)?
+        let texture_reg = read_u32_checked(mut sr)?
+        let sampler_reg = read_u32_checked(mut sr)?
+        let is_cube = read_u8_checked(mut sr)? != 0u8
+        let default_texture = read_str_checked(mut sr)?
+        let combo_name = read_str_checked(mut sr)?
+        samplers.push(ReflectedSampler {
+            name,
+            slot,
+            texture_reg,
+            sampler_reg,
+            is_cube,
+            default_texture,
+            combo_name,
+        })
+    }
+
+    let icount = read_u32_checked(mut sr)?
+    if icount > CACHE_MAX_ENTRIES { fail .CacheCorrupt { code: 15u32 } }
+    let inputs: Vec<ReflectedVarying> = Vec.with_capacity<ReflectedVarying>(icount.to_u64())
+    for _i in 0u32..icount {
+        let name = read_str_checked(mut sr)?
+        let glsl_type = read_str_checked(mut sr)?
+        let hlsl_type = read_str_checked(mut sr)?
+        let semantic = read_str_checked(mut sr)?
+        let semantic_index = read_u32_checked(mut sr)?
+        inputs.push(ReflectedVarying { name, glsl_type, hlsl_type, semantic, semantic_index })
+    }
+
+    let ocount = read_u32_checked(mut sr)?
+    if ocount > CACHE_MAX_ENTRIES { fail .CacheCorrupt { code: 16u32 } }
+    let outputs: Vec<ReflectedVarying> = Vec.with_capacity<ReflectedVarying>(ocount.to_u64())
+    for _i in 0u32..ocount {
+        let name = read_str_checked(mut sr)?
+        let glsl_type = read_str_checked(mut sr)?
+        let hlsl_type = read_str_checked(mut sr)?
+        let semantic = read_str_checked(mut sr)?
+        let semantic_index = read_u32_checked(mut sr)?
+        outputs.push(ReflectedVarying { name, glsl_type, hlsl_type, semantic, semantic_index })
+    }
+
+    let ccount = read_u32_checked(mut sr)?
+    if ccount > CACHE_MAX_ENTRIES { fail .CacheCorrupt { code: 17u32 } }
+    let combos: Vec<ComboDecl> = Vec.with_capacity<ComboDecl>(ccount.to_u64())
+    for _i in 0u32..ccount {
+        let name = read_str_checked(mut sr)?
+        let material = read_str_checked(mut sr)?
+        let default_value = read_u64_checked(mut sr)?.to_i64()
+        combos.push(ComboDecl { name, material, default_value })
+    }
+
+    if !sr.is_empty() {
+        fail .CacheCorrupt { code: 18u32 }
+    }
+
+    TranspileResult {
+        hlsl,
+        reflection: ShaderReflection {
+            stage,
+            entry_point,
+            module_label,
+            uniforms,
+            cbuffer_size,
+            samplers,
+            inputs,
+            outputs,
+            combos,
+            combo_mask,
+            uses_skinning: (flags & 1u8) != 0u8,
+            uses_audio: (flags & 2u8) != 0u8,
+            uses_ssao: (flags & 4u8) != 0u8,
+        },
+        cache_key: core.Hash128 { lo: key_lo, hi: key_hi },
+    }
+}
+
+/// Zero-alloc warm cache lookup entry indexing into `ShaderMemCache.slab`.
+@repr(C)
+@derive(Eq, Copy)
+pub struct CacheSlot {
+    pub key: core.Hash128
+    pub off: u64
+    pub len: u64
+}
+
+/// Packed single-slab in-memory shader cache for zero-allocation warm hits.
+pub struct ShaderMemCache {
+    pub slab: std.bytes.Bytes
+    pub slots: Vec<CacheSlot>
+}
+
+pub fn ShaderMemCache.new() -> ShaderMemCache {
+    ShaderMemCache {
+        slab: std.bytes.Bytes.with_capacity(65536u64),
+        slots: Vec.with_capacity<CacheSlot>(64u64),
+    }
+}
+
+/// Stores raw HLSL bytes or serialized `FBHL` payload under `key`.
+pub fn ShaderMemCache.insert(mut c: ShaderMemCache, key: core.Hash128, payload: [u8]) {
+    let n = c.slots.len()
+    for i in 0u64..n {
+        if c.slots[i].key == key {
+            return
+        }
+    }
+    let off = c.slab.len()
+    c.slab.push_bytes(payload)
+    c.slots.push(CacheSlot { key, off, len: payload.len() })
+}
+
+/// Zero-allocation warm lookup returning a borrowed `[u8]` slice into `c.slab`.
+pub fn ShaderMemCache.lookup(c: ShaderMemCache, key: core.Hash128) -> Option<[u8]> {
+    let n = c.slots.len()
+    for i in 0u64..n {
+        let s = c.slots[i]
+        if s.key == key {
+            return .Some(c.slab.view_of()[s.off..s.off + s.len])
+        }
+    }
+    .None
+}
+
+@inline
+pub fn ShaderMemCache.len(c: ShaderMemCache) -> u64 { c.slots.len() }
+
+pub fn ShaderMemCache.clear(mut c: ShaderMemCache) {
+    c.slab.clear()
+    c.slots.clear()
+}

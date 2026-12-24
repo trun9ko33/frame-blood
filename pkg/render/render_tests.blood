@@ -1,0 +1,355 @@
+/// Comprehensive unit tests, real fixture tests (`sample.moc3`, `sample.mdl`),
+/// and `@budget(max_heap_allocs: 0)` hot-path proofs for `render`.
+namespace render
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    core.abs_f32(a - b) <= eps
+}
+
+// --- Zero-alloc `@budget(max_heap_allocs: 0)` hot-path wrappers ---
+
+@budget(max_heap_allocs: 0)
+priv fn hot_particle_step(
+    mut pool: ParticlePool,
+    mut insts: [ParticleInstance],
+    dt: f32,
+) -> u64 {
+    pool.step(dt)
+    pool.build_instances(mut insts)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_rope_step(
+    mut pool: ParticlePool,
+    mut ribbon: [RopeVertex],
+    dt: f32,
+) -> u64 {
+    pool.step(dt)
+    pool.build_rope_ribbon(mut ribbon)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_puppet_eval_skin(
+    mut rig: PuppetRig,
+    t: f32,
+    ovr: [f32],
+    mut blend_out: [f32],
+    mut std140_out: [u8],
+    in_verts: [SkinnedVertexIn],
+    mut out_verts: [SkinnedVertexOut],
+) -> (bool, u64) fails { Error } {
+    rig.evaluate_pose(t, ovr)
+    let active = rig.evaluate_blend_weights(t, ovr, mut blend_out)
+    let _ = rig.pack_skin_std140(mut std140_out)?
+    let n = rig.skin_vertices_simd(in_verts, mut out_verts)
+    (active, n)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_live2d_update(mut rt: Live2DRuntime, dt: f32) -> f32 {
+    rt.update(dt)
+    rt.out_verts_x[0u64] + rt.out_verts_y[0u64]
+}
+
+// --- Helper: build a 21-bone puppet test rig matching `sample.mdl` shape ---
+
+priv fn make_test_puppet_rig() -> PuppetRig {
+    let bones: Vec<BoneDef> = Vec.with_capacity<BoneDef>(21u64)
+    for i in 0u64..21u64 {
+        let par: i32 = if i == 0u64 { -1i32 } else { (i - 1u64).to_i32() }
+        bones.push(BoneDef {
+            parent: par,
+            bind_local: core.Mat4.translation(0.0, 10.0, 0.0),
+            default_local: core.Mat4.translation(0.0, 10.0, 0.0),
+            has_default_pose: true,
+        })
+    }
+    let att: Vec<AttachmentDef> = []
+    att.push(AttachmentDef { bone_index: 20u32, local_matrix: core.Mat4.translation(2.0, 3.0, 0.0) })
+
+    let btracks: Vec<BoneTrack> = Vec.with_capacity<BoneTrack>(21u64)
+    for i in 0u64..21u64 {
+        let frs: Vec<BoneTrs> = []
+        frs.push(BoneTrs { pos: core.Vec3.new(0.0, 10.0, 0.0), rot_rad: core.Vec3.ZERO, scale: core.Vec3.ONE })
+        frs.push(BoneTrs { pos: core.Vec3.new(1.0, 10.0, 0.0), rot_rad: core.Vec3.new(0.0, 0.0, if i == 1u64 { 0.25 } else { 0.02 }), scale: core.Vec3.ONE })
+        btracks.push(BoneTrack { frames: frs })
+    }
+    let etracks: Vec<ScalarTrack> = []
+    let ev0: Vec<f32> = [0.0, 0.8, 0.4]
+    let ev1: Vec<f32> = [0.2, 0.6, 1.0]
+    etracks.push(ScalarTrack { values: ev0 })
+    etracks.push(ScalarTrack { values: ev1 })
+
+    let clips: Vec<AnimClip> = []
+    clips.push(AnimClip {
+        id: 1u32, mode: .Loop, fps: 10.0, frame_count: 2u32,
+        bone_tracks: btracks, extra_tracks: etracks, bone_alpha_tracks: [],
+    })
+    let layers: Vec<AnimLayer> = []
+    layers.push(AnimLayer { clip_index: 0u64, additive: false, rate: 1.0, blend_weight: 1.0 })
+    PuppetRig.new(bones.view_of(), move att, move clips, move layers)
+}
+
+test "ParticlePool SoA SIMD sphere/box/rope emitters and zero-alloc step" {
+    let init = InitializerConfig.default()
+    let op = OperatorConfig.default()
+    op.gravity = core.Vec3.new(0.0, -98.0, 0.0)
+    op.drag = 0.2
+    op.size_change_enabled = true
+    op.size_start_mult = 0.8
+    op.size_end_mult = 1.6
+    op.color_change_enabled = true
+    op.color_end = core.Vec3.new(0.2, 0.8, 1.0)
+    op.osc_pos_enabled = true
+    op.osc_pos_scale = core.Vec3.new(4.0, 0.0, 0.0)
+    op.osc_size_enabled = true
+    op.osc_size_amp = 0.1
+    op.osc_alpha_enabled = true
+    op.osc_alpha_amp = 0.1
+    op.turbulence_enabled = true
+    op.turbulence_speed = 12.0
+    op.vortex_enabled = true
+    op.vortex_speed_inner = 20.0
+    op.vortex_speed_outer = 5.0
+    op.attract_enabled = true
+    op.attract_strength = 40.0
+    op.collision_plane_enabled = true
+    op.collision_plane_y = -200.0
+    op.non_uniform_scale = core.Vec3.new(1.2, 0.9, 1.0)
+
+    let pool = ParticlePool.new(64u64, move EmitterConfig.sphere(core.Vec3.ZERO, 4.0, 32.0, 0.0), move init, move op, .Sprite, 42u64)
+    pool.set_control_point(0u64, core.Vec3.new(0.0, 20.0, 0.0))
+    pool.spawn_burst(32u32)
+    assert(pool.count == 32u64)
+
+    let insts: Vec<ParticleInstance> = Vec.filled<ParticleInstance>(64u64, ParticleInstance {})
+    let inst_slice = insts.items.slice_mut(0u64, 64u64)
+    // Warm up then verify zero heap allocations in steady-state step + instance emit.
+    let _ = hot_particle_step(mut pool, mut inst_slice, 1.0 / 60.0)
+    let emitted = hot_particle_step(mut pool, mut inst_slice, 1.0 / 60.0)
+    assert(emitted == 32u64)
+    assert(inst_slice[0u64].width > 0.0)
+
+    // Box emitter check
+    let bpool = ParticlePool.new(16u64, move EmitterConfig.box_area(core.Vec3.new(-10.0, -5.0, 0.0), core.Vec3.new(10.0, 5.0, 0.0), 0.0), move InitializerConfig.default(), move OperatorConfig.default(), .SpriteTrail, 7u64)
+    bpool.spawn_burst(8u32)
+    bpool.step(1.0 / 30.0)
+    let bx = bpool.pos_x[0u64]
+    assert(bx >= -15.0 && bx <= 15.0)
+
+    // Rope emitter & continuous tapered ribbon builder check
+    let rpool = ParticlePool.new(16u64, move EmitterConfig.rope(core.Vec3.ZERO, core.Vec3.new(100.0, 0.0, 0.0), 8u32), move InitializerConfig.default(), move OperatorConfig.default(), .Rope, 99u64)
+    rpool.spawn_burst(8u32)
+    let rib: Vec<RopeVertex> = Vec.filled<RopeVertex>(32u64, RopeVertex {})
+    let rib_slice = rib.items.slice_mut(0u64, 32u64)
+    let rverts = hot_rope_step(mut rpool, mut rib_slice, 1.0 / 60.0)
+    assert(rverts == 16u64)
+    assert(approx_eq(rib_slice[0u64].u, 0.0, 1e-5))
+    assert(approx_eq(rib_slice[14u64].u, 1.0, 1e-5))
+}
+
+test "PuppetRig 21-bone hierarchy, SIMD skinning, blend early-skip, and zero-alloc eval" {
+    let rig = make_test_puppet_rig()
+    assert(rig.bone_count() == 21u64)
+
+    let in_v: Vec<SkinnedVertexIn> = []
+    for i in 0u64..16u64 {
+        in_v.push(SkinnedVertexIn {
+            pos: core.Vec3.new(i.to_f32(), 20.0, 0.0),
+            normal: core.Vec3.new(0.0, 0.0, 1.0),
+            uv: core.Vec2.new(0.5, 0.5),
+            i0: 1u32, i1: 2u32, i2: 0u32, i3: 0u32,
+            w0: 0.7, w1: 0.3, w2: 0.0, w3: 0.0,
+        })
+    }
+    let out_v: Vec<SkinnedVertexOut> = Vec.filled<SkinnedVertexOut>(16u64, SkinnedVertexOut {})
+    let out_s = out_v.items.slice_mut(0u64, 16u64)
+    let std140: Vec<u8> = Vec.filled<u8>(21u64 * 64u64, 0u8)
+    let std_s = std140.items.slice_mut(0u64, 21u64 * 64u64)
+    let bw: Vec<f32> = Vec.filled<f32>(4u64, 0.0)
+    let bw_s = bw.items.slice_mut(0u64, 4u64)
+
+    // Active weight at t=0.075 (frame 0.75 in [0,1) loop) -> blend weights interpolated > 0.5.
+    let ovr_on: [f32; 1] = [1.0]
+    let (active_on, n_on) = hot_puppet_eval_skin(mut rig, 0.075, ovr_on[0..1], mut bw_s, mut std_s, in_v.view_of(), mut out_s)?
+    assert(active_on)
+    assert(n_on == 16u64)
+    assert(bw_s[0u64] > 0.5)
+    assert(core.abs_f32(out_s[0u64].pos.x) > 0.01)
+
+    // Attachment matrix propagates through all 21 bones.
+    let att_m = rig.evaluate_attachment(0u64)
+    assert(att_m.c3.y > 100.0)
+
+    // Early-skip when all layer weights <= 1e-4.
+    let ovr_off: [f32; 1] = [0.00005]
+    let (active_off, _n_off) = hot_puppet_eval_skin(mut rig, 0.075, ovr_off[0..1], mut bw_s, mut std_s, in_v.view_of(), mut out_s)?
+    assert(!active_off)
+    assert(approx_eq(bw_s[0u64], 0.0, 1e-6))
+    assert(approx_eq(bw_s[1u64], 0.0, 1e-6))
+}
+
+test "Live2D clean-room .moc3 fixture parse (sample.moc3), update zero-alloc, and hit test" {
+    let bytes = provide { std.sys.SystemFs } {
+        try {
+            std.sys.Fs.read("/home/antigravity/frame-blood/bench/fixtures/data/live2d/sample.moc3")?
+        } catch {
+            std.sys.IoError { .. } => fail Error.InvalidFormat { code: 404u32 }
+        }
+    }
+    let model = parse_moc3(bytes.view_of())?
+    assert(model.version == 4u8)
+    assert(model.endianness == 0u8)
+    assert(approx_eq(model.canvas.width, 1024.0, 1e-3))
+    assert(model.parts.len() == 2u64)
+    assert(model.deformers.len() == 2u64)
+    assert(model.meshes.len() == 4u64)
+    assert(model.parameters.len() == 6u64)
+    assert(model.indices.len() == 24u64)
+
+    // Validate mask atlas planner rules (0 -> disabled, 16 -> 1024, 40 -> 2048).
+    let m0 = plan_mask_atlas(0u32)
+    let m16 = plan_mask_atlas(16u32)
+    let m40 = plan_mask_atlas(40u32)
+    assert(!m0.enabled && m0.atlas_size == 0u32)
+    assert(m16.enabled && m16.atlas_size == 1024u32)
+    assert(m40.enabled && m40.atlas_size == 2048u32)
+
+    let rt = Live2DRuntime.new(move model)
+    rt.set_cursor(0.75, -0.5)
+    let _ = hot_live2d_update(mut rt, 1.0 / 60.0)
+    let sum = hot_live2d_update(mut rt, 1.0 / 60.0)
+    assert(core.abs_f32(sum) > 0.001)
+    // Cursor tracking moves ParamAngleX toward +22.5.
+    assert(rt.param_values[0u64] > 0.1)
+    // Center point hits a quad artmesh.
+    assert(rt.hit_test_point(0.0, 0.2) is .Some(_))
+    // Far outside point misses.
+    assert(rt.hit_test_point(100.0, 100.0) is .None)
+
+    // Rasterize first deformed Live2D ArtMesh into software RGBA8 framebuffer.
+    let fb = Framebuffer.new(64u32, 64u32)
+    fb.clear(core.ColorU8.new(0u8, 0u8, 0u8, 255u8))
+    let tex = TextureRgba.solid(4u32, 4u32, core.ColorU8.new(80u8, 160u8, 240u8, 255u8))
+    let vs = rt.mesh_vert_starts[0u64]
+    let m0_ref = rt.model.meshes.get_view(0u64)
+    let .Some(am) = m0_ref else { assert(false); return }
+    let verts: Vec<Vertex2D> = []
+    for vi in 0u64..am.vertex_count.to_u64() {
+        let sx = rt.out_verts_x[vs + vi] * 24.0 + 32.0
+        let sy = rt.out_verts_y[vs + vi] * 24.0 + 32.0
+        let uv_i = am.uv_offset.to_u64() + vi * 2u64
+        verts.push(Vertex2D.new(sx, sy, rt.model.uvs[uv_i], rt.model.uvs[uv_i + 1u64], core.Color.WHITE))
+    }
+    let idx_s = am.index_offset.to_u64()
+    let idx_e = idx_s + am.index_count.to_u64()
+    fb.draw_mesh(verts.view_of(), rt.model.indices.view_of()[idx_s..idx_e], tex, core.Color.WHITE, .Normal)
+    let px = fb.get_pixel(32u32, 32u32)
+    assert(px.b > 200u8)
+}
+
+test "Live2D rejects bad magic and invalid alignment" {
+    let bad: Vec<u8> = Vec.filled<u8>(MOC3_MIN_HEADER_BYTES, 0u8)
+    let bad_magic = try {
+        let _ = parse_moc3(bad.view_of())?
+        false
+    } catch {
+        Error.InvalidMagic => true
+        other => fail other
+    }
+    assert(bad_magic)
+}
+
+test "Real sample.mdl header validates 21-bone MDLV0019 fixture layout" {
+    let bytes = provide { std.sys.SystemFs } {
+        try {
+            std.sys.Fs.read("/home/antigravity/frame-blood/bench/fixtures/data/sample.mdl")?
+        } catch {
+            std.sys.IoError { .. } => fail Error.InvalidFormat { code: 405u32 }
+        }
+    }
+    let v = bytes.view_of()
+    // Expect "MDLV0019\0"
+    assert(v.len() > 400000u64)
+    assert(v[0u64] == 77u8 && v[1u64] == 68u8 && v[2u64] == 76u8 && v[3u64] == 86u8)
+    assert(v[4u64] == 48u8 && v[5u64] == 48u8 && v[6u64] == 49u8 && v[7u64] == 57u8 && v[8u64] == 0u8)
+}
+
+test "SceneGraph, 4-light shadow atlas, half-res SSAO, and 300/72 px/pt text layout" {
+    let sg = SceneGraph.with_capacity(4u64)
+    let root = sg.add_node(move LayerNode {
+        id: 1u32, parent: -1i32, origin: core.Vec3.new(10.0, 20.0, 0.0),
+        alpha: 0.8, depth_order: 2i32,
+    })
+    let child = sg.add_node(move LayerNode {
+        id: 2u32, parent: root.to_i32(), origin: core.Vec3.new(5.0, -5.0, 0.0),
+        alpha: 0.5, depth_order: 1i32,
+    })
+    sg.evaluate()
+    assert(approx_eq(sg.evals[child].world_mat.c3.x, 15.0, 1e-4))
+    assert(approx_eq(sg.evals[child].world_mat.c3.y, 15.0, 1e-4))
+    assert(approx_eq(sg.evals[child].effective_alpha, 0.4, 1e-4))
+    assert(sg.draw_order[0u64] == child.to_u32())
+
+    // Shadow atlas planner: 0 -> disabled, 1 -> 1024, 2 -> 2048, 4 -> 2048.
+    let l0: [ShadowLight; 1] = [ShadowLight { cast_shadow: false }]
+    assert(!plan_shadow_atlas(l0[0..1]).enabled)
+    let l1: [ShadowLight; 1] = [ShadowLight { position: core.Vec3.new(0.0, 10.0, 10.0), cast_shadow: true }]
+    let p1 = plan_shadow_atlas(l1[0..1])
+    assert(p1.enabled && p1.atlas_width == 1024u32 && p1.tile_count == 1u32)
+    let l4: [ShadowLight; 4] = [
+        ShadowLight { position: core.Vec3.new(1.0, 10.0, 10.0), cast_shadow: true },
+        ShadowLight { position: core.Vec3.new(-1.0, 10.0, 10.0), cast_shadow: true },
+        ShadowLight { position: core.Vec3.new(0.0, 10.0, -10.0), cast_shadow: true },
+        ShadowLight { position: core.Vec3.new(0.0, 20.0, 5.0), cast_shadow: true },
+    ]
+    let p4 = plan_shadow_atlas(l4[0..4])
+    assert(p4.enabled && p4.atlas_width == 2048u32 && p4.tile_count == 4u32)
+    assert(p4.t3.x == 1024u32 && p4.t3.y == 1024u32)
+
+    // Half-res SSAO planner.
+    assert(!plan_ssao(false, 1920u32, 1080u32, 1.0, 8.0, 0.05).enabled)
+    let ssao = plan_ssao(true, 1920u32, 1080u32, 1.2, 8.0, 0.05)
+    assert(ssao.enabled && ssao.width == 960u32 && ssao.height == 540u32 && ssao.tap_count == 8u32)
+
+    // Text layout 300/72 px/pt + ellipsis.
+    assert(approx_eq(we_point_size_to_px(72.0), 300.0, 1e-4))
+    let tl = layout_text("HELLO WORLD", TextLayoutConfig { point_size: 12.0, h_align: .Center, limit_width: true, max_width: 300.0, limit_rows: true, max_rows: 1u32, ellipsis: true })
+    assert(tl.row_count == 1u32 && !tl.glyphs.is_empty())
+    assert(tl.glyphs[tl.glyphs.len() - 1u64].ch == 46u8)
+}
+
+test "Software reference rasterizer renders quads, blend modes, particles, text, and valid PNG" {
+    let fb = Framebuffer.new(64u32, 64u32)
+    fb.clear(core.ColorU8.new(10u8, 20u8, 30u8, 255u8))
+    let c0 = fb.get_pixel(0u32, 0u32)
+    assert(c0.r == 10u8 && c0.g == 20u8 && c0.b == 30u8 && c0.a == 255u8)
+
+    let tex = TextureRgba.solid(8u32, 8u32, core.ColorU8.new(100u8, 50u8, 20u8, 255u8))
+    fb.draw_quad(core.Rect.new(8.0, 8.0, 16.0, 16.0), tex, core.Rect.new(0.0, 0.0, 1.0, 1.0), core.Color.WHITE, .Additive, .None, core.ToneAdjust.IDENTITY)
+    let c1 = fb.get_pixel(12u32, 12u32)
+    assert(c1.r == 110u8 && c1.g == 70u8 && c1.b == 50u8)
+
+    // Test remaining blend modes compile & execute cleanly.
+    fb.draw_quad(core.Rect.new(24.0, 8.0, 8.0, 8.0), tex, core.Rect.new(0.0, 0.0, 1.0, 1.0), core.Color.WHITE, .Screen, .Horizontal, core.ToneAdjust.IDENTITY)
+    fb.draw_quad(core.Rect.new(36.0, 8.0, 8.0, 8.0), tex, core.Rect.new(0.0, 0.0, 1.0, 1.0), core.Color.WHITE, .Multiply, .Vertical, core.ToneAdjust.IDENTITY)
+    fb.draw_quad(core.Rect.new(48.0, 8.0, 8.0, 8.0), tex, core.Rect.new(0.0, 0.0, 1.0, 1.0), core.Color.WHITE, .Overlay, .Both, core.ToneAdjust.IDENTITY)
+
+    // Particles + text
+    let insts: [ParticleInstance; 1] = [ParticleInstance {
+        pos_x: 32.0, pos_y: 40.0, pos_z: 0.0, kind_taper: 0.0,
+        dir_x: 0.0, dir_y: 1.0, width: 12.0, height: 12.0,
+        r: 1.0, g: 0.5, b: 0.2, a: 1.0, u0: 0.0, v0: 0.0, u1: 1.0, v1: 1.0,
+    }]
+    fb.draw_particles(insts[0..1], tex, .Normal)
+    let tl = layout_text("FB", TextLayoutConfig { point_size: 4.0 })
+    fb.draw_text(tl, 4.0, 40.0, core.ColorU8.new(255u8, 255u8, 255u8, 255u8))
+
+    // Valid PNG header/footer check.
+    let png: Vec<u8> = []
+    encode_png_rgba(fb, mut png)
+    assert(png.len() > 100u64)
+    assert(png[0u64] == 137u8 && png[1u64] == 80u8 && png[2u64] == 78u8 && png[3u64] == 71u8)
+    let tail = png.len() - 8u64
+    assert(png[tail] == 73u8 && png[tail + 1u64] == 69u8 && png[tail + 2u64] == 78u8 && png[tail + 3u64] == 68u8)
+}

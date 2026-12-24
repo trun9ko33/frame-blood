@@ -1,0 +1,110 @@
+/// Shared error, blend mode, geometry, and vertex/instance types for `render`.
+namespace render
+
+/// Structured error returned by `render` parsers and planners.
+@derive(Eq, Copy)
+pub enum Error {
+    UnexpectedEof { offset: u64 }
+    OutOfBounds { offset: u64, needed: u64, remaining: u64 }
+    InvalidMagic
+    UnsupportedVersion { version: u32 }
+    UnsupportedEndianness { flag: u8 }
+    InvalidAlignment { offset: u64 }
+    InvalidUtf8 { offset: u64 }
+    InvalidCount { count: u64, limit: u64 }
+    InvalidIndex { index: u64, len: u64 }
+    InvalidFormat { code: u32 }
+    BufferTooSmall { needed: u64, available: u64 }
+    CapacityExceeded { needed: u64, cap: u64 }
+}
+
+/// Layer/drawable blending modes supported by the scene graph and reference rasterizer.
+@derive(Eq, Copy)
+pub enum BlendMode {
+    Normal
+    Additive
+    Screen
+    Multiply
+    Overlay
+    Translucent
+}
+
+/// Converts a `core.Error` from binary reading into `render.Error`.
+@inline
+pub fn map_core_err(e: core.Error) -> Error {
+    match e {
+        .UnexpectedEof { offset } => .UnexpectedEof { offset }
+        .OutOfBounds { offset, needed, remaining } => .OutOfBounds { offset, needed, remaining }
+        .InvalidUtf8 { offset } => .InvalidUtf8 { offset }
+        .LengthLimit { len, limit } => .InvalidCount { count: len, limit }
+        .InvalidFormat { code } => .InvalidFormat { code }
+        .Unsupported { code } => .InvalidFormat { code }
+        .Overflow => .InvalidFormat { code: 1u32 }
+        .InvalidAlign { align } => .InvalidAlignment { offset: align }
+        .ArenaFull { needed, available } => .BufferTooSmall { needed, available }
+    }
+}
+
+/// Reads a little-endian signed 16-bit integer from a `core.SliceReader`.
+@inline
+pub fn read_i16_le(mut sr: core.SliceReader) -> i16 fails { Error } {
+    let u = try { sr.read_u16_le()? } catch { e => fail map_core_err(e) }
+    u.to_i16()
+}
+
+/// Reads a little-endian unsigned 32-bit integer mapped to `render.Error`.
+@inline
+pub fn read_u32_le(mut sr: core.SliceReader) -> u32 fails { Error } {
+    try { sr.read_u32_le()? } catch { e => fail map_core_err(e) }
+}
+
+/// Reads a little-endian signed 32-bit integer mapped to `render.Error`.
+@inline
+pub fn read_i32_le(mut sr: core.SliceReader) -> i32 fails { Error } {
+    try { sr.read_i32_le()? } catch { e => fail map_core_err(e) }
+}
+
+/// Reads a little-endian `f32` mapped to `render.Error`.
+@inline
+pub fn read_f32_le(mut sr: core.SliceReader) -> f32 fails { Error } {
+    try { sr.read_f32_le()? } catch { e => fail map_core_err(e) }
+}
+
+/// Common 2D textured, tinted vertex used by the software rasterizer and mesh builders.
+@repr(C)
+@derive(Copy)
+pub struct Vertex2D {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub u: f32 = 0.0
+    pub v: f32 = 0.0
+    pub r: f32 = 1.0
+    pub g: f32 = 1.0
+    pub b: f32 = 1.0
+    pub a: f32 = 1.0
+}
+
+@inline
+pub fn Vertex2D.new(x: f32, y: f32, u: f32, v: f32, c: core.Color) -> Vertex2D {
+    Vertex2D { x, y, u, v, r: c.r, g: c.g, b: c.b, a: c.a }
+}
+
+/// Computes `x` clamped to `[0, 1]`.
+@inline
+pub fn clamp01(x: f32) -> f32 {
+    core.clamp_f32(x, 0.0, 1.0)
+}
+
+/// Rounds a float to the nearest `u32` (clamping negatives to `0`).
+@inline
+pub fn round_u32(x: f32) -> u32 {
+    if x <= 0.0 { 0u32 } else { (x + 0.5).to_u32() }
+}
+
+/// Converts a scalar `i32` modulo `m` into `[0, m)`.
+@inline
+pub fn wrap_i32(x: i32, m: i32) -> i32 {
+    if m <= 0i32 { return 0i32 }
+    let r = x % m
+    if r < 0i32 { r + m } else { r }
+}

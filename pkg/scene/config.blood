@@ -1,0 +1,783 @@
+/// Playlists, per-display assignments, settings (`sync_windows_wallpaper` defaults `true`),
+/// per-wallpaper audio/display/tone/flip/alignment overrides, and pure-Blood JSON serialization.
+namespace scene
+
+pub const SETTINGS_SCHEMA_VERSION: u32 = 1u32
+pub const MONITOR_PLAYLIST_OFF: str = "__off__"
+pub const MONITOR_PLAYLIST_ALL: str = "__all__"
+
+/// Action applied when a rule's executable is in the foreground.
+@derive(Eq, Copy)
+pub enum AppRuleAction {
+    Pause
+    KeepRunning
+    Mute
+}
+
+/// Per-application foreground playback/audio rule.
+pub struct AppRule {
+    pub exe_name: str
+    pub action: AppRuleAction
+}
+
+/// Per-wallpaper playback audio override.
+pub struct WallpaperAudioOverride {
+    pub muted: bool
+    pub has_volume: bool
+    pub volume: u8
+    pub has_music_path: bool
+    pub music_path: str
+}
+
+/// Per-wallpaper alignment, playback speed, color/tone, and flip overrides.
+pub struct WallpaperDisplayOverride {
+    pub alignment: str
+    pub playback_speed: f32
+    pub saturation: f32
+    pub hue: f32
+    pub brightness: f32
+    pub contrast: f32
+    pub gamma: f32
+    pub flip_x: bool
+    pub flip_y: bool
+}
+
+/// Per-display playlist and auto-cycle interval override.
+pub struct MonitorPlaylistConfig {
+    pub display_key: str
+    pub has_playlist_id: bool
+    pub playlist_id: str
+    pub has_interval_minutes: bool
+    pub interval_minutes: u32
+}
+
+/// User-defined named wallpaper playlist.
+pub struct NamedPlaylist {
+    pub id: str
+    pub name: str
+    pub items: Vec<str>
+}
+
+/// Wallpaper assignment for one display.
+pub struct MonitorWallpaperAssignment {
+    pub display_key: str
+    pub wallpaper_path: str
+    pub property_overrides: Vec<KeyValueRaw>
+}
+
+/// Preferences for the built-in Now Playing / Music wallpaper.
+pub struct MusicWallpaperConfig {
+    pub source_filter: str
+    pub visualizer_enabled: bool
+    pub visualizer_style: str
+    pub backdrop_style: str
+    pub show_album_art: bool
+    pub show_track_info: bool
+    pub show_progress: bool
+    pub exclude_browsers: bool
+    pub show_controls: bool
+}
+
+/// Persistent top-level configuration (parity with `frame-rust/crates/scene/src/config.rs`).
+pub struct AppSettings {
+    pub version: u32
+    pub language: str
+    pub quality_preset: str
+    pub target_fps: u32
+    pub render_scale_percent: u8
+    pub particle_density_percent: u8
+    pub bloom_enabled: bool
+    pub shadow_quality: str
+    pub reflections_enabled: bool
+    pub ssao_enabled: bool
+    pub master_volume: u8
+    pub muted: bool
+    pub pause_on_fullscreen: bool
+    pub pause_on_maximized: bool
+    pub pause_on_battery_saver: bool
+    pub pause_on_battery: bool
+    pub pause_free_memory: bool
+    pub mute_on_other_audio: bool
+    pub display_mode: str
+    pub default_monitor: str
+    pub global_hotkeys_enabled: bool
+    pub app_rules: Vec<AppRule>
+    pub high_perf_gpu: bool
+    pub allow_web_redirects: bool
+    pub allow_web_pointer_input: bool
+    pub close_to_tray: bool
+    pub single_decode_clone: bool
+    pub wallpapers_stopped: bool
+    pub hide_desktop_icons_minutes: u32
+    pub start_with_windows: bool
+    // Verified against `config.rs`: defaults to `true` (doc comment drifted to `false`).
+    pub sync_windows_wallpaper: bool
+    pub sync_windows_lockscreen: bool
+    pub check_for_updates: bool
+    pub onboarding_completed: bool
+    pub workshop_notice_dismissed: bool
+    pub playlist_interval_minutes: u32
+    pub playlist_favorites_only: bool
+    pub playlist_shuffle: bool
+    pub favorites: Vec<str>
+    pub hidden_wallpapers: Vec<str>
+    pub has_we_assets_override: bool
+    pub we_assets_override: str
+    pub extra_library_dirs: Vec<str>
+    pub imported_wallpapers: Vec<str>
+    pub monitors: Vec<MonitorWallpaperAssignment>
+    pub playlists: Vec<NamedPlaylist>
+    pub has_active_playlist_id: bool
+    pub active_playlist_id: str
+    pub monitor_playlists: Vec<MonitorPlaylistConfig>
+    pub music: MusicWallpaperConfig
+}
+
+@inline
+priv fn clamp_f32_finite(val: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    if val != val || val == std.f32.INFINITY || val == -std.f32.INFINITY {
+        fallback
+    } else if val < lo {
+        lo
+    } else if val > hi {
+        hi
+    } else {
+        val
+    }
+}
+
+pub fn normalize_alignment(raw: str) -> str {
+    if eq_ascii_icase(raw, "contain") || eq_ascii_icase(raw, "fit") {
+        "contain"
+    } else if eq_ascii_icase(raw, "stretch") {
+        "stretch"
+    } else if eq_ascii_icase(raw, "center") {
+        "center"
+    } else {
+        "cover"
+    }
+}
+
+pub fn WallpaperDisplayOverride.default() -> WallpaperDisplayOverride {
+    WallpaperDisplayOverride {
+        alignment: "cover",
+        playback_speed: 1.0,
+        saturation: 1.0,
+        hue: 0.0,
+        brightness: 1.0,
+        contrast: 1.0,
+        gamma: 1.0,
+        flip_x: false,
+        flip_y: false,
+    }
+}
+
+pub fn WallpaperDisplayOverride.sanitize(mut d: WallpaperDisplayOverride) {
+    d.alignment = normalize_alignment(d.alignment)
+    d.playback_speed = clamp_f32_finite(d.playback_speed, 0.25, 2.0, 1.0)
+    d.saturation = clamp_f32_finite(d.saturation, 0.0, 2.0, 1.0)
+    d.hue = clamp_f32_finite(d.hue, -180.0, 180.0, 0.0)
+    d.brightness = clamp_f32_finite(d.brightness, 0.0, 2.0, 1.0)
+    d.contrast = clamp_f32_finite(d.contrast, 0.0, 2.0, 1.0)
+    d.gamma = clamp_f32_finite(d.gamma, 0.25, 2.5, 1.0)
+}
+
+pub fn WallpaperDisplayOverride.has_color_adjustments(d: WallpaperDisplayOverride) -> bool {
+    core.abs_f32(d.saturation - 1.0) > 0.001
+        || core.abs_f32(d.hue) > 0.1
+        || core.abs_f32(d.brightness - 1.0) > 0.001
+        || core.abs_f32(d.contrast - 1.0) > 0.001
+        || core.abs_f32(d.gamma - 1.0) > 0.001
+}
+
+/// Converts display override color knobs into `core.ToneAdjust`.
+pub fn WallpaperDisplayOverride.to_tone_adjust(d: WallpaperDisplayOverride) -> core.ToneAdjust {
+    core.ToneAdjust {
+        brightness: d.brightness,
+        contrast: d.contrast,
+        saturation: d.saturation,
+        hue_deg: d.hue,
+        gamma: d.gamma,
+    }
+}
+
+/// Converts flip flags into `core.FlipMode`.
+pub fn WallpaperDisplayOverride.to_flip_mode(d: WallpaperDisplayOverride) -> core.FlipMode {
+    if d.flip_x && d.flip_y {
+        .Both
+    } else if d.flip_x {
+        .Horizontal
+    } else if d.flip_y {
+        .Vertical
+    } else {
+        .None
+    }
+}
+
+/// Converts alignment string into `core.Alignment`.
+pub fn WallpaperDisplayOverride.to_alignment(d: WallpaperDisplayOverride) -> core.Alignment {
+    if eq_ascii_icase(d.alignment, "contain") || eq_ascii_icase(d.alignment, "fit") {
+        .Fit
+    } else if eq_ascii_icase(d.alignment, "stretch") {
+        .Stretch
+    } else if eq_ascii_icase(d.alignment, "center") {
+        .Center
+    } else {
+        .Fill
+    }
+}
+
+/// Builds CSS `transform` value when flipped (`""` when unflipped).
+pub fn WallpaperDisplayOverride.to_css_transform(d: WallpaperDisplayOverride) -> str {
+    if d.flip_x && d.flip_y {
+        "scale(-1, -1)"
+    } else if d.flip_x {
+        "scaleX(-1)"
+    } else if d.flip_y {
+        "scaleY(-1)"
+    } else {
+        ""
+    }
+}
+
+/// Builds CSS `filter` string folding gamma via `brightness * gamma^0.45` (`""` when neutral).
+pub fn WallpaperDisplayOverride.to_css_filter(d: WallpaperDisplayOverride) -> str {
+    if !d.has_color_adjustments() {
+        return ""
+    }
+    let out = ""
+    let eff_b = core.clamp_f32(d.brightness * std.f32.pow(d.gamma, 0.45), 0.0, 3.0)
+    if core.abs_f32(eff_b - 1.0) > 0.001 {
+        out.push("brightness(")
+        std.text.push_f32(mut out, eff_b, 3u8)
+        out.push(")")
+    }
+    if core.abs_f32(d.contrast - 1.0) > 0.001 {
+        if !out.is_empty() { out.push(" ") }
+        out.push("contrast(")
+        std.text.push_f32(mut out, core.clamp_f32(d.contrast, 0.0, 2.0), 3u8)
+        out.push(")")
+    }
+    if core.abs_f32(d.saturation - 1.0) > 0.001 {
+        if !out.is_empty() { out.push(" ") }
+        out.push("saturate(")
+        std.text.push_f32(mut out, core.clamp_f32(d.saturation, 0.0, 2.0), 3u8)
+        out.push(")")
+    }
+    if core.abs_f32(d.hue) > 0.1 {
+        if !out.is_empty() { out.push(" ") }
+        out.push("hue-rotate(")
+        std.text.push_f32(mut out, core.clamp_f32(d.hue, -180.0, 180.0), 1u8)
+        out.push("deg)")
+    }
+    out
+}
+
+@inline
+pub fn MonitorPlaylistConfig.is_inherit_all(c: MonitorPlaylistConfig) -> bool {
+    !c.has_playlist_id && !c.has_interval_minutes
+}
+
+pub fn MusicWallpaperConfig.default() -> MusicWallpaperConfig {
+    MusicWallpaperConfig {
+        source_filter: "all",
+        visualizer_enabled: true,
+        visualizer_style: "bars",
+        backdrop_style: "blur",
+        show_album_art: true,
+        show_track_info: true,
+        show_progress: true,
+        exclude_browsers: false,
+        show_controls: true,
+    }
+}
+
+pub fn MusicWallpaperConfig.sanitize(mut m: MusicWallpaperConfig) {
+    if eq_ascii_icase(m.source_filter, "spotify") {
+        m.source_filter = "spotify"
+    } else if eq_ascii_icase(m.source_filter, "apple_music")
+        || eq_ascii_icase(m.source_filter, "apple-music")
+        || eq_ascii_icase(m.source_filter, "applemusic")
+        || eq_ascii_icase(m.source_filter, "apple")
+        || eq_ascii_icase(m.source_filter, "itunes")
+    {
+        m.source_filter = "apple_music"
+    } else {
+        m.source_filter = "all"
+    }
+    if eq_ascii_icase(m.visualizer_style, "mirror") || eq_ascii_icase(m.visualizer_style, "mirrored") {
+        m.visualizer_style = "mirror"
+    } else if eq_ascii_icase(m.visualizer_style, "wave") || eq_ascii_icase(m.visualizer_style, "waveform") {
+        m.visualizer_style = "wave"
+    } else {
+        m.visualizer_style = "bars"
+    }
+    if eq_ascii_icase(m.backdrop_style, "gradient") || eq_ascii_icase(m.backdrop_style, "mesh") {
+        m.backdrop_style = "gradient"
+    } else if eq_ascii_icase(m.backdrop_style, "minimal") || eq_ascii_icase(m.backdrop_style, "dark") {
+        m.backdrop_style = "minimal"
+    } else {
+        m.backdrop_style = "blur"
+    }
+}
+
+pub fn AppSettings.default() -> AppSettings {
+    AppSettings {
+        version: SETTINGS_SCHEMA_VERSION,
+        language: "auto",
+        quality_preset: "high",
+        target_fps: 30u32,
+        render_scale_percent: 100u8,
+        particle_density_percent: 100u8,
+        bloom_enabled: true,
+        shadow_quality: "high",
+        reflections_enabled: true,
+        ssao_enabled: true,
+        master_volume: 100u8,
+        muted: false,
+        pause_on_fullscreen: true,
+        pause_on_maximized: true,
+        pause_on_battery_saver: true,
+        pause_on_battery: false,
+        pause_free_memory: false,
+        mute_on_other_audio: false,
+        display_mode: "per_monitor",
+        default_monitor: "default",
+        global_hotkeys_enabled: true,
+        app_rules: [],
+        high_perf_gpu: false,
+        allow_web_redirects: false,
+        allow_web_pointer_input: false,
+        close_to_tray: true,
+        single_decode_clone: false,
+        wallpapers_stopped: false,
+        hide_desktop_icons_minutes: 0u32,
+        start_with_windows: false,
+        sync_windows_wallpaper: true,
+        sync_windows_lockscreen: false,
+        check_for_updates: true,
+        onboarding_completed: false,
+        workshop_notice_dismissed: false,
+        playlist_interval_minutes: 0u32,
+        playlist_favorites_only: false,
+        playlist_shuffle: true,
+        favorites: [],
+        hidden_wallpapers: [],
+        has_we_assets_override: false,
+        we_assets_override: "",
+        extra_library_dirs: [],
+        imported_wallpapers: [],
+        monitors: [],
+        playlists: [],
+        has_active_playlist_id: false,
+        active_playlist_id: "",
+        monitor_playlists: [],
+        music: MusicWallpaperConfig.default(),
+    }
+}
+
+pub fn AppSettings.sanitize(mut s: AppSettings) {
+    if s.target_fps < 1u32 { s.target_fps = 1u32 }
+    if s.target_fps > 240u32 { s.target_fps = 240u32 }
+    if s.render_scale_percent != 50u8 && s.render_scale_percent != 75u8 && s.render_scale_percent != 100u8 {
+        s.render_scale_percent = 100u8
+    }
+    if s.particle_density_percent < 25u8 { s.particle_density_percent = 25u8 }
+    if s.particle_density_percent > 100u8 { s.particle_density_percent = 100u8 }
+    if s.master_volume > 100u8 { s.master_volume = 100u8 }
+    s.music.sanitize()
+}
+
+/// Appends a JSON-escaped quoted string into `out`.
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        match c {
+            34u8 => { out.push_byte(92u8)
+            out.push_byte(34u8) }
+            92u8 => { out.push_byte(92u8)
+            out.push_byte(92u8) }
+            10u8 => { out.push_byte(92u8)
+            out.push_byte(110u8) }
+            13u8 => { out.push_byte(92u8)
+            out.push_byte(114u8) }
+            9u8 => { out.push_byte(92u8)
+            out.push_byte(116u8) }
+            _ => out.push_byte(c)
+        }
+        i += 1u64
+    }
+    out.push_byte(34u8)
+}
+
+priv fn push_json_bool(mut out: std.bytes.Bytes, v: bool) {
+    out.push_str(if v { "true" } else { "false" })
+}
+
+priv fn push_json_f32(mut out: std.bytes.Bytes, v: f32) {
+    let tmp = ""
+    std.text.push_f32_shortest(mut tmp, v)
+    out.push_str(tmp)
+}
+
+/// Serializes `WallpaperDisplayOverride` as JSON.
+pub fn WallpaperDisplayOverride.to_json(d: WallpaperDisplayOverride) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"alignment\":")
+    push_json_str(mut out, d.alignment)
+    out.push_str(",\"playback_speed\":")
+    push_json_f32(mut out, d.playback_speed)
+    out.push_str(",\"saturation\":")
+    push_json_f32(mut out, d.saturation)
+    out.push_str(",\"hue\":")
+    push_json_f32(mut out, d.hue)
+    out.push_str(",\"brightness\":")
+    push_json_f32(mut out, d.brightness)
+    out.push_str(",\"contrast\":")
+    push_json_f32(mut out, d.contrast)
+    out.push_str(",\"gamma\":")
+    push_json_f32(mut out, d.gamma)
+    out.push_str(",\"flip_x\":")
+    push_json_bool(mut out, d.flip_x)
+    out.push_str(",\"flip_y\":")
+    push_json_bool(mut out, d.flip_y)
+    out.push_byte(125u8)
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+/// Parses `WallpaperDisplayOverride` from JSONC bytes.
+pub fn WallpaperDisplayOverride.parse(src: [u8]) -> WallpaperDisplayOverride fails { Error } {
+    let lex = JsoncLexer.new(src)
+    let first = lex.next_token(src)?
+    if first.kind != .LBrace { fail .InvalidSyntax { offset: first.start, code: 123u32 } }
+    let d = WallpaperDisplayOverride.default()
+    while true {
+        let k = lex.next_token(src)?
+        if k.kind == .RBrace { break }
+        if k.kind == .Comma { continue }
+        if k.kind != .String { fail .InvalidSyntax { offset: k.start, code: 34u32 } }
+        let c = lex.next_token(src)?
+        if c.kind != .Colon { fail .InvalidSyntax { offset: c.start, code: 58u32 } }
+        let v = lex.next_token(src)?
+        if token_eq_str(src, k, "alignment") {
+            d.alignment = read_lenient_string(mut lex, src, v)?
+        } else if token_eq_str(src, k, "playback_speed") {
+            d.playback_speed = read_lenient_opt_f32(mut lex, src, v)? ?? 1.0
+        } else if token_eq_str(src, k, "saturation") {
+            d.saturation = read_lenient_opt_f32(mut lex, src, v)? ?? 1.0
+        } else if token_eq_str(src, k, "hue") {
+            d.hue = read_lenient_opt_f32(mut lex, src, v)? ?? 0.0
+        } else if token_eq_str(src, k, "brightness") {
+            d.brightness = read_lenient_opt_f32(mut lex, src, v)? ?? 1.0
+        } else if token_eq_str(src, k, "contrast") {
+            d.contrast = read_lenient_opt_f32(mut lex, src, v)? ?? 1.0
+        } else if token_eq_str(src, k, "gamma") {
+            d.gamma = read_lenient_opt_f32(mut lex, src, v)? ?? 1.0
+        } else if token_eq_str(src, k, "flip_x") {
+            d.flip_x = read_lenient_opt_bool(mut lex, src, v)? ?? false
+        } else if token_eq_str(src, k, "flip_y") {
+            d.flip_y = read_lenient_opt_bool(mut lex, src, v)? ?? false
+        } else {
+            lex.skip_value(src, v)?
+        }
+    }
+    d.sanitize()
+    d
+}
+
+/// Serializes `NamedPlaylist` as JSON.
+pub fn NamedPlaylist.to_json(pl: NamedPlaylist) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"id\":")
+    push_json_str(mut out, pl.id)
+    out.push_str(",\"name\":")
+    push_json_str(mut out, pl.name)
+    out.push_str(",\"items\":[")
+    let i: u64 = 0u64
+    while i < pl.items.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_json_str(mut out, pl.items[i])
+        i += 1u64
+    }
+    out.push_str("]}")
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+/// Parses `AppSettings` from JSONC bytes (strips BOM, applies defaults & sanitization).
+pub fn AppSettings.parse(src: [u8]) -> AppSettings fails { Error } {
+    let lex = JsoncLexer.new(src)
+    let first = lex.next_token(src)?
+    if first.kind != .LBrace { fail .InvalidSyntax { offset: first.start, code: 123u32 } }
+    let s = AppSettings.default()
+    while true {
+        let k = lex.next_token(src)?
+        if k.kind == .RBrace { break }
+        if k.kind == .Comma { continue }
+        if k.kind != .String { fail .InvalidSyntax { offset: k.start, code: 34u32 } }
+        let c = lex.next_token(src)?
+        if c.kind != .Colon { fail .InvalidSyntax { offset: c.start, code: 58u32 } }
+        let v = lex.next_token(src)?
+        if token_eq_str(src, k, "version") {
+            s.version = (read_lenient_opt_u64(mut lex, src, v)? ?? SETTINGS_SCHEMA_VERSION.to_u64()).to_u32()
+        } else if token_eq_str(src, k, "language") {
+            s.language = read_lenient_string(mut lex, src, v)?
+        } else if token_eq_str(src, k, "quality_preset") {
+            s.quality_preset = read_lenient_string(mut lex, src, v)?
+        } else if token_eq_str(src, k, "target_fps") {
+            s.target_fps = (read_lenient_opt_u64(mut lex, src, v)? ?? 30u64).to_u32()
+        } else if token_eq_str(src, k, "render_scale_percent") {
+            s.render_scale_percent = (read_lenient_opt_u64(mut lex, src, v)? ?? 100u64).to_u8()
+        } else if token_eq_str(src, k, "particle_density_percent") {
+            s.particle_density_percent = (read_lenient_opt_u64(mut lex, src, v)? ?? 100u64).to_u8()
+        } else if token_eq_str(src, k, "bloom_enabled") {
+            s.bloom_enabled = read_lenient_opt_bool(mut lex, src, v)? ?? true
+        } else if token_eq_str(src, k, "shadow_quality") {
+            s.shadow_quality = read_lenient_string(mut lex, src, v)?
+        } else if token_eq_str(src, k, "reflections_enabled") {
+            s.reflections_enabled = read_lenient_opt_bool(mut lex, src, v)? ?? true
+        } else if token_eq_str(src, k, "ssao_enabled") {
+            s.ssao_enabled = read_lenient_opt_bool(mut lex, src, v)? ?? true
+        } else if token_eq_str(src, k, "master_volume") {
+            s.master_volume = (read_lenient_opt_u64(mut lex, src, v)? ?? 100u64).to_u8()
+        } else if token_eq_str(src, k, "muted") {
+            s.muted = read_lenient_opt_bool(mut lex, src, v)? ?? false
+        } else if token_eq_str(src, k, "pause_on_fullscreen") {
+            s.pause_on_fullscreen = read_lenient_opt_bool(mut lex, src, v)? ?? true
+        } else if token_eq_str(src, k, "pause_on_maximized") {
+            s.pause_on_maximized = read_lenient_opt_bool(mut lex, src, v)? ?? true
+        } else if token_eq_str(src, k, "pause_on_battery_saver") {
+            s.pause_on_battery_saver = read_lenient_opt_bool(mut lex, src, v)? ?? true
+        } else if token_eq_str(src, k, "pause_on_battery") {
+            s.pause_on_battery = read_lenient_opt_bool(mut lex, src, v)? ?? false
+        } else if token_eq_str(src, k, "pause_free_memory") {
+            s.pause_free_memory = read_lenient_opt_bool(mut lex, src, v)? ?? false
+        } else if token_eq_str(src, k, "mute_on_other_audio") {
+            s.mute_on_other_audio = read_lenient_opt_bool(mut lex, src, v)? ?? false
+        } else if token_eq_str(src, k, "display_mode") {
+            s.display_mode = read_lenient_string(mut lex, src, v)?
+        } else if token_eq_str(src, k, "default_monitor") {
+            s.default_monitor = read_lenient_string(mut lex, src, v)?
+        } else if token_eq_str(src, k, "global_hotkeys_enabled") {
+            s.global_hotkeys_enabled = read_lenient_opt_bool(mut lex, src, v)? ?? true
+        } else if token_eq_str(src, k, "high_perf_gpu") {
+            s.high_perf_gpu = read_lenient_opt_bool(mut lex, src, v)? ?? false
+        } else if token_eq_str(src, k, "close_to_tray") {
+            s.close_to_tray = read_lenient_opt_bool(mut lex, src, v)? ?? true
+        } else if token_eq_str(src, k, "single_decode_clone") {
+            s.single_decode_clone = read_lenient_opt_bool(mut lex, src, v)? ?? false
+        } else if token_eq_str(src, k, "sync_windows_wallpaper") {
+            s.sync_windows_wallpaper = read_lenient_opt_bool(mut lex, src, v)? ?? true
+        } else if token_eq_str(src, k, "sync_windows_lockscreen") {
+            s.sync_windows_lockscreen = read_lenient_opt_bool(mut lex, src, v)? ?? false
+        } else if token_eq_str(src, k, "check_for_updates") {
+            s.check_for_updates = read_lenient_opt_bool(mut lex, src, v)? ?? true
+        } else if token_eq_str(src, k, "playlist_interval_minutes") {
+            s.playlist_interval_minutes = (read_lenient_opt_u64(mut lex, src, v)? ?? 0u64).to_u32()
+        } else if token_eq_str(src, k, "playlist_favorites_only") {
+            s.playlist_favorites_only = read_lenient_opt_bool(mut lex, src, v)? ?? false
+        } else if token_eq_str(src, k, "playlist_shuffle") {
+            s.playlist_shuffle = read_lenient_opt_bool(mut lex, src, v)? ?? true
+        } else if token_eq_str(src, k, "favorites") {
+            read_string_or_vec(mut lex, src, v, mut s.favorites)?
+        } else if token_eq_str(src, k, "hidden_wallpapers") {
+            read_string_or_vec(mut lex, src, v, mut s.hidden_wallpapers)?
+        } else if token_eq_str(src, k, "extra_library_dirs") {
+            read_string_or_vec(mut lex, src, v, mut s.extra_library_dirs)?
+        } else if token_eq_str(src, k, "imported_wallpapers") {
+            read_string_or_vec(mut lex, src, v, mut s.imported_wallpapers)?
+        } else if token_eq_str(src, k, "active_playlist_id") {
+            if v.kind != .Null {
+                s.has_active_playlist_id = true
+                s.active_playlist_id = read_lenient_string(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "playlists") {
+            if v.kind == .LBracket {
+                while true {
+                    let pt = lex.next_token(src)?
+                    if pt.kind == .RBracket { break }
+                    if pt.kind == .Comma { continue }
+                    if pt.kind == .LBrace {
+                        let pl = NamedPlaylist { id: "", name: "", items: [] }
+                        while true {
+                            let pk = lex.next_token(src)?
+                            if pk.kind == .RBrace { break }
+                            if pk.kind == .Comma { continue }
+                            if pk.kind != .String { fail .InvalidSyntax { offset: pk.start, code: 34u32 } }
+                            let pc = lex.next_token(src)?
+                            if pc.kind != .Colon { fail .InvalidSyntax { offset: pc.start, code: 58u32 } }
+                            let pv = lex.next_token(src)?
+                            if token_eq_str(src, pk, "id") {
+                                pl.id = read_lenient_string(mut lex, src, pv)?
+                            } else if token_eq_str(src, pk, "name") {
+                                pl.name = read_lenient_string(mut lex, src, pv)?
+                            } else if token_eq_str(src, pk, "items") {
+                                read_string_or_vec(mut lex, src, pv, mut pl.items)?
+                            } else {
+                                lex.skip_value(src, pv)?
+                            }
+                        }
+                        s.playlists.push(pl)
+                    } else {
+                        lex.skip_value(src, pt)?
+                    }
+                }
+            } else {
+                lex.skip_value(src, v)?
+            }
+        } else if token_eq_str(src, k, "monitor_playlists") {
+            if v.kind == .LBrace {
+                while true {
+                    let mk = lex.next_token(src)?
+                    if mk.kind == .RBrace { break }
+                    if mk.kind == .Comma { continue }
+                    if mk.kind != .String { fail .InvalidSyntax { offset: mk.start, code: 34u32 } }
+                    let mc = lex.next_token(src)?
+                    if mc.kind != .Colon { fail .InvalidSyntax { offset: mc.start, code: 58u32 } }
+                    let mv = lex.next_token(src)?
+                    if mv.kind == .LBrace {
+                        let dkey = decode_token_str(src, mk)?
+                        let cfg = MonitorPlaylistConfig {
+                            display_key: dkey,
+                            has_playlist_id: false,
+                            playlist_id: "",
+                            has_interval_minutes: false,
+                            interval_minutes: 0u32,
+                        }
+                        while true {
+                            let ck = lex.next_token(src)?
+                            if ck.kind == .RBrace { break }
+                            if ck.kind == .Comma { continue }
+                            if ck.kind != .String { fail .InvalidSyntax { offset: ck.start, code: 34u32 } }
+                            let cc = lex.next_token(src)?
+                            if cc.kind != .Colon { fail .InvalidSyntax { offset: cc.start, code: 58u32 } }
+                            let cv = lex.next_token(src)?
+                            if token_eq_str(src, ck, "playlistId") || token_eq_str(src, ck, "playlist_id") {
+                                if cv.kind != .Null {
+                                    cfg.has_playlist_id = true
+                                    cfg.playlist_id = read_lenient_string(mut lex, src, cv)?
+                                }
+                            } else if token_eq_str(src, ck, "intervalMinutes") || token_eq_str(src, ck, "interval_minutes") {
+                                match read_lenient_opt_u64(mut lex, src, cv)? {
+                                    .Some(iv) => {
+                                        cfg.has_interval_minutes = true
+                                        cfg.interval_minutes = iv.to_u32()
+                                    }
+                                    .None => {}
+                                }
+                            } else {
+                                lex.skip_value(src, cv)?
+                            }
+                        }
+                        s.monitor_playlists.push(cfg)
+                    } else {
+                        lex.skip_value(src, mv)?
+                    }
+                }
+            } else {
+                lex.skip_value(src, v)?
+            }
+        } else {
+            lex.skip_value(src, v)?
+        }
+    }
+    s.sanitize()
+    s
+}
+
+/// Serializes `AppSettings` as compact canonical JSON (round-trips via `AppSettings.parse`).
+pub fn AppSettings.to_json(s: AppSettings) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"version\":")
+    out.push_u64(s.version.to_u64())
+    out.push_str(",\"language\":")
+    push_json_str(mut out, s.language)
+    out.push_str(",\"quality_preset\":")
+    push_json_str(mut out, s.quality_preset)
+    out.push_str(",\"target_fps\":")
+    out.push_u64(s.target_fps.to_u64())
+    out.push_str(",\"render_scale_percent\":")
+    out.push_u64(s.render_scale_percent.to_u64())
+    out.push_str(",\"particle_density_percent\":")
+    out.push_u64(s.particle_density_percent.to_u64())
+    out.push_str(",\"bloom_enabled\":")
+    push_json_bool(mut out, s.bloom_enabled)
+    out.push_str(",\"shadow_quality\":")
+    push_json_str(mut out, s.shadow_quality)
+    out.push_str(",\"reflections_enabled\":")
+    push_json_bool(mut out, s.reflections_enabled)
+    out.push_str(",\"ssao_enabled\":")
+    push_json_bool(mut out, s.ssao_enabled)
+    out.push_str(",\"master_volume\":")
+    out.push_u64(s.master_volume.to_u64())
+    out.push_str(",\"muted\":")
+    push_json_bool(mut out, s.muted)
+    out.push_str(",\"pause_on_fullscreen\":")
+    push_json_bool(mut out, s.pause_on_fullscreen)
+    out.push_str(",\"pause_on_maximized\":")
+    push_json_bool(mut out, s.pause_on_maximized)
+    out.push_str(",\"pause_on_battery_saver\":")
+    push_json_bool(mut out, s.pause_on_battery_saver)
+    out.push_str(",\"pause_on_battery\":")
+    push_json_bool(mut out, s.pause_on_battery)
+    out.push_str(",\"pause_free_memory\":")
+    push_json_bool(mut out, s.pause_free_memory)
+    out.push_str(",\"mute_on_other_audio\":")
+    push_json_bool(mut out, s.mute_on_other_audio)
+    out.push_str(",\"display_mode\":")
+    push_json_str(mut out, s.display_mode)
+    out.push_str(",\"default_monitor\":")
+    push_json_str(mut out, s.default_monitor)
+    out.push_str(",\"global_hotkeys_enabled\":")
+    push_json_bool(mut out, s.global_hotkeys_enabled)
+    out.push_str(",\"high_perf_gpu\":")
+    push_json_bool(mut out, s.high_perf_gpu)
+    out.push_str(",\"close_to_tray\":")
+    push_json_bool(mut out, s.close_to_tray)
+    out.push_str(",\"single_decode_clone\":")
+    push_json_bool(mut out, s.single_decode_clone)
+    out.push_str(",\"sync_windows_wallpaper\":")
+    push_json_bool(mut out, s.sync_windows_wallpaper)
+    out.push_str(",\"sync_windows_lockscreen\":")
+    push_json_bool(mut out, s.sync_windows_lockscreen)
+    out.push_str(",\"check_for_updates\":")
+    push_json_bool(mut out, s.check_for_updates)
+    out.push_str(",\"playlist_interval_minutes\":")
+    out.push_u64(s.playlist_interval_minutes.to_u64())
+    out.push_str(",\"playlist_favorites_only\":")
+    push_json_bool(mut out, s.playlist_favorites_only)
+    out.push_str(",\"playlist_shuffle\":")
+    push_json_bool(mut out, s.playlist_shuffle)
+    out.push_str(",\"playlists\":[")
+    let i: u64 = 0u64
+    while i < s.playlists.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(s.playlists[i].to_json())
+        i += 1u64
+    }
+    out.push_str("],\"monitor_playlists\":{")
+    let j: u64 = 0u64
+    while j < s.monitor_playlists.len() {
+        if j > 0u64 { out.push_byte(44u8) }
+        let mp = s.monitor_playlists[j]
+        push_json_str(mut out, mp.display_key)
+        out.push_str(":{")
+        let wrote = false
+        if mp.has_playlist_id {
+            out.push_str("\"playlistId\":")
+            push_json_str(mut out, mp.playlist_id)
+            wrote = true
+        }
+        if mp.has_interval_minutes {
+            if wrote { out.push_byte(44u8) }
+            out.push_str("\"intervalMinutes\":")
+            out.push_u64(mp.interval_minutes.to_u64())
+        }
+        out.push_byte(125u8)
+        j += 1u64
+    }
+    out.push_str("}}")
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}

@@ -1,0 +1,1112 @@
+/// `frame-blood-tools`: standalone CLI with parity to `frame-tools`.
+/// Subcommands:
+///   list-library <dir-or-library.json>
+///   pkg-extract <scene.pkg> <out_dir>
+///   tex-to-png <file.tex> <out_dir>
+///   scene-dump <scene_dir>
+///   transpile-shader <vert_or_frag> [--include-dir <dir>] [--combo K=V] [--out <hlsl>]
+///   run-script <file.js> [--ticks N] [--dt F]
+///   render-scene <scene_dir> --out <frame.png> [--size WxH] [--time T]
+///   render-live2d <model.moc3> --out <frame.png> [--size WxH] [--time T]
+///   compare <ref.png> <cand.png> [--diff-out <diff.png>]
+///   bench-info | --version | --help
+namespace cli
+
+pub const VERSION: str = "0.1.0"
+
+priv fn print_line(s: str) needs { std.sys.Stdio } {
+    let line = s.clone()
+    line.push("\n")
+    let b: [u8] = line
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(b) catch { std.sys.IoError { .. } => false }
+}
+
+priv fn eprint_line(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn fmt_f64(v: f64, decimals: u32) -> str {
+    let neg = v < 0.0
+    let mag = if neg { -v } else { v }
+    let scale: f64 = 1.0
+    for _i in 0u32..decimals {
+        scale *= 10.0
+    }
+    let rounded = (mag * scale + 0.5).to_u64()
+    let sc_u64 = scale.to_u64()
+    let whole = if sc_u64 > 0u64 { rounded / sc_u64 } else { rounded }
+    let frac = if sc_u64 > 0u64 { rounded % sc_u64 } else { 0u64 }
+    let out: str = if neg && rounded > 0u64 { "-" } else { "" }
+    std.text.push_u64(mut out, whole)
+    if decimals > 0u32 {
+        out.push(".")
+        let frac_s: str = ""
+        std.text.push_u64(mut frac_s, frac)
+        let pad: u32 = if frac_s.len() < decimals.to_u64() { decimals - frac_s.len().to_u32() } else { 0u32 }
+        for _p in 0u32..pad {
+            out.push("0")
+        }
+        out.push(frac_s)
+    }
+    out
+}
+
+priv fn ensure_parent_dir(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if std.path.parent_view(path) is .Some(parent) {
+        if !parent.is_empty() && parent != "." {
+            std.sys.Fs.make_dir_all(parent.to_owned()) catch { std.sys.IoError { .. } => eprint_line("warn: mkdir failed: $parent") }
+        }
+    }
+}
+
+priv fn write_file_bytes(path: str, data: [u8]) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    ensure_parent_dir(path)
+    try {
+        std.sys.Fs.write_atomic(path, data)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            eprint_line("error: failed to write $path")
+            false
+        }
+    }
+}
+
+priv fn path_basename(path: str) -> str {
+    let b: [u8] = path
+    let n = b.len()
+    let last_sep: u64 = 0u64
+    let found = false
+    for i in 0u64..n {
+        if b[i] == 47u8 || b[i] == 92u8 {
+            last_sep = i + 1u64
+            found = true
+        }
+    }
+    let start = if found { last_sep } else { 0u64 }
+    let sub: view str = path[start..n]
+    sub.to_owned()
+}
+
+priv fn path_stem(path: str) -> str {
+    let base = path_basename(path)
+    let b: [u8] = base
+    let n = b.len()
+    let dot: u64 = n
+    for i in 0u64..n {
+        if b[i] == 46u8 {
+            dot = i
+        }
+    }
+    if dot == 0u64 {
+        base
+    } else {
+        let sub: view str = base[0u64..dot]
+        sub.to_owned()
+    }
+}
+
+priv fn parse_wxh(spec: str) -> Option<(u32, u32)> {
+    let b: [u8] = spec
+    let n = b.len()
+    let sep: u64 = n
+    for i in 0u64..n {
+        if b[i] == 120u8 || b[i] == 88u8 {
+            sep = i
+            break
+        }
+    }
+    if sep == 0u64 || sep + 1u64 >= n {
+        return .None
+    }
+    let ws: view str = spec[0u64..sep]
+    let hs: view str = spec[sep + 1u64..n]
+    let w = try { std.num.parse_u32(ws.to_owned())? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let h = try { std.num.parse_u32(hs.to_owned())? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if w == 0u32 || h == 0u32 { return .None }
+    .Some((w, h))
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    print_line("frame-blood-tools $VERSION - clean-room Blood wallpaper engine CLI")
+    print_line("Usage:")
+    print_line("  list-library <dir-or-library.json>")
+    print_line("  pkg-extract <scene.pkg> <out_dir>")
+    print_line("  tex-to-png <file.tex> <out_dir>")
+    print_line("  scene-dump <scene_dir>")
+    print_line("  transpile-shader <vert_or_frag> [--include-dir <dir>] [--combo K=V] [--out <hlsl>]")
+    print_line("  run-script <file.js> [--ticks N] [--dt F]")
+    print_line("  render-scene <scene_dir> --out <frame.png> [--size WxH] [--time T]")
+    print_line("  render-live2d <model.moc3> --out <frame.png> [--size WxH] [--time T]")
+    print_line("  compare <ref.png> <cand.png> [--diff-out <diff.png>]")
+    print_line("  bench-info | --version | --help")
+}
+
+priv fn tex_format_name(f: pkg.TexFormat) -> str {
+    match f {
+        .Rgba8888 => "RGBA8888"
+        .Rg88 => "RG88"
+        .R8 => "R8"
+        .Dxt5 => "DXT5"
+        .Dxt3 => "DXT3"
+        .Dxt1 => "DXT1"
+        .Unsupported { id } => "Unsupported($id)"
+    }
+}
+
+priv fn embedded_kind_name(k: pkg.EmbeddedKind) -> str {
+    match k {
+        .Png => "PNG"
+        .Jpeg => "JPEG"
+        .Gif => "GIF"
+        .Webp => "WebP"
+        .Bmp => "BMP"
+        .Tiff => "TIFF"
+        .Hdr => "HDR"
+        .Mp4 => "MP4"
+        .Tga => "TGA"
+        .Raw => "Raw"
+    }
+}
+
+// --- 1. list-library ---
+
+priv fn cmd_list_library(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 1u64 {
+        eprint_line("usage: list-library <dir-or-library.json>")
+        return 1u8
+    }
+    let target = args[0u64]
+    if target.ends_with(".json") {
+        let raw = try { std.sys.Fs.read(target)? } catch {
+            std.sys.IoError { .. } => {
+                eprint_line("error: cannot read $target")
+                return 1u8
+            }
+        }
+        let lib = try { ui.parse_library_json(raw.view_of())? } catch {
+            std.json.Bad { .. } => {
+                eprint_line("error: invalid library json: $target")
+                return 1u8
+            }
+        }
+        print_line("library_items=${lib.items.len()} source=$target")
+        let limit = if lib.items.len() < 20u64 { lib.items.len() } else { 20u64 }
+        for i in 0u64..limit {
+            let it = lib.items[i]
+            print_line("  [${i}] id=${it.id} ${it.width}x${it.height} title=${it.title}")
+        }
+        if lib.items.len() > limit {
+            print_line("  ... (${lib.items.len() - limit} more)")
+        }
+        return 0u8
+    }
+
+    // Directory scan for project.json entries (1 level deep + root).
+    let root_proj = std.path.join(target, "project.json")
+    let found: u64 = 0u64
+    let r_exists = std.sys.Fs.exists(root_proj) catch { std.sys.IoError { .. } => false }
+    if r_exists {
+        let raw = std.sys.Fs.read(root_proj) catch { std.sys.IoError { .. } => [] }
+        if !raw.is_empty() {
+            let p_res = try {
+                let p = scene.WallpaperProject.parse(raw.view_of())?
+                print_line("  [0] type=${p.raw_type} file=${p.file} title=${p.title}")
+                true
+            } catch { err => { let _ = err; false } }
+            if p_res { found += 1u64 }
+        }
+    }
+    let entries = try { std.sys.Fs.list(target)? } catch {
+        std.sys.IoError { .. } => {
+            eprint_line("error: cannot list directory $target")
+            return 1u8
+        }
+    }
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if e.kind == .Dir {
+            let sub = std.path.join(target, e.name)
+            let pfile = std.path.join(sub, "project.json")
+            let ex = std.sys.Fs.exists(pfile) catch { std.sys.IoError { .. } => false }
+            if ex {
+                let raw = std.sys.Fs.read(pfile) catch { std.sys.IoError { .. } => [] }
+                let ok = try {
+                    let p = scene.WallpaperProject.parse(raw.view_of())?
+                    print_line("  [${found}] dir=${e.name} type=${p.raw_type} file=${p.file} title=${p.title}")
+                    true
+                } catch { err => { let _ = err; false } }
+                if ok { found += 1u64 }
+            }
+        }
+    }
+    print_line("library_items=$found source=$target")
+    0u8
+}
+
+// --- 2. pkg-extract ---
+
+priv fn cmd_pkg_extract(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2u64 {
+        eprint_line("usage: pkg-extract <scene.pkg> <out_dir>")
+        return 1u8
+    }
+    let pkg_path = args[0u64]
+    let out_dir = args[1u64]
+    let archive = try { std.sys.Fs.read(pkg_path)? } catch {
+        std.sys.IoError { .. } => {
+            eprint_line("error: cannot read $pkg_path")
+            return 1u8
+        }
+    }
+    let arch_v = archive.view_of()
+    let idx = try { pkg.PkgIndex.parse(arch_v)? } catch {
+        e => {
+            eprint_line("error: invalid pkg archive: $pkg_path")
+            let _ = e
+            return 1u8
+        }
+    }
+    std.sys.Fs.make_dir_all(out_dir) catch { std.sys.IoError { .. } => eprint_line("warn: mkdir failed: $out_dir") }
+    let extracted: u64 = 0u64
+    let skipped: u64 = 0u64
+    let norm_buf: Vec<u8> = []
+    for i in 0u64..idx.entries.len() {
+        let ent = idx.entries[i]
+        let raw_p = pkg.entry_raw_path(arch_v, ent)
+        if !pkg.is_safe_relative_path(raw_p) {
+            eprint_line("warn: skipped unsafe entry index=$i")
+            skipped += 1u64
+            continue
+        }
+        norm_buf.clear()
+        pkg.normalize_virtual_path_into(raw_p, mut norm_buf)
+        let rel = try { std.text.from_utf8_slice(norm_buf.view_of())? } catch {
+            std.Malformed { .. } => {
+                eprint_line("warn: skipped non-utf8 entry index=$i")
+                skipped += 1u64
+                continue
+            }
+        }
+        let dest = std.path.join(out_dir, rel)
+        let payload = pkg.entry_bytes(arch_v, ent)
+        if write_file_bytes(dest, payload) {
+            extracted += 1u64
+        } else {
+            return 1u8
+        }
+    }
+    print_line("pkg_version=${idx.version} entries=${idx.entries.len()} extracted=$extracted skipped=$skipped out=$out_dir")
+    0u8
+}
+
+// --- 3. tex-to-png ---
+
+priv fn cmd_tex_to_png(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2u64 {
+        eprint_line("usage: tex-to-png <file.tex> <out_dir>")
+        return 1u8
+    }
+    let tex_path = args[0u64]
+    let out_dir = args[1u64]
+    let raw = try { std.sys.Fs.read(tex_path)? } catch {
+        std.sys.IoError { .. } => {
+            eprint_line("error: cannot read $tex_path")
+            return 1u8
+        }
+    }
+    let bytes = raw.view_of()
+    let tex = try { pkg.TexFile.parse(bytes)? } catch {
+        err => {
+            let _ = err
+            eprint_line("error: invalid .tex file: $tex_path")
+            return 1u8
+        }
+    }
+    std.sys.Fs.make_dir_all(out_dir) catch { std.sys.IoError { .. } => eprint_line("warn: mkdir failed: $out_dir") }
+    let stem = path_stem(tex_path)
+    let fmt_s = tex_format_name(tex.header.format)
+    let scratch: Vec<u8> = []
+    let png_out: Vec<u8> = []
+    let written: u64 = 0u64
+
+    for img_i in 0u64..tex.images.len() {
+        let .Some(mip) = tex.mipmap_meta(img_i.to_u32(), 0u32) else { continue }
+        let out_name: str = if img_i == 0u64 { "$stem.png" } else { "${stem}_${img_i}.png" }
+        let out_path = std.path.join(out_dir, out_name)
+
+        if mip.was_lz4_compressed {
+            if scratch.len() < mip.decompressed_bytes {
+                scratch = Vec.filled<u8>(mip.decompressed_bytes, 0u8)
+            }
+        } else if scratch.is_empty() {
+            scratch = Vec.filled<u8>(16u64, 0u8)
+        }
+        let rgba_len = try { pkg.rgba_bytes_for_dims(mip.width, mip.height)? } catch {
+            err => {
+                let _ = err
+                eprint_line("error: invalid dims ${mip.width}x${mip.height}")
+                return 1u8
+            }
+        }
+        let rgba: Vec<u8> = Vec.filled<u8>(rgba_len, 0u8)
+        let sc_s = scratch.items.slice_mut(0u64, scratch.len())
+        let rg_s = rgba.items.slice_mut(0u64, rgba_len)
+        let dec = try {
+            tex.decode_mipmap_rgba_into(bytes, img_i.to_u32(), 0u32, mut sc_s, mut rg_s)?
+        } catch {
+            pkg.Error.EmbeddedVideo => {
+                print_line("embedded=MP4 format=$fmt_s image=$img_i out=(skipped)")
+                continue
+            }
+            pkg.Error.UnsupportedFormat => {
+                let raw_mip = pkg.mipmap_raw(bytes, mip)
+                let kind = embedded_kind_name(pkg.detect_embedded_kind(raw_mip, tex.free_image_format))
+                print_line("embedded=$kind format=$fmt_s image=$img_i size=${raw_mip.len()} out=(raw-container)")
+                continue
+            }
+            err => {
+                let _ = err
+                eprint_line("error: failed to decode $tex_path image=$img_i")
+                return 1u8
+            }
+        }
+        let fb = render.Framebuffer { w: dec.width, h: dec.height, pixels: rgba }
+        render.encode_png_rgba(fb, mut png_out)
+        if !write_file_bytes(out_path, png_out.view_of()) {
+            return 1u8
+        }
+        print_line("wrote $out_path format=$fmt_s size=${dec.width}x${dec.height} lz4=${mip.was_lz4_compressed} bytes=${png_out.len()}")
+        written += 1u64
+    }
+    print_line("tex_images=${tex.images.len()} sprites=${tex.spritesheet.frames.len()} written=$written")
+    0u8
+}
+
+// --- 4. scene-dump ---
+
+priv fn cmd_scene_dump(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 1u64 {
+        eprint_line("usage: scene-dump <scene_dir>")
+        return 1u8
+    }
+    let scene_dir = args[0u64]
+    let proj_path = std.path.join(scene_dir, "project.json")
+    let scene_path = std.path.join(scene_dir, "scene.json")
+
+    let proj_exists = std.sys.Fs.exists(proj_path) catch { std.sys.IoError { .. } => false }
+    if proj_exists {
+        let pbytes = try { std.sys.Fs.read(proj_path)? } catch {
+            std.sys.IoError { .. } => {
+                eprint_line("error: cannot read $proj_path")
+                return 1u8
+            }
+        }
+        let proj = try { scene.WallpaperProject.parse(pbytes.view_of())? } catch {
+            err => {
+                let _ = err
+                eprint_line("error: failed to parse $proj_path")
+                return 1u8
+            }
+        }
+        print_line("project.title=${proj.title}")
+        print_line("project.type=${proj.raw_type}")
+        print_line("project.file=${proj.file}")
+        print_line("project.properties=${proj.all_properties().len()}")
+        print_line("project.tags=${proj.tags.len()}")
+    }
+
+    let sbytes = try { std.sys.Fs.read(scene_path)? } catch {
+        std.sys.IoError { .. } => {
+            eprint_line("error: cannot read $scene_path")
+            return 1u8
+        }
+    }
+    let summary = try { scene.scan_scene_summary(sbytes.view_of())? } catch {
+        err => {
+            let _ = err
+            eprint_line("error: failed to scan $scene_path")
+            return 1u8
+        }
+    }
+    let doc = try { scene.SceneDocument.parse(sbytes.view_of())? } catch {
+        err => {
+            let _ = err
+            eprint_line("error: failed to parse $scene_path")
+            return 1u8
+        }
+    }
+    let script_bindings: u32 = 0u32
+    let image_objs: u32 = 0u32
+    let particle_objs: u32 = 0u32
+    let light_objs: u32 = 0u32
+    let text_objs: u32 = 0u32
+    let sound_objs: u32 = 0u32
+    for i in 0u64..doc.objects.len() {
+        let o = doc.objects[i]
+        script_bindings += o.script_binding_count()
+        match o.kind() {
+            .Particle => { particle_objs += 1u32 }
+            .Light => { light_objs += 1u32 }
+            .Text => { text_objs += 1u32 }
+            .Sound => { sound_objs += 1u32 }
+            .ImageOrModel => { image_objs += 1u32 }
+            _ => ()
+        }
+    }
+    print_line("scene.version=${doc.version}")
+    print_line("scene.canvas=${doc.general.orthogonalprojection.width}x${doc.general.orthogonalprojection.height}")
+    print_line("scene.tokens=${summary.token_count}")
+    print_line("scene.objects=${doc.objects.len()} (summary=${summary.object_count})")
+    print_line("scene.images=$image_objs")
+    print_line("scene.effects=${summary.effect_count}")
+    print_line("scene.particles=$particle_objs (summary=${summary.particle_count})")
+    print_line("scene.lights=$light_objs (summary=${summary.light_count})")
+    print_line("scene.shadow_lights=${summary.shadow_light_count}")
+    print_line("scene.texts=$text_objs (summary=${summary.text_count})")
+    print_line("scene.sounds=$sound_objs (summary=${summary.sound_count})")
+    print_line("scene.scripts=$script_bindings (summary=${summary.script_count})")
+    print_line("scene.ssao=${doc.general.ssao_enabled}")
+    print_line("scene.unknown_fields=${doc.unknown_count}")
+    0u8
+}
+
+// --- 5. transpile-shader ---
+
+priv fn load_includes_from(dir: str, prefix: str, mut out: Vec<shader.IncludeEntry>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        let full = std.path.join(dir, e.name)
+        let vpath: str = if prefix.is_empty() { e.name.clone() } else { "$prefix/${e.name}" }
+        if e.kind == .Dir && prefix.is_empty() {
+            load_includes_from(full, e.name, mut out)
+        } else if e.kind == .File && (e.name.ends_with(".h") || e.name.ends_with(".glsl") || e.name.ends_with(".inc")) {
+            let txt = std.sys.Fs.read_text(full) catch { std.sys.IoError { .. } => continue, std.Malformed { .. } => continue }
+            out.push(shader.IncludeEntry { path: vpath, source: txt })
+        }
+    }
+}
+
+priv fn parse_combo_kv(spec: str) -> Option<shader.ComboValue> {
+    let b: [u8] = spec
+    let eq: u64 = b.len()
+    for i in 0u64..b.len() {
+        if b[i] == 61u8 {
+            eq = i
+            break
+        }
+    }
+    if eq == 0u64 || eq + 1u64 >= b.len() {
+        return .None
+    }
+    let k: view str = spec[0u64..eq]
+    let v: view str = spec[eq + 1u64..b.len()]
+    let iv = try { std.num.parse_i64(v.to_owned())? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    .Some(shader.ComboValue { name: k.to_owned(), value: iv })
+}
+
+priv fn cmd_transpile_shader(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 1u64 {
+        eprint_line("usage: transpile-shader <vert_or_frag> [--include-dir <dir>] [--combo K=V] [--out <hlsl>]")
+        return 1u8
+    }
+    let path = args[0u64]
+    let inc_dir = ""
+    let out_path = ""
+    let combos: Vec<shader.ComboValue> = []
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--include-dir" && i + 1u64 < args.len() {
+            inc_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--out" && i + 1u64 < args.len() {
+            out_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--combo" && i + 1u64 < args.len() {
+            if parse_combo_kv(args[i + 1u64]) is .Some(cv) {
+                combos.push(cv)
+            } else {
+                eprint_line("error: invalid --combo K=V: ${args[i + 1u64]}")
+                return 1u8
+            }
+            i += 2u64
+        } else {
+            eprint_line("error: unknown argument: $a")
+            return 1u8
+        }
+    }
+    if inc_dir.is_empty() {
+        if std.path.parent_view(path) is .Some(p) {
+            inc_dir = p.to_owned()
+        }
+    }
+    let src = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => {
+            eprint_line("error: cannot read $path")
+            return 1u8
+        }
+    }
+    let includes: Vec<shader.IncludeEntry> = []
+    if !inc_dir.is_empty() {
+        load_includes_from(inc_dir, "", mut includes)
+    }
+    let stage: shader.Stage = if path.ends_with(".vert") { .Vertex } else { .Fragment }
+    let opts = shader.TranspileOptions {
+        stage,
+        name: path_stem(path),
+        entry_point: "main",
+        includes,
+        combos,
+        force_alpha_opaque: false,
+    }
+    let res = try { shader.transpile(src.view_of(), opts)? } catch {
+        err => {
+            let _ = err
+            eprint_line("error: shader transpile failed: $path")
+            return 1u8
+        }
+    }
+    if !out_path.is_empty() {
+        let hb: [u8] = res.hlsl
+        if !write_file_bytes(out_path, hb) {
+            return 1u8
+        }
+        print_line("transpiled $path -> $out_path hlsl_bytes=${res.hlsl.len()} cbuffer=${res.reflection.cbuffer_size} uniforms=${res.reflection.uniforms.len()} samplers=${res.reflection.samplers.len()} combos=${res.reflection.combos.len()} key_lo=${res.cache_key.lo}")
+    } else {
+        print_line(res.hlsl)
+        eprint_line("hlsl_bytes=${res.hlsl.len()} cbuffer=${res.reflection.cbuffer_size} uniforms=${res.reflection.uniforms.len()} samplers=${res.reflection.samplers.len()}")
+    }
+    0u8
+}
+
+// --- 6. run-script ---
+
+priv fn cmd_run_script(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if args.len() < 1u64 {
+        eprint_line("usage: run-script <file.js> [--ticks N] [--dt F]")
+        return 1u8
+    }
+    let path = args[0u64]
+    let ticks: u64 = 60u64
+    let dt: f64 = 1.0 / 60.0
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--ticks" && i + 1u64 < args.len() {
+            ticks = try { std.num.parse_u64(args[i + 1u64])? } catch {
+                std.Malformed { .. } => { eprint_line("error: invalid --ticks value"); return 1u8 }
+                std.Overflow { .. } => { eprint_line("error: overflow --ticks value"); return 1u8 }
+            }
+            i += 2u64
+        } else if a == "--dt" && i + 1u64 < args.len() {
+            dt = try { std.num.parse_f64(args[i + 1u64])? } catch {
+                std.Malformed { .. } => { eprint_line("error: invalid --dt value"); return 1u8 }
+            }
+            i += 2u64
+        } else {
+            eprint_line("error: unknown argument: $a")
+            return 1u8
+        }
+    }
+    let src = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => {
+            eprint_line("error: cannot read $path")
+            return 1u8
+        }
+    }
+    let env = script.ScriptEnv.default()
+    env.layers.push(script.LayerState.new("root"))
+    // Provide mild synthetic audio bands so audio_bars.js produces non-zero values.
+    for bi in 0u64..64u64 {
+        let v = 0.2 + 0.5 * (bi.to_f32() / 64.0)
+        env.audio_left[bi] = v
+        env.audio_right[bi] = v * 0.9
+    }
+    let (prog, state) = try { script.compile_and_init(src.view_of(), mut env)? } catch {
+        err => {
+            let _ = err
+            eprint_line("error: failed to compile/init script: $path")
+            return 1u8
+        }
+    }
+    let last_val = script.Val.num(0.0)
+    let str_buf = core.ScratchBuf.with_capacity(256u64)
+    // Warm up 1 tick before measuring steady-state heap allocations.
+    let warm = try { script.tick(prog, 0.0, last_val, mut env, mut state)? } catch {
+        err => { let _ = err; eprint_line("error: script warmup failed"); return 1u8 }
+    }
+    if warm.tag == script.VAL_STR_CONST || warm.tag == script.VAL_STR_SCRATCH {
+        str_buf.clear()
+        let _w = try { script.tick_str_into(prog, 0.0, mut env, mut state, mut str_buf)? } catch { err => { let _ = err; 0u64 } }
+    }
+    let timer = std.time.Timer.start()
+    let alloc0 = std.perf.heap_allocs()
+    let is_str = false
+    for _t in 0u64..ticks {
+        let v = try { script.tick(prog, dt, last_val, mut env, mut state)? } catch {
+            err => {
+                let _ = err
+                eprint_line("error: script runtime error during tick $_t")
+                return 1u8
+            }
+        }
+        last_val = v
+        if v.tag == script.VAL_STR_CONST || v.tag == script.VAL_STR_SCRATCH {
+            is_str = true
+            str_buf.clear()
+            let _n = try { script.tick_str_into(prog, 0.0, mut env, mut state, mut str_buf)? } catch { err => { let _ = err; 0u64 } }
+        }
+    }
+    let elapsed_ns = timer.elapsed_ns()
+    let allocs = std.perf.heap_allocs() - alloc0
+    let result_s: str = if is_str {
+        std.text.from_utf8_slice(str_buf.view_of()) catch { std.Malformed { .. } => "<utf8>" }
+    } else if last_val.tag == script.VAL_VEC3 {
+        "vec3(${fmt_f64(last_val.x, 4u32)}, ${fmt_f64(last_val.y, 4u32)}, ${fmt_f64(last_val.z, 4u32)})"
+    } else {
+        fmt_f64(last_val.x, 4u32)
+    }
+    print_line("script=$path ticks=$ticks dt=${fmt_f64(dt, 4u32)} elapsed_us=${elapsed_ns / 1000u64} heap_allocs=$allocs result=$result_s")
+    0u8
+}
+
+// --- 7. render-scene ---
+
+priv fn cmd_render_scene(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if args.len() < 1u64 {
+        eprint_line("usage: render-scene <scene_dir> --out <frame.png> [--size WxH] [--time T]")
+        return 1u8
+    }
+    let scene_dir = args[0u64]
+    let out_path = ""
+    let req_w: u32 = 0u32
+    let req_h: u32 = 0u32
+    let time_sec: f32 = 0.0
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--out" && i + 1u64 < args.len() {
+            out_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--size" && i + 1u64 < args.len() {
+            let .Some((pw, ph)) = parse_wxh(args[i + 1u64]) else {
+                eprint_line("error: invalid --size WxH: ${args[i + 1u64]}")
+                return 1u8
+            }
+            req_w = pw
+            req_h = ph
+            i += 2u64
+        } else if a == "--time" && i + 1u64 < args.len() {
+            let tf = try { std.num.parse_f64(args[i + 1u64])? } catch {
+                std.Malformed { .. } => { eprint_line("error: invalid --time"); return 1u8 }
+            }
+            time_sec = tf.to_f32()
+            i += 2u64
+        } else {
+            eprint_line("error: unknown argument: $a")
+            return 1u8
+        }
+    }
+    if out_path.is_empty() {
+        eprint_line("error: --out <frame.png> is required")
+        return 1u8
+    }
+    let scene_path = std.path.join(scene_dir, "scene.json")
+    let sbytes = try { std.sys.Fs.read(scene_path)? } catch {
+        std.sys.IoError { .. } => {
+            eprint_line("error: cannot read $scene_path")
+            return 1u8
+        }
+    }
+    let doc = try { scene.SceneDocument.parse(sbytes.view_of())? } catch {
+        err => {
+            let _ = err
+            eprint_line("error: invalid scene.json: $scene_path")
+            return 1u8
+        }
+    }
+    let cw = if req_w > 0u32 { req_w } else if doc.general.orthogonalprojection.width > 0u32 { doc.general.orthogonalprojection.width } else { 1280u32 }
+    let ch = if req_h > 0u32 { req_h } else if doc.general.orthogonalprojection.height > 0u32 { doc.general.orthogonalprojection.height } else { 720u32 }
+    let base_w = if doc.general.orthogonalprojection.width > 0u32 { doc.general.orthogonalprojection.width.to_f32() } else { cw.to_f32() }
+    let base_h = if doc.general.orthogonalprojection.height > 0u32 { doc.general.orthogonalprojection.height.to_f32() } else { ch.to_f32() }
+    let sx = cw.to_f32() / base_w
+    let sy = ch.to_f32() / base_h
+
+    let timer = std.time.Timer.start()
+    let fb = render.Framebuffer.new(cw, ch)
+    let clear_rgb = if doc.general.has_clearcolor {
+        scene.parse_vec3_str(doc.general.clearcolor.value_raw) ?? core.Vec3.new(0.06, 0.08, 0.12)
+    } else {
+        core.Vec3.new(0.06, 0.08, 0.12)
+    }
+    let clear_c = core.Color.rgb(clear_rgb.x, clear_rgb.y, clear_rgb.z).to_u8()
+    fb.clear(clear_c)
+
+    let sg = render.SceneGraph.with_capacity(doc.objects.len())
+    let lights: Vec<render.ShadowLight> = []
+    let particle_count: u32 = 0u32
+    for oi in 0u64..doc.objects.len() {
+        let obj = doc.objects[oi]
+        let origin = if obj.has_origin { scene.parse_vec3_str(obj.origin.value_raw) ?? core.Vec3.ZERO } else { core.Vec3.ZERO }
+        let scale = if obj.has_scale { scene.parse_vec3_str(obj.scale.value_raw) ?? core.Vec3.ONE } else { core.Vec3.ONE }
+        let sz = if obj.has_size { scene.parse_vec2_str(obj.size) ?? core.Vec2.new(256.0, 256.0) } else { core.Vec2.new(256.0, 256.0) }
+        let rgb = if obj.has_color { scene.parse_vec3_str(obj.color.value_raw) ?? core.Vec3.ONE } else { core.Vec3.ONE }
+        let alpha = if obj.has_alpha { std.num.parse_f32(obj.alpha.value_raw) catch { std.Malformed { .. } => 1.0 } } else { 1.0 }
+        let kind: render.LayerKind = match obj.kind() {
+            .Particle => {
+                particle_count += 1u32
+                .Particle
+            }
+            .Light => {
+                lights.push(render.ShadowLight { position: origin, cast_shadow: obj.castshadow })
+                .Light
+            }
+            .Text => .Text
+            _ => .Sprite
+        }
+        let _ = sg.add_node(move render.LayerNode {
+            id: obj.id.to_u32(),
+            parent: -1i32,
+            kind,
+            blend: if kind == .Particle { .Additive } else { .Normal },
+            origin,
+            scale,
+            size: sz,
+            color: core.Color.rgba(rgb.x, rgb.y, rgb.z, alpha),
+            depth_order: oi.to_i32(),
+        })
+    }
+    sg.evaluate()
+    let shadow_plan = render.plan_shadow_atlas(lights.view_of())
+    let ssao_plan = render.plan_ssao(doc.general.ssao_enabled, cw, ch, 1.0, 8.0, 0.05)
+
+    // Shared procedural checker texture for scene sprite layers.
+    let checker_tex = render.TextureRgba.checker(
+        32u32,
+        32u32,
+        core.ColorU8.new(210u8, 224u8, 245u8, 255u8),
+        core.ColorU8.new(120u8, 150u8, 195u8, 255u8),
+        8u32,
+    )
+    let p_tex = render.TextureRgba.solid(8u32, 8u32, core.ColorU8.new(255u8, 210u8, 140u8, 200u8))
+
+    // Draw sprite layers in depth order (capped dimensions for quick deterministic reference output).
+    let draws: u32 = 0u32
+    for di in 0u64..sg.draw_order.len() {
+        let ni = sg.draw_order[di].to_u64()
+        let node = sg.nodes[ni]
+        let ev = sg.evals[ni]
+        if node.kind == .Sprite {
+            let phase = time_sec * 0.5 + ni.to_f32() * 0.4
+            let pulse = 0.85 + 0.15 * core.sin_f32(phase)
+            let w_px = core.clamp_f32(node.size.x * sx * 0.25, 24.0, cw.to_f32() * 0.6)
+            let h_px = core.clamp_f32(node.size.y * sy * 0.25, 24.0, ch.to_f32() * 0.6)
+            let cx_p = (ev.world_mat.c3.x * sx) + core.sin_f32(phase) * 8.0
+            let cy_p = (ch.to_f32() - ev.world_mat.c3.y * sy) + core.cos_f32(phase) * 6.0
+            let rect = core.Rect.new(cx_p - w_px * 0.5, cy_p - h_px * 0.5, w_px, h_px)
+            let hue_r = core.clamp_f32(node.color.r * (0.5 + 0.5 * ((ni % 5u64).to_f32() / 4.0)) * pulse, 0.0, 1.0)
+            let hue_g = core.clamp_f32(node.color.g * (0.4 + 0.6 * (((ni + 2u64) % 5u64).to_f32() / 4.0)) * pulse, 0.0, 1.0)
+            let hue_b = core.clamp_f32(node.color.b * (0.5 + 0.5 * (((ni + 4u64) % 5u64).to_f32() / 4.0)), 0.0, 1.0)
+            let tint = core.Color.rgba(hue_r, hue_g, hue_b, core.clamp_f32(ev.effective_alpha * 0.55, 0.15, 0.7))
+            fb.draw_quad(rect, checker_tex, core.Rect.new(0.0, 0.0, 1.0, 1.0), tint, .Normal, .None, core.ToneAdjust.IDENTITY)
+            draws += 1u32
+        } else if node.kind == .Text {
+            let tl = render.layout_text("FRAME-BLOOD", render.TextLayoutConfig {
+                point_size: 8.0,
+                h_align: .Center,
+                limit_width: true,
+                max_width: cw.to_f32() * 0.5,
+                limit_rows: true,
+                max_rows: 1u32,
+                ellipsis: true,
+            })
+            fb.draw_text(tl, 24.0, 24.0 + (draws.to_f32() * 6.0), core.ColorU8.new(235u8, 242u8, 255u8, 255u8))
+        }
+    }
+
+    // Step and rasterize particle pool representing scene particle emitters.
+    let p_emitted: u64 = 0u64
+    if particle_count > 0u32 {
+        let init = render.InitializerConfig.default()
+        let op = render.OperatorConfig.default()
+        let pool = render.ParticlePool.new(
+            64u64,
+            move render.EmitterConfig.sphere(core.Vec3.new(cw.to_f32() * 0.5, ch.to_f32() * 0.5, 0.0), 10.0, cw.to_f32() * 0.25, 24.0),
+            move init,
+            move op,
+            .Sprite,
+            1337u64,
+        )
+        pool.spawn_burst(32u32)
+        let steps = if time_sec > 0.0 { (time_sec * 30.0).to_u64() } else { 4u64 }
+        for _s in 0u64..steps {
+            pool.step(1.0 / 30.0)
+        }
+        let insts: Vec<render.ParticleInstance> = Vec.filled<render.ParticleInstance>(64u64, render.ParticleInstance {})
+        let inst_s = insts.items.slice_mut(0u64, 64u64)
+        p_emitted = pool.build_instances(mut inst_s)
+        fb.draw_particles(insts.view_of()[0u64..p_emitted], p_tex, .Additive)
+    }
+
+    let png_out: Vec<u8> = []
+    render.encode_png_rgba(fb, mut png_out)
+    if !write_file_bytes(out_path, png_out.view_of()) {
+        return 1u8
+    }
+    let elapsed_ms = timer.elapsed_ns() / 1_000_000u64
+    print_line("rendered_scene out=$out_path size=${cw}x${ch} time=${fmt_f64(time_sec.to_f64(), 3u32)} layers=$draws particles=$p_emitted shadow=${shadow_plan.atlas_width}x${shadow_plan.atlas_height} ssao=${ssao_plan.enabled} elapsed_ms=$elapsed_ms bytes=${png_out.len()}")
+    0u8
+}
+
+// --- 8. render-live2d ---
+
+priv fn cmd_render_live2d(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if args.len() < 1u64 {
+        eprint_line("usage: render-live2d <model.moc3> --out <frame.png> [--size WxH] [--time T]")
+        return 1u8
+    }
+    let moc_path = args[0u64]
+    let out_path = ""
+    let cw: u32 = 512u32
+    let ch: u32 = 512u32
+    let time_sec: f32 = 0.0
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--out" && i + 1u64 < args.len() {
+            out_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--size" && i + 1u64 < args.len() {
+            let .Some((pw, ph)) = parse_wxh(args[i + 1u64]) else {
+                eprint_line("error: invalid --size WxH")
+                return 1u8
+            }
+            cw = pw
+            ch = ph
+            i += 2u64
+        } else if a == "--time" && i + 1u64 < args.len() {
+            let tf = try { std.num.parse_f64(args[i + 1u64])? } catch {
+                std.Malformed { .. } => { eprint_line("error: invalid --time"); return 1u8 }
+            }
+            time_sec = tf.to_f32()
+            i += 2u64
+        } else {
+            eprint_line("error: unknown argument: $a")
+            return 1u8
+        }
+    }
+    if out_path.is_empty() {
+        eprint_line("error: --out <frame.png> is required")
+        return 1u8
+    }
+    let raw = try { std.sys.Fs.read(moc_path)? } catch {
+        std.sys.IoError { .. } => {
+            eprint_line("error: cannot read $moc_path")
+            return 1u8
+        }
+    }
+    let model = try { render.parse_moc3(raw.view_of())? } catch {
+        err => {
+            let _ = err
+            eprint_line("error: invalid .moc3 model: $moc_path")
+            return 1u8
+        }
+    }
+    let timer = std.time.Timer.start()
+    let mask_plan = render.plan_mask_atlas(model.total_mask_contexts)
+    let rt = render.Live2DRuntime.new(move model)
+    let steps = if time_sec > 0.0 { (time_sec * 60.0).to_u64() } else { 1u64 }
+    for s in 0u64..steps {
+        let t = s.to_f32() / 60.0
+        rt.set_cursor(core.sin_f32(t) * 0.6, core.cos_f32(t * 0.7) * 0.4)
+        rt.update(1.0 / 60.0)
+    }
+
+    let fb = render.Framebuffer.new(cw, ch)
+    fb.clear(core.ColorU8.new(18u8, 22u8, 32u8, 255u8))
+    let scale = core.min_f32(cw.to_f32(), ch.to_f32()) * 0.35
+    let cx_f = cw.to_f32() * 0.5
+    let cy_f = ch.to_f32() * 0.5
+    let verts: Vec<render.Vertex2D> = []
+    for di in 0u64..rt.sorted_mesh_indices.len() {
+        let mi = rt.sorted_mesh_indices[di].to_u64()
+        let .Some(am) = rt.model.meshes.get_view(mi) else { continue }
+        let vs = rt.mesh_vert_starts[mi]
+        verts.clear()
+        for vi in 0u64..am.vertex_count.to_u64() {
+            let sx = rt.out_verts_x[vs + vi] * scale + cx_f
+            let sy = rt.out_verts_y[vs + vi] * scale + cy_f
+            let uv_i = am.uv_offset.to_u64() + vi * 2u64
+            verts.push(render.Vertex2D.new(sx, sy, rt.model.uvs[uv_i], rt.model.uvs[uv_i + 1u64], core.Color.WHITE))
+        }
+        let r_c = (80u64 + (mi * 45u64) % 160u64).to_u8()
+        let g_c = (130u64 + (mi * 37u64) % 115u64).to_u8()
+        let b_c = (210u64 + (mi * 23u64) % 45u64).to_u8()
+        let tex = render.TextureRgba.solid(4u32, 4u32, core.ColorU8.new(r_c, g_c, b_c, 255u8))
+        let idx_s = am.index_offset.to_u64()
+        let idx_e = idx_s + am.index_count.to_u64()
+        fb.draw_mesh(verts.view_of(), rt.model.indices.view_of()[idx_s..idx_e], tex, core.Color.WHITE, .Normal)
+    }
+
+    let png_out: Vec<u8> = []
+    render.encode_png_rgba(fb, mut png_out)
+    if !write_file_bytes(out_path, png_out.view_of()) {
+        return 1u8
+    }
+    let elapsed_ms = timer.elapsed_ns() / 1_000_000u64
+    print_line("rendered_live2d out=$out_path size=${cw}x${ch} moc_ver=${rt.model.version} meshes=${rt.model.meshes.len()} verts=${rt.total_verts} mask_atlas=${mask_plan.atlas_size} elapsed_ms=$elapsed_ms bytes=${png_out.len()}")
+    0u8
+}
+
+// --- 9. compare ---
+
+priv fn cmd_compare(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2u64 {
+        eprint_line("usage: compare <ref.png> <cand.png> [--diff-out <diff.png>]")
+        return 1u8
+    }
+    let ref_path = args[0u64]
+    let cand_path = args[1u64]
+    let diff_out = ""
+    let i: u64 = 2u64
+    while i < args.len() {
+        if args[i] == "--diff-out" && i + 1u64 < args.len() {
+            diff_out = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            eprint_line("error: unknown argument: ${args[i]}")
+            return 1u8
+        }
+    }
+    let ref_bytes = try { std.sys.Fs.read(ref_path)? } catch {
+        std.sys.IoError { .. } => {
+            eprint_line("error: cannot read $ref_path")
+            return 1u8
+        }
+    }
+    let cand_bytes = try { std.sys.Fs.read(cand_path)? } catch {
+        std.sys.IoError { .. } => {
+            eprint_line("error: cannot read $cand_path")
+            return 1u8
+        }
+    }
+    let img_a = try { decode_png_rgba(ref_bytes.view_of())? } catch {
+        err => {
+            let _ = err
+            eprint_line("error: failed to decode PNG: $ref_path")
+            return 1u8
+        }
+    }
+    let img_b = try { decode_png_rgba(cand_bytes.view_of())? } catch {
+        err => {
+            let _ = err
+            eprint_line("error: failed to decode PNG: $cand_path")
+            return 1u8
+        }
+    }
+    if img_a.w != img_b.w || img_a.h != img_b.h {
+        eprint_line("error: size mismatch ${img_a.w}x${img_a.h} vs ${img_b.w}x${img_b.h}")
+        return 1u8
+    }
+    let px_count = img_a.w.to_u64() * img_a.h.to_u64()
+    let ch_count = px_count * 4u64
+    let abs_sum: f64 = 0.0
+    let sq_sum: f64 = 0.0
+    let max_diff: u32 = 0u32
+    let mismatch_px: u64 = 0u64
+    let diff_pixels: Vec<u8> = if !diff_out.is_empty() { Vec.with_capacity<u8>(ch_count) } else { [] }
+
+    for p in 0u64..px_count {
+        let off = p * 4u64
+        let px_diff = false
+        let dr_u: u8 = 0u8
+        let dg_u: u8 = 0u8
+        let db_u: u8 = 0u8
+        for c in 0u64..4u64 {
+            let va = img_a.rgba[off + c].to_i32()
+            let vb = img_b.rgba[off + c].to_i32()
+            let d = if va >= vb { (va - vb).to_u32() } else { (vb - va).to_u32() }
+            if d > 0u32 { px_diff = true }
+            if d > max_diff { max_diff = d }
+            let df = d.to_f64()
+            abs_sum += df
+            sq_sum += df * df
+            let amp = if d * 4u32 > 255u32 { 255u8 } else { (d * 4u32).to_u8() }
+            if c == 0u64 { dr_u = amp }
+            else if c == 1u64 { dg_u = amp }
+            else if c == 2u64 { db_u = amp }
+        }
+        if px_diff { mismatch_px += 1u64 }
+        if !diff_out.is_empty() {
+            diff_pixels.push(dr_u)
+            diff_pixels.push(dg_u)
+            diff_pixels.push(db_u)
+            diff_pixels.push(255u8)
+        }
+    }
+    let mae = abs_sum / ch_count.to_f64()
+    let rmse = std.f64.sqrt(sq_sum / ch_count.to_f64())
+    let mismatch_pct = (mismatch_px.to_f64() * 100.0) / px_count.to_f64()
+    let psnr_s: str = if rmse <= 1e-12 {
+        "inf"
+    } else {
+        fmt_f64(20.0 * std.f64.log10(255.0 / rmse), 2u32)
+    }
+    if !diff_out.is_empty() {
+        let dfb = render.Framebuffer { w: img_a.w, h: img_a.h, pixels: diff_pixels }
+        let png_buf: Vec<u8> = []
+        render.encode_png_rgba(dfb, mut png_buf)
+        if !write_file_bytes(diff_out, png_buf.view_of()) {
+            return 1u8
+        }
+    }
+    print_line("size=${img_a.w}x${img_a.h} mae=${fmt_f64(mae, 4u32)} rmse=${fmt_f64(rmse, 4u32)} max_diff=$max_diff psnr=$psnr_s mismatch_pct=${fmt_f64(mismatch_pct, 4u32)}")
+    0u8
+}
+
+// --- 10. bench-info ---
+
+priv fn cmd_bench_info() -> u8 needs { std.sys.Stdio } {
+    print_line("engine=frame-blood")
+    print_line("version=$VERSION")
+    print_line("language=Blood v0.0.20")
+    print_line("shader_cache_version=${shader.SHADER_CACHE_VERSION}")
+    print_line("builtin_shaders=${shader.builtin_count()}")
+    print_line("we_text_px_per_pt=${fmt_f64(render.WE_TEXT_PX_PER_PT.to_f64(), 4u32)}")
+    print_line("subcommands=list-library,pkg-extract,tex-to-png,scene-dump,transpile-shader,run-script,render-scene,render-live2d,compare,bench-info")
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let args = std.os.args()
+    if args.is_empty() {
+        print_usage()
+        return 0u8
+    }
+    let cmd = args[0u64]
+    let rest = args.view_of()[1u64..args.len()]
+    match cmd {
+        "--help" => { print_usage(); 0u8 }
+        "-h" => { print_usage(); 0u8 }
+        "help" => { print_usage(); 0u8 }
+        "--version" => { print_line("frame-blood-tools $VERSION"); 0u8 }
+        "-V" => { print_line("frame-blood-tools $VERSION"); 0u8 }
+        "bench-info" => cmd_bench_info()
+        "list-library" => cmd_list_library(rest)
+        "pkg-extract" => cmd_pkg_extract(rest)
+        "tex-to-png" => cmd_tex_to_png(rest)
+        "scene-dump" => cmd_scene_dump(rest)
+        "transpile-shader" => cmd_transpile_shader(rest)
+        "run-script" => cmd_run_script(rest)
+        "render-scene" => cmd_render_scene(rest)
+        "render-live2d" => cmd_render_live2d(rest)
+        "compare" => cmd_compare(rest)
+        _ => {
+            eprint_line("error: unknown subcommand: $cmd")
+            print_usage()
+            1u8
+        }
+    }
+}

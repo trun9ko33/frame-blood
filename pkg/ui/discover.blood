@@ -1,0 +1,561 @@
+/// Discover provider URL/query builders, strict HTTPS host allow-lists, streaming JSON
+/// response parsers (Wallhaven `purity=100`, NASA, Wikimedia Commons, Steam Workshop),
+/// MotionBGs HTML card parser, and BOM-stripped `SHA256SUMS.txt` lookup.
+namespace ui
+
+/// Supported keyless external wallpaper discovery providers.
+@derive(Eq, Copy)
+pub enum DiscoverProvider {
+    Wallhaven
+    Nasa
+    Wikimedia
+    MotionBgs
+    Wallsflow
+    SteamWorkshop
+}
+
+/// Query parameters for building a provider browse/search URL.
+pub struct DiscoverQuery {
+    pub provider: DiscoverProvider = .Wallhaven
+    pub search: str = ""
+    pub sort: str = "toplist"
+    pub resolution: str = ""
+    pub hide_anime: bool = false
+    pub wallpaper_type: str = ""
+    pub age_rating: str = "Everyone"
+    pub page: u32 = 1
+    pub request_id: u64 = 0
+}
+
+/// One normalized wallpaper result returned by any Discover provider.
+pub struct DiscoverItem {
+    pub id: str = ""
+    pub provider: DiscoverProvider = .Wallhaven
+    pub title: str = ""
+    pub preview_url: str = ""
+    pub download_url: str = ""
+    pub source_url: str = ""
+    pub author: str = ""
+    pub license: str = ""
+    pub wallpaper_type: str = "Image"
+    pub resolution: str = ""
+    pub file_size_bytes: u64 = 0
+    pub subscriptions: u64 = 0
+}
+
+/// Parsed page response from a Discover provider.
+pub struct DiscoverPage {
+    pub provider: DiscoverProvider = .Wallhaven
+    pub page: u32 = 1
+    pub total_pages: u32 = 1
+    pub total_count: u64 = 0
+    pub request_id: u64 = 0
+    pub items: Vec<DiscoverItem>
+}
+
+/// Returns `true` strictly for trusted provider/CDN HTTPS hosts.
+pub fn is_allowed_host(host: str) -> bool {
+    let low = to_ascii_lower(host)
+    match low {
+        "wallhaven.cc" => true
+        "w.wallhaven.cc" => true
+        "th.wallhaven.cc" => true
+        "images-api.nasa.gov" => true
+        "images-assets.nasa.gov" => true
+        "commons.wikimedia.org" => true
+        "upload.wikimedia.org" => true
+        "thumb.wikimedia.org" => true
+        "motionbgs.com" => true
+        "www.motionbgs.com" => true
+        "wallsflow.com" => true
+        "www.wallsflow.com" => true
+        "cloud.wallsflow.com" => true
+        "steamcommunity.com" => true
+        "api.steampowered.com" => true
+        "steamuserimages-a.akamaihd.net" => true
+        "images.steamusercontent.com" => true
+        "api.github.com" => true
+        "github.com" => true
+        "objects.githubusercontent.com" => true
+        _ => false
+    }
+}
+
+/// Validates that `url` uses `https://`, contains no userinfo/control chars, and targets an allow-listed host.
+pub fn is_allowed_https_url(url: str) -> bool {
+    if !url.starts_with("https://") {
+        return false
+    }
+    let rest: view str = url[8u64..]
+    let bytes: [u8] = rest
+    let n = bytes.len()
+    if n == 0u64 {
+        return false
+    }
+    let host_end = n
+    for i in 0u64..n {
+        let b = bytes[i]
+        if b < 32u8 || b == 127u8 || b == 64u8 {
+            return false
+        }
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            host_end = i
+            break
+        }
+    }
+    if host_end == 0u64 {
+        return false
+    }
+    let host: view str = rest[0u64..host_end]
+    // Reject explicit non-443 ports or empty hostnames.
+    let hb: [u8] = host
+    for i in 0u64..hb.len() {
+        if hb[i] == 58u8 {
+            let port_part: view str = host[i + 1u64..]
+            if port_part != "443" {
+                return false
+            }
+            let bare: view str = host[0u64..i]
+            return is_allowed_host(bare.to_owned())
+        }
+    }
+    is_allowed_host(host.to_owned())
+}
+
+priv fn push_hex_byte(mut out: str, b: u8) {
+    let hex = "0123456789ABCDEF"
+    let hi = ((b >> 4) & 0xFu8).to_u64()
+    let lo = (b & 0xFu8).to_u64()
+    out.push("%")
+    let h1: view str = hex[hi..hi + 1u64]
+    let h2: view str = hex[lo..lo + 1u64]
+    out.push(h1)
+    out.push(h2)
+}
+
+/// RFC 3986 percent-encoder for query string values.
+pub fn url_encode_component(s: str) -> str {
+    let bytes: [u8] = s
+    let out: str = ""
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        let unreserved = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 45u8 || b == 95u8 || b == 46u8 || b == 126u8
+        if unreserved {
+            let ch: view str = s[i..i + 1u64]
+            out.push(ch)
+        } else {
+            push_hex_byte(mut out, b)
+        }
+    }
+    out
+}
+
+/// Builds the canonical HTTPS query URL for the selected Discover provider.
+/// Wallhaven queries strictly enforce `purity=100` (SFW).
+pub fn build_provider_url(q: DiscoverQuery) -> str {
+    let page = if q.page == 0u32 { 1u32 } else { q.page }
+    let trimmed = q.search.trim()
+    match q.provider {
+        .Wallhaven => {
+            let cats = if q.hide_anime { "101" } else { "111" }
+            let sort = match q.sort {
+                "views" => "views"
+                "favorites" => "favorites"
+                "date_added" => "date_added"
+                "random" => "random"
+                "relevance" => "relevance"
+                _ => "toplist"
+            }
+            let url = "https://wallhaven.cc/api/v1/search?categories=$cats&purity=100&sorting=$sort&page=$page"
+            if sort == "toplist" {
+                url.push("&topRange=1M")
+            }
+            if !trimmed.is_empty() {
+                url.push("&q=")
+                url.push(url_encode_component(trimmed))
+            }
+            if !q.resolution.trim().is_empty() {
+                let res = q.resolution.replace(" ", "")
+                url.push("&atleast=")
+                url.push(url_encode_component(res))
+            }
+            url
+        }
+        .Nasa => {
+            let kw = if trimmed.is_empty() { "timelapse" } else { trimmed }
+            let enc = url_encode_component(kw)
+            "https://images-api.nasa.gov/search?q=$enc&media_type=video&page=$page&page_size=24"
+        }
+        .Wikimedia => {
+            if trimmed.is_empty() {
+                let cat = url_encode_component("Category:Time-lapse videos")
+                "https://commons.wikimedia.org/w/api.php?action=query&generator=categorymembers&gcmtitle=$cat&gcmtype=file&gcmlimit=16&prop=imageinfo&iiprop=url|size|mime|extmetadata&iiextmetadatafilter=LicenseShortName|Artist|ImageDescription&iiurlwidth=360&format=json"
+            } else {
+                let offset = (page - 1u32).to_u64() * 16u64
+                let q_full = url_encode_component("filetype:video $trimmed")
+                "https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=$q_full&gsrlimit=16&gsroffset=$offset&prop=imageinfo&iiprop=url|size|mime|extmetadata&iiextmetadatafilter=LicenseShortName|Artist|ImageDescription&iiurlwidth=360&format=json"
+            }
+        }
+        .MotionBgs => {
+            if trimmed.is_empty() {
+                if page <= 1u32 {
+                    "https://motionbgs.com/"
+                } else {
+                    "https://motionbgs.com/page/$page/"
+                }
+            } else {
+                let enc = url_encode_component(trimmed)
+                "https://motionbgs.com/search?q=$enc"
+            }
+        }
+        .Wallsflow => {
+            if page <= 1u32 {
+                "https://wallsflow.com/live-wallpapers/"
+            } else {
+                "https://wallsflow.com/live-wallpapers/page/$page/"
+            }
+        }
+        .SteamWorkshop => {
+            if extract_workshop_id(trimmed) is .Some(ws_id) {
+                return "https://steamcommunity.com/sharedfiles/filedetails/?id=$ws_id"
+            }
+            let sort = match q.sort {
+                "toprated" => "toprated"
+                "mostrecent" => "mostrecent"
+                "totaluniquesubscribers" => "totaluniquesubscribers"
+                _ => "trend"
+            }
+            let url = "https://steamcommunity.com/workshop/browse/?appid=431960&browsesort=$sort&p=$page"
+            if !trimmed.is_empty() {
+                url.push("&searchtext=")
+                url.push(url_encode_component(trimmed))
+            }
+            if !q.wallpaper_type.is_empty() {
+                url.push("&requiredtags[]=")
+                url.push(url_encode_component(q.wallpaper_type))
+            }
+            if q.hide_anime {
+                url.push("&excludedtags[]=Anime")
+            }
+            url
+        }
+    }
+}
+
+/// Parses Wallhaven `/api/v1/search` JSON using zero-DOM `std.json.Cursor`.
+pub fn parse_wallhaven_json(bytes: [u8], page: u32, req_id: u64) -> DiscoverPage fails { std.json.Bad } {
+    let root = std.json.Cursor.new(bytes)
+    let items: Vec<DiscoverItem> = []
+    let total_pages: u32 = 1u32
+    let total_count: u64 = 0u64
+
+    if root.get_field("meta")? is .Some(meta) {
+        total_pages = meta.u64_or("last_page", 1u64)?.to_u32()
+        total_count = meta.u64_or("total", 0u64)?
+    }
+    if root.get_field("data")? is .Some(data) {
+        while (data.next_elem()?) is .Some(elem) {
+            let id = elem.str_or("id", "")?
+            let dl = elem.str_or("path", "")?
+            let src = elem.str_or("url", "https://wallhaven.cc/w/$id")?
+            let res = elem.str_or("resolution", "")?
+            let fsize = elem.u64_or("file_size", 0u64)?
+            let thumb: str = ""
+            if elem.get_field("thumbs")? is .Some(thumbs) {
+                thumb = thumbs.str_or("small", thumbs.str_or("large", "")?)?
+            }
+            if !id.is_empty() && is_allowed_https_url(dl) {
+                items.push(DiscoverItem {
+                    id: "wh-$id",
+                    provider: .Wallhaven,
+                    title: "Wallhaven $id",
+                    preview_url: if is_allowed_https_url(thumb) { thumb } else { "" },
+                    download_url: dl,
+                    source_url: src,
+                    author: "Wallhaven",
+                    license: "Wallhaven",
+                    wallpaper_type: "Image",
+                    resolution: res,
+                    file_size_bytes: fsize,
+                    subscriptions: 0u64,
+                })
+            }
+        }
+    }
+    DiscoverPage {
+        provider: .Wallhaven,
+        page: if page == 0u32 { 1u32 } else { page },
+        total_pages,
+        total_count,
+        request_id: req_id,
+        items,
+    }
+}
+
+/// Parses NASA `images-api.nasa.gov/search` JSON using zero-DOM `std.json.Cursor`.
+pub fn parse_nasa_json(bytes: [u8], page: u32, req_id: u64) -> DiscoverPage fails { std.json.Bad } {
+    let root = std.json.Cursor.new(bytes)
+    let items: Vec<DiscoverItem> = []
+    let total_count: u64 = 0u64
+
+    if root.get_field("collection")? is .Some(col) {
+        if col.get_field("metadata")? is .Some(meta) {
+            total_count = meta.u64_or("total_hits", 0u64)?
+        }
+        if col.get_field("items")? is .Some(arr) {
+            while (arr.next_elem()?) is .Some(elem) {
+                let nasa_id: str = ""
+                let title: str = ""
+                let center: str = "NASA"
+                if elem.get_field("data")? is .Some(data_arr) {
+                    if data_arr.next_elem()? is .Some(d0) {
+                        nasa_id = d0.str_or("nasa_id", "")?
+                        title = d0.str_or("title", nasa_id)?
+                        center = d0.str_or("center", "NASA")?
+                    }
+                }
+                let preview: str = ""
+                if elem.get_field("links")? is .Some(links) {
+                    while (links.next_elem()?) is .Some(lk) {
+                        let href = lk.str_or("href", "")?
+                        if preview.is_empty() && is_allowed_https_url(href) {
+                            preview = href
+                        }
+                    }
+                }
+                if !nasa_id.is_empty() {
+                    let enc = url_encode_component(nasa_id)
+                    items.push(DiscoverItem {
+                        id: "nasa-$nasa_id",
+                        provider: .Nasa,
+                        title,
+                        preview_url: preview,
+                        download_url: "https://images-api.nasa.gov/asset/$enc",
+                        source_url: "https://images.nasa.gov/details/$enc",
+                        author: center,
+                        license: "Public Domain (NASA)",
+                        wallpaper_type: "Video",
+                        resolution: "",
+                        file_size_bytes: 0u64,
+                        subscriptions: 0u64,
+                    })
+                }
+            }
+        }
+    }
+    let total_pages = ((total_count + 23u64) / 24u64).to_u32()
+    DiscoverPage {
+        provider: .Nasa,
+        page: if page == 0u32 { 1u32 } else { page },
+        total_pages: if total_pages == 0u32 { 1u32 } else { total_pages },
+        total_count,
+        request_id: req_id,
+        items,
+    }
+}
+
+/// Parses Wikimedia Commons `action=query&prop=imageinfo` JSON using zero-DOM `std.json.Cursor`.
+pub fn parse_wikimedia_json(bytes: [u8], page: u32, req_id: u64) -> DiscoverPage fails { std.json.Bad } {
+    let root = std.json.Cursor.new(bytes)
+    let items: Vec<DiscoverItem> = []
+    if root.get_field("query")? is .Some(query) {
+        if query.get_field("pages")? is .Some(pages) {
+            while (pages.next_field()?) is .Some(pf) {
+                let pval = pf.value
+                let pid = pval.u64_or("pageid", 0u64)?
+                let title = pval.str_or("title", "")?
+                let url: str = ""
+                let thumb: str = ""
+                let w: u64 = 0u64
+                let h: u64 = 0u64
+                let size: u64 = 0u64
+                let license: str = "CC"
+                if pval.get_field("imageinfo")? is .Some(ii_arr) {
+                    if ii_arr.next_elem()? is .Some(ii) {
+                        url = ii.str_or("url", "")?
+                        thumb = ii.str_or("thumburl", "")?
+                        w = ii.u64_or("width", 0u64)?
+                        h = ii.u64_or("height", 0u64)?
+                        size = ii.u64_or("size", 0u64)?
+                        if ii.get_field("extmetadata")? is .Some(ext) {
+                            if ext.get_field("LicenseShortName")? is .Some(lic) {
+                                license = lic.str_or("value", "CC")?
+                            }
+                        }
+                    }
+                }
+                if pid > 0u64 && is_allowed_https_url(url) {
+                    let res = if w > 0u64 && h > 0u64 { "${w}x${h}" } else { "" }
+                    items.push(DiscoverItem {
+                        id: "wm-$pid",
+                        provider: .Wikimedia,
+                        title,
+                        preview_url: if is_allowed_https_url(thumb) { thumb } else { "" },
+                        download_url: url,
+                        source_url: "https://commons.wikimedia.org/?curid=$pid",
+                        author: "Wikimedia Commons",
+                        license,
+                        wallpaper_type: "Video",
+                        resolution: res,
+                        file_size_bytes: size,
+                        subscriptions: 0u64,
+                    })
+                }
+            }
+        }
+    }
+    let count = items.len()
+    DiscoverPage {
+        provider: .Wikimedia,
+        page: if page == 0u32 { 1u32 } else { page },
+        total_pages: 1u32,
+        total_count: count,
+        request_id: req_id,
+        items,
+    }
+}
+
+/// Parses Steam `GetPublishedFileDetails` JSON using zero-DOM `std.json.Cursor`.
+pub fn parse_workshop_json(bytes: [u8], page: u32, req_id: u64) -> DiscoverPage fails { std.json.Bad } {
+    let root = std.json.Cursor.new(bytes)
+    let items: Vec<DiscoverItem> = []
+    if root.get_field("response")? is .Some(resp) {
+        if resp.get_field("publishedfiledetails")? is .Some(details) {
+            while (details.next_elem()?) is .Some(elem) {
+                let id = elem.str_or("publishedfileid", "")?
+                let title = elem.str_or("title", id)?
+                let preview = elem.str_or("preview_url", "")?
+                let fsize = elem.u64_or("file_size", 0u64)?
+                let subs = elem.u64_or("subscriptions", 0u64)?
+                if !id.is_empty() {
+                    items.push(DiscoverItem {
+                        id,
+                        provider: .SteamWorkshop,
+                        title,
+                        preview_url: if is_allowed_https_url(preview) { preview } else { "" },
+                        download_url: "https://steamcommunity.com/sharedfiles/filedetails/?id=$id",
+                        source_url: "https://steamcommunity.com/sharedfiles/filedetails/?id=$id",
+                        author: "Steam Workshop",
+                        license: "Steam Workshop",
+                        wallpaper_type: "Scene",
+                        resolution: "",
+                        file_size_bytes: fsize,
+                        subscriptions: subs,
+                    })
+                }
+            }
+        }
+    }
+    let count = items.len()
+    DiscoverPage {
+        provider: .SteamWorkshop,
+        page: if page == 0u32 { 1u32 } else { page },
+        total_pages: 1u32,
+        total_count: count,
+        request_id: req_id,
+        items,
+    }
+}
+
+priv fn extract_attr_value(html: str, start: u64, attr: str) -> Option<str> {
+    let pos = html.find_from(attr, start) catch { NotFound => return .None }
+    let val_start = pos + attr.len()
+    let end = html.find_from("\"", val_start) catch { NotFound => return .None }
+    let sub: view str = html[val_start..end]
+    .Some(sub.to_owned())
+}
+
+/// Extracts MotionBGs card entries (`href="/..."` + `data-src`/`src` preview) constrained to HTTPS allow-list.
+pub fn parse_motionbgs_html(html: str, page: u32, req_id: u64) -> DiscoverPage {
+    let items: Vec<DiscoverItem> = []
+    let cursor: u64 = 0u64
+    while items.len() < 48u64 {
+        let pos = html.find_from("href=\"/", cursor) catch { NotFound => break }
+        let path_start = pos + 6u64
+        let path_end = html.find_from("\"", path_start) catch { NotFound => break }
+        let rel_path: view str = html[path_start..path_end]
+        cursor = path_end + 1u64
+        if rel_path.contains("/media/") || rel_path.contains("/search") || rel_path.len() < 3u64 {
+            continue
+        }
+        let img = extract_attr_value(html, cursor, "src=\"").unwrap_or("")
+        let full_img = if img.starts_with("https://") {
+            img
+        } else if img.starts_with("/") {
+            "https://motionbgs.com$img"
+        } else {
+            ""
+        }
+        let full_page = "https://motionbgs.com$rel_path"
+        if is_allowed_https_url(full_page) {
+            let safe_preview = if is_allowed_https_url(full_img) { full_img } else { "" }
+            let slug = rel_path.trim()
+            items.push(DiscoverItem {
+                id: "mbg-$slug",
+                provider: .MotionBgs,
+                title: slug.replace("/", "").replace("-", " "),
+                preview_url: safe_preview,
+                download_url: full_page.clone(),
+                source_url: full_page,
+                author: "MotionBGs",
+                license: "Free Personal Use",
+                wallpaper_type: "Video",
+                resolution: "",
+                file_size_bytes: 0u64,
+                subscriptions: 0u64,
+            })
+        }
+    }
+    let count = items.len()
+    DiscoverPage {
+        provider: .MotionBgs,
+        page: if page == 0u32 { 1u32 } else { page },
+        total_pages: 1u32,
+        total_count: count,
+        request_id: req_id,
+        items,
+    }
+}
+
+priv fn strip_utf8_bom(s: str) -> view str {
+    let b: [u8] = s
+    if b.len() >= 3u64 && b[0u64] == 0xEFu8 && b[1u64] == 0xBBu8 && b[2u64] == 0xBFu8 {
+        s[3u64..]
+    } else {
+        s[0u64..]
+    }
+}
+
+/// Parses a `SHA256SUMS.txt` manifest line matching `filename`, stripping UTF-8 BOM and `*` binary marker.
+pub fn parse_sha256sums_entry(text: str, filename: str) -> Option<str> {
+    let clean: view str = strip_utf8_bom(text)
+    let target_low = to_ascii_lower(filename)
+    let lines = clean.lines()
+    for i in 0u64..lines.len() {
+        let line: view str = strip_utf8_bom(lines[i])
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let sp = trimmed.find(" ") catch { NotFound => continue }
+        let hash_owned: str = {
+            let hash_v: view str = trimmed[0u64..sp]
+            hash_v.to_owned()
+        }
+        let rest_owned: str = {
+            let rest_v: view str = trimmed[sp + 1u64..]
+            rest_v.trim()
+        }
+        let name = if rest_owned.starts_with("*") {
+            let s: view str = rest_owned[1u64..]
+            s.to_owned()
+        } else {
+            rest_owned
+        }
+        if hash_owned.len() == 64u64 && to_ascii_lower(name) == target_low {
+            return .Some(to_ascii_lower(hash_owned))
+        }
+    }
+    .None
+}

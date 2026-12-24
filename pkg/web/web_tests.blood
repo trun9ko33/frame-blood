@@ -1,0 +1,153 @@
+/// Unit tests and zero-allocation `@budget(max_heap_allocs: 0)` checks for `web`.
+namespace web
+
+@budget(max_heap_allocs: 0)
+priv fn hot_encode_prop_diff(mut enc: WebPropertyDiffEncoder, slot_idx: u64, v: f32, mut buf: core.ScratchBuf) -> u64 {
+    let _ = enc.update_float_at(slot_idx, v)
+    enc.encode_diff_into(mut buf)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_encode_audio(
+    mut ser: AudioSpectrumSerializer,
+    now_ns: u64,
+    bands_128: [f32],
+    peak: f32,
+    mut buf: core.ScratchBuf,
+) -> bool {
+    ser.encode_if_due(now_ns, bands_128, peak, mut buf)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_route_and_fps(
+    router: ClickOriginRouter,
+    mut fps: WebFpsCapScheduler,
+    now_ns: u64,
+) -> bool {
+    let route = router.route(1250i32, 750i32, .Click)
+    let is_dom = route is .JsDomBridge { .. }
+    fps.should_tick(now_ns) && is_dom
+}
+
+priv fn buf_to_str(b: core.ScratchBuf) -> str fails { std.Malformed } {
+    std.text.from_utf8_slice(b.view_of())?
+}
+
+test "WebPropertyDiffEncoder emits minimal JSON diffs with zero steady-state allocs" {
+    let enc = WebPropertyDiffEncoder.new()
+    let buf = core.ScratchBuf.with_capacity(512u64)
+
+    assert(enc.set_value("title", .Text { v: "Hi \"Web\"\nOK" }))
+    assert(enc.set_value("speed", .Float { v: 1.25 }))
+    assert(enc.set_value("accent", .Color { r: 0.5, g: 1.0, b: 0.0 }))
+    assert(enc.encode_diff_into(mut buf) == 3u64)
+    let s = buf_to_str(buf)?
+    assert(s.contains("\"title\":{\"value\":\"Hi \\\"Web\\\"\\nOK\"}"))
+    assert(s.contains("\"speed\":{\"value\":1.25}"))
+    assert(s.contains("\"accent\":{\"value\":\"0.5 1 0\"}"))
+
+    // Unchanged update emits 0 keys.
+    assert(!enc.set_value("speed", .Float { v: 1.25 }))
+    assert(enc.encode_diff_into(mut buf) == 0u64)
+
+    // Zero-alloc steady-state float diff update into pre-sized ScratchBuf.
+    assert(hot_encode_prop_diff(mut enc, 1u64, 2.5, mut buf) == 1u64)
+    assert(buf_to_str(buf)? == "{\"speed\":{\"value\":2.5}}")
+}
+
+test "AudioSpectrumSerializer throttles 128-band payload and deduplicates silence" {
+    let ser = AudioSpectrumSerializer.new(DEFAULT_AUDIO_PUSH_INTERVAL_NS)
+    let buf = core.ScratchBuf.with_capacity(2048u64)
+    let bands: Vec<f32> = Vec.with_capacity<f32>(128u64)
+    for i in 0u64..128u64 {
+        bands.push(if i == 10u64 { 0.75 } else { 0.1 })
+    }
+
+    assert(hot_encode_audio(mut ser, 1_000_000_000u64, bands.view_of(), 0.75, mut buf))
+    let js = buf_to_str(buf)?
+    assert(js.starts_with("window.__frameDispatchAudio(["))
+    assert(js.ends_with("]);"))
+    assert(js.contains("0.75"))
+
+    // Within 33 ms throttle -> dropped.
+    assert(!hot_encode_audio(mut ser, 1_010_000_000u64, bands.view_of(), 0.75, mut buf))
+    // After 34 ms -> emitted.
+    assert(hot_encode_audio(mut ser, 1_034_000_000u64, bands.view_of(), 0.75, mut buf))
+
+    // Silence emits one zero frame then deduplicates subsequent silence.
+    let zeros: [f32; 128] = [0.0; 128]
+    assert(hot_encode_audio(mut ser, 1_100_000_000u64, zeros, 0.0, mut buf))
+    assert(!hot_encode_audio(mut ser, 1_200_000_000u64, zeros, 0.0, mut buf))
+}
+
+test "MediaBridgeSerializer deduplicates unchanged status, props, timeline, and thumbnail" {
+    let m = MediaBridgeSerializer.new()
+    let buf = core.ScratchBuf.with_capacity(1024u64)
+
+    assert(m.encode_playback_if_changed(.Playing, mut buf))
+    assert(buf_to_str(buf)? == "window.__frameDispatchMediaPlayback({\"state\":1});")
+    assert(!m.encode_playback_if_changed(.Playing, mut buf))
+
+    assert(m.encode_properties_if_changed("Song", "Artist", "", "Album", "", "Pop", "music", mut buf))
+    assert(buf_to_str(buf)?.contains("\"title\":\"Song\""))
+    assert(!m.encode_properties_if_changed("Song", "Artist", "", "Album", "", "Pop", "music", mut buf))
+
+    assert(m.encode_timeline_if_changed(12.5, 180.0, mut buf))
+    assert(buf_to_str(buf)? == "window.__frameDispatchMediaTimeline({\"position\":12.5,\"duration\":180});")
+    assert(!m.encode_timeline_if_changed(12.55, 180.0, mut buf))
+    assert(m.encode_timeline_if_changed(13.0, 180.0, mut buf))
+
+    assert(m.encode_thumbnail_if_changed(1u64, "data:image/png;base64,AA", "#112233", "#223344", "#334455", "#FFFFFF", "#000000", mut buf))
+    assert(!m.encode_thumbnail_if_changed(1u64, "data:image/png;base64,AA", "#112233", "#223344", "#334455", "#FFFFFF", "#000000", mut buf))
+}
+
+test "ClickOriginRouter, FirstPaintGate, FPS cap, PathGuard, and slim Chromium args" {
+    // WebView2 AdditionalBrowserArguments must stay strictly < 520 chars!
+    assert(WEB_WALLPAPER_BROWSER_ARGS.len() < 520u64)
+    assert(WEB_WALLPAPER_BROWSER_ARGS.contains("--disable-background-networking"))
+    assert(WEB_WALLPAPER_BROWSER_ARGS.contains("--disable-sync"))
+    assert(WEB_WALLPAPER_BROWSER_ARGS.contains("--disable-extensions"))
+    assert(WEB_WALLPAPER_BROWSER_ARGS.contains("--disable-speech-api"))
+    assert(WEB_WALLPAPER_BROWSER_ARGS.contains("--js-flags=--max-old-space-size=64"))
+
+    // Same-origin uses JsDomBridge (preserving Explorer drag #38) with DPI scaling.
+    let router = ClickOriginRouter.new(1.25)
+    router.has_mouse_button_listener = true
+    let fps = WebFpsCapScheduler.new(DEFAULT_WEB_TARGET_FPS)
+    assert(hot_route_and_fps(router, mut fps, 1_000_000_000u64))
+    let r_same = router.route(1250i32, 750i32, .Click)
+    assert(r_same is .JsDomBridge { .. })
+    if r_same is .JsDomBridge { css_x, css_y, kind } {
+        let _ = kind
+        assert(core.abs_f32(css_x - 1000.0) < 0.01)
+        assert(core.abs_f32(css_y - 600.0) < 0.01)
+    }
+
+    // Cross-origin iframe falls back to NativePostMessage.
+    router.has_cross_origin_iframe = true
+    assert(router.route(100i32, 200i32, .Down) is .NativePostMessage { .. })
+    router.paused = true
+    assert(router.route(100i32, 200i32, .Down) is .Drop)
+
+    // First-paint gate eliminates white flash.
+    let gate = FirstPaintGate.new(2_000_000_000u64)
+    gate.begin_navigation(1_000_000_000u64)
+    assert(!gate.on_dom_ready())
+    assert(!gate.should_reveal(1_500_000_000u64))
+    assert(gate.on_first_paint())
+    assert(gate.state == .Revealed)
+
+    let gate_timeout = FirstPaintGate.new(2_000_000_000u64)
+    gate_timeout.begin_navigation(1_000_000_000u64)
+    assert(!gate_timeout.should_reveal(2_999_999_999u64))
+    assert(gate_timeout.should_reveal(3_000_000_000u64))
+
+    // Path traversal guard.
+    assert((build_entry_url("./sub/index.html") ?? "") == "https://frame.localhost/sub/index.html")
+    assert(sanitize_relative_asset_path("../secret.txt") is .None)
+    assert(sanitize_relative_asset_path("/etc/passwd") is .None)
+    assert(sanitize_relative_asset_path("C:\\Windows\\win.ini") is .None)
+    assert((sanitize_relative_asset_path("my%20file.js") ?? "") == "my file.js")
+    assert(guess_mime_type("app.MJS") == "application/javascript; charset=utf-8")
+    assert(guess_mime_type("bg.webp") == "image/webp")
+}

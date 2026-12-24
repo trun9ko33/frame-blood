@@ -1,0 +1,16 @@
+/// Structured errors for zero-copy JSONC parsing, scene/project/material schemas, VDF, and settings.
+namespace scene
+
+/// Error returned by `scene` lexers, parsers, and validators.
+@derive(Eq, Copy)
+pub enum Error {
+    UnexpectedEof { offset: u64 }
+    InvalidSyntax { offset: u64, code: u32 }
+    InvalidNumber { offset: u64 }
+    InvalidString { offset: u64 }
+    InvalidUtf8 { offset: u64 }
+    NestingLimit { depth: u32 }
+    UnsafePath { offset: u64 }
+    TypeMismatch { offset: u64 }
+    Overflow
+}

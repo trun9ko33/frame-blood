@@ -1,0 +1,10 @@
+Package {
+    name: "desktop"
+    src: "."
+    caps: []
+    deps: [Dep { name: "core" }]
+    batches: [
+        Batch { name: "desktop", include: ["pkg/desktop/*.blood"], exclude: ["pkg/desktop/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/desktop/*_tests.blood"] }
+    ]
+}

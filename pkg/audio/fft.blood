@@ -1,0 +1,710 @@
+/// Pure-Blood SIMD Radix-2 2048-point FFT and 64-band logarithmic stereo spectrum analyzer.
+/// Matches `frame-audio` layout (`[0..64]` Left, `[64..128]` Right), Hann window, AGC,
+/// high-frequency tilt curve, and fast-attack / smooth-decay temporal smoothing.
+/// Zero heap allocations per `process_frame()` / `compute_snapshot()`.
+namespace audio
+
+/// FFT window length (2048 samples ~= 42.7 ms @ 48 kHz -> ~23.44 Hz bin resolution).
+pub const FFT_SIZE: u64 = 2048u64
+/// Half FFT size (number of unique complex twiddles / positive-frequency Nyquist bin).
+pub const FFT_HALF: u64 = 1024u64
+/// Number of logarithmic spectrum bands per stereo channel (`64` Left + `64` Right = `128`).
+pub const BANDS_PER_CHANNEL: u64 = 64u64
+/// Total flattened Wallpaper Engine Web API spectrum length (`[0..64]` L, `[64..128]` R).
+pub const TOTAL_WEB_BANDS: u64 = 128u64
+/// Quietest spectrum peak the automatic gain lifts to full scale.
+pub const AGC_FLOOR: f32 = 0.03
+/// Threshold below which audio energy is treated as silence.
+pub const SILENCE_THRESHOLD: f32 = 1e-4
+
+/// Stereo 32-band downsampled spectrum snapshot (`g_AudioSpectrum32Left/Right`).
+pub struct StereoBands32 {
+    pub left: [f32; 32]
+    pub right: [f32; 32]
+}
+
+/// Stereo 16-band downsampled spectrum snapshot (`g_AudioSpectrum16Left/Right`).
+pub struct StereoBands16 {
+    pub left: [f32; 16]
+    pub right: [f32; 16]
+}
+
+/// Detected spectral peak with parabolic sub-bin frequency estimate.
+@derive(Copy)
+pub struct FrequencyPeak {
+    pub bin: u64 = 0
+    pub freq_hz: f32 = 0.0
+    pub magnitude: f32 = 0.0
+}
+
+/// Snapshot of the current stereo audio spectrum, peak, and RMS levels.
+pub struct AudioSpectrumSnapshot {
+    pub left_64: [f32; 64]
+    pub right_64: [f32; 64]
+    pub peak: f32 = 0.0
+    pub rms_l: f32 = 0.0
+    pub rms_r: f32 = 0.0
+}
+
+pub fn AudioSpectrumSnapshot.silent() -> AudioSpectrumSnapshot {
+    AudioSpectrumSnapshot {
+        left_64: [0.0; 64],
+        right_64: [0.0; 64],
+        peak: 0.0,
+        rms_l: 0.0,
+        rms_r: 0.0,
+    }
+}
+
+/// Returns `true` when peak band energy is effectively silent (`peak < 1e-4`).
+@inline
+pub fn AudioSpectrumSnapshot.is_silent(s: AudioSpectrumSnapshot) -> bool {
+    s.peak < SILENCE_THRESHOLD
+}
+
+/// Packs into Wallpaper Engine's 128-element Web API array (`[0..64]` L, `[64..128]` R).
+pub fn AudioSpectrumSnapshot.to_we_web_128(s: AudioSpectrumSnapshot) -> [f32; 128] {
+    let out: [f32; 128] = [0.0; 128]
+    for i in 0u64..64u64 {
+        out[i] = s.left_64[i]
+        out[64u64 + i] = s.right_64[i]
+    }
+    out
+}
+
+/// Downsamples 64-band stereo data into 32 bands by averaging adjacent pairs.
+pub fn AudioSpectrumSnapshot.downsample_32(s: AudioSpectrumSnapshot) -> StereoBands32 {
+    let l: [f32; 32] = [0.0; 32]
+    let r: [f32; 32] = [0.0; 32]
+    for i in 0u64..32u64 {
+        let base = i * 2u64
+        l[i] = 0.5 * (s.left_64[base] + s.left_64[base + 1u64])
+        r[i] = 0.5 * (s.right_64[base] + s.right_64[base + 1u64])
+    }
+    StereoBands32 { left: l, right: r }
+}
+
+/// Downsamples 64-band stereo data into 16 bands by averaging groups of 4.
+pub fn AudioSpectrumSnapshot.downsample_16(s: AudioSpectrumSnapshot) -> StereoBands16 {
+    let l: [f32; 16] = [0.0; 16]
+    let r: [f32; 16] = [0.0; 16]
+    for i in 0u64..16u64 {
+        let base = i * 4u64
+        l[i] = 0.25 * (s.left_64[base] + s.left_64[base + 1u64] + s.left_64[base + 2u64] + s.left_64[base + 3u64])
+        r[i] = 0.25 * (s.right_64[base] + s.right_64[base + 1u64] + s.right_64[base + 2u64] + s.right_64[base + 3u64])
+    }
+    StereoBands16 { left: l, right: r }
+}
+
+/// Returns the index and amplitude of the strongest band on the left channel.
+pub fn AudioSpectrumSnapshot.peak_band_left(s: AudioSpectrumSnapshot) -> (u64, f32) {
+    let best_i: u64 = 0u64
+    let best_v: f32 = s.left_64[0u64]
+    for i in 1u64..64u64 {
+        let v = s.left_64[i]
+        if v > best_v {
+            best_v = v
+            best_i = i
+        }
+    }
+    (best_i, best_v)
+}
+
+/// Returns the index and amplitude of the strongest band on the right channel.
+pub fn AudioSpectrumSnapshot.peak_band_right(s: AudioSpectrumSnapshot) -> (u64, f32) {
+    let best_i: u64 = 0u64
+    let best_v: f32 = s.right_64[0u64]
+    for i in 1u64..64u64 {
+        let v = s.right_64[i]
+        if v > best_v {
+            best_v = v
+            best_i = i
+        }
+    }
+    (best_i, best_v)
+}
+
+/// Stateful stereo ring buffer, precomputed LUTs, and SIMD Radix-2 DIT FFT analyzer.
+/// All large working buffers live in pre-allocated `Vec`s so stack frames remain small
+/// and steady-state `process_frame()` performs zero heap allocations.
+pub struct SpectrumAnalyzer {
+    pub sample_rate: u32
+    priv ring_l: Vec<f32>
+    priv ring_r: Vec<f32>
+    priv write_pos: u64
+    priv hann: Vec<f32>
+    priv bitrev: Vec<u32>
+    priv twiddle_re: Vec<f32>
+    priv twiddle_im: Vec<f32>
+    priv stage_w_re: Vec<f32>
+    priv stage_w_im: Vec<f32>
+    priv band_start: Vec<u32>
+    priv band_end: Vec<u32>
+    priv band_treble: Vec<f32>
+    priv tilt: Vec<f32>
+    priv scratch_re: Vec<f32>
+    priv scratch_im: Vec<f32>
+    priv mag_l: Vec<f32>
+    priv mag_r: Vec<f32>
+    priv raw_l: Vec<f32>
+    priv raw_r: Vec<f32>
+    priv smooth_l: Vec<f32>
+    priv smooth_r: Vec<f32>
+    priv agc_peak: f32
+}
+
+priv fn make_f32_zeros(n: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0u64..n {
+        let _ = i
+        v.push(0.0)
+    }
+    v
+}
+
+priv fn make_u32_zeros(n: u64) -> Vec<u32> {
+    let v: Vec<u32> = Vec.with_capacity<u32>(n)
+    for i in 0u64..n {
+        let _ = i
+        v.push(0u32)
+    }
+    v
+}
+
+/// Computes `x^0.75 = sqrt(x * sqrt(x))` without calling `powf`.
+@inline
+priv fn pow_075(x: f32) -> f32 {
+    if x <= 0.0 { return 0.0 }
+    let s = std.f32.sqrt(x)
+    std.f32.sqrt(x * s)
+}
+
+@inline
+priv fn smooth_band(prev: f32, target: f32) -> f32 {
+    // Fast attack (0.72), smooth decay (0.22), snap tiny residuals to exact 0.0.
+    let coeff: f32 = if target > prev { 0.72 } else { 0.22 }
+    let next = prev + (target - prev) * coeff
+    if next < SILENCE_THRESHOLD { 0.0 } else { next }
+}
+
+/// Allocates and precomputes all FFT tables (Hann window, bit-reversal, twiddles, log bands, tilt).
+pub fn SpectrumAnalyzer.new(sample_rate: u32) -> SpectrumAnalyzer {
+    let sr: u32 = if sample_rate < 8000u32 { 8000u32 } else { sample_rate }
+
+    let hann = make_f32_zeros(FFT_SIZE)
+    let denom = (FFT_SIZE - 1u64).to_f32()
+    for i in 0u64..FFT_SIZE {
+        let phase = core.TAU * i.to_f32() / denom
+        hann[i] = 0.5 * (1.0 - std.f32.cos(phase))
+    }
+
+    // Precompute bit-reversal permutation table for N = 2048 (11 bits).
+    let bitrev = make_u32_zeros(FFT_SIZE)
+    let j: u64 = 0u64
+    for i in 1u64..FFT_SIZE {
+        let bit: u64 = FFT_SIZE >> 1
+        while (j & bit) != 0u64 {
+            j = j ^ bit
+            bit = bit >> 1
+        }
+        j = j ^ bit
+        bitrev[i] = j.to_u32()
+    }
+
+    // Precompute root-of-unity twiddle table for half circle (k = 0..1024).
+    let twiddle_re = make_f32_zeros(FFT_HALF)
+    let twiddle_im = make_f32_zeros(FFT_HALF)
+    let n_f = FFT_SIZE.to_f32()
+    for k in 0u64..FFT_HALF {
+        let angle = -core.TAU * k.to_f32() / n_f
+        let (s, c) = std.f32.sin_cos(angle)
+        twiddle_re[k] = c
+        twiddle_im[k] = s
+    }
+
+    // Precompute 64 monotonically increasing logarithmic FFT bin ranges over [25 Hz, min(nyquist, 16 kHz)].
+    let nyquist_raw = sr.to_f32() * 0.5
+    let nyquist: f32 = if nyquist_raw < 4000.0 { 4000.0 } else { nyquist_raw }
+    let min_hz: f32 = 25.0
+    let max_hz: f32 = if nyquist < 16000.0 { nyquist } else { 16000.0 }
+    let ratio = max_hz / min_hz
+    let max_bin = FFT_HALF - 1u64
+    let hz_per_bin = sr.to_f32() / n_f
+
+    let band_start = make_u32_zeros(BANDS_PER_CHANNEL)
+    let band_end = make_u32_zeros(BANDS_PER_CHANNEL)
+    let band_treble = make_f32_zeros(BANDS_PER_CHANNEL)
+    let tilt = make_f32_zeros(BANDS_PER_CHANNEL)
+    let bands_f = BANDS_PER_CHANNEL.to_f32()
+    let bands_m1_f = (BANDS_PER_CHANNEL - 1u64).to_f32()
+
+    for band in 0u64..BANDS_PER_CHANNEL {
+        let t0 = band.to_f32() / bands_f
+        let t1 = (band + 1u64).to_f32() / bands_f
+        let f0 = min_hz * std.f32.pow(ratio, t0)
+        let f1 = min_hz * std.f32.pow(ratio, t1)
+        let b0_raw = std.f32.floor(f0 / hz_per_bin).to_u64()
+        let b0 = if b0_raw < 1u64 { 1u64 } else if b0_raw > max_bin { max_bin } else { b0_raw }
+        let b1_raw = std.f32.ceil(f1 / hz_per_bin).to_u64()
+        let b1 = if b1_raw < b0 { b0 } else if b1_raw > max_bin { max_bin } else { b1_raw }
+        band_start[band] = b0.to_u32()
+        band_end[band] = b1.to_u32()
+
+        let tb = band.to_f32() / bands_m1_f
+        band_treble[band] = 1.0 + 1.5 * tb
+        let s = core.clamp_f32((tb - 0.1) / 0.4, 0.0, 1.0)
+        tilt[band] = 1.0 + 1.6 * s * s * (3.0 - 2.0 * s)
+    }
+
+    SpectrumAnalyzer {
+        sample_rate: sr,
+        ring_l: make_f32_zeros(FFT_SIZE),
+        ring_r: make_f32_zeros(FFT_SIZE),
+        write_pos: 0u64,
+        hann,
+        bitrev,
+        twiddle_re,
+        twiddle_im,
+        stage_w_re: make_f32_zeros(FFT_HALF),
+        stage_w_im: make_f32_zeros(FFT_HALF),
+        band_start,
+        band_end,
+        band_treble,
+        tilt,
+        scratch_re: make_f32_zeros(FFT_SIZE),
+        scratch_im: make_f32_zeros(FFT_SIZE),
+        mag_l: make_f32_zeros(FFT_HALF + 1u64),
+        mag_r: make_f32_zeros(FFT_HALF + 1u64),
+        raw_l: make_f32_zeros(BANDS_PER_CHANNEL),
+        raw_r: make_f32_zeros(BANDS_PER_CHANNEL),
+        smooth_l: make_f32_zeros(BANDS_PER_CHANNEL),
+        smooth_r: make_f32_zeros(BANDS_PER_CHANNEL),
+        agc_peak: 0.12,
+    }
+}
+
+/// Returns the configured treble-tilt gain for `band` (`0..64`).
+pub fn SpectrumAnalyzer.tilt_gain(a: SpectrumAnalyzer, band: u64) -> f32 {
+    a.tilt[band]
+}
+
+/// Returns the FFT bin range `(start, end)` inclusive for logarithmic band `band` (`0..64`).
+pub fn SpectrumAnalyzer.band_range(a: SpectrumAnalyzer, band: u64) -> (u64, u64) {
+    (a.band_start[band].to_u64(), a.band_end[band].to_u64())
+}
+
+/// Returns the most recently computed raw magnitude for FFT bin `bin` (`0..=1024`).
+pub fn SpectrumAnalyzer.bin_magnitude(a: SpectrumAnalyzer, left: bool, bin: u64) -> f32 {
+    if left { a.mag_l[bin] } else { a.mag_r[bin] }
+}
+
+/// Appends interleaved stereo `f32` samples (`[L0, R0, L1, R1, ...]`) into the ring buffer.
+pub fn SpectrumAnalyzer.push_stereo(mut a: SpectrumAnalyzer, interleaved_lr: [f32]) {
+    let pairs = interleaved_lr.len() >> 1
+    let wp = a.write_pos
+    let mask = FFT_SIZE - 1u64
+    for i in 0u64..pairs {
+        let base = i << 1
+        a.ring_l[wp] = interleaved_lr[base]
+        a.ring_r[wp] = interleaved_lr[base + 1u64]
+        wp = (wp + 1u64) & mask
+    }
+    a.write_pos = wp
+}
+
+/// Pushes `frames` of silence (`0.0`) into both stereo channels.
+pub fn SpectrumAnalyzer.push_silence(mut a: SpectrumAnalyzer, frames: u64) {
+    let count = if frames > FFT_SIZE { FFT_SIZE } else { frames }
+    let wp = a.write_pos
+    let mask = FFT_SIZE - 1u64
+    for i in 0u64..count {
+        let _ = i
+        a.ring_l[wp] = 0.0
+        a.ring_r[wp] = 0.0
+        wp = (wp + 1u64) & mask
+    }
+    a.write_pos = wp
+}
+
+/// In-place SIMD Radix-2 DIT FFT using precomputed bit-reversal and twiddle tables.
+priv fn fft_radix2_simd(
+    mut re: [f32],
+    mut im: [f32],
+    bitrev: [u32],
+    twiddle_re: [f32],
+    twiddle_im: [f32],
+    mut stage_w_re: [f32],
+    mut stage_w_im: [f32],
+) {
+    // 1. Bit-reversal permutation via precomputed LUT.
+    for i in 1u64..FFT_SIZE {
+        let j = bitrev[i].to_u64()
+        if i < j {
+            let tr = re[i]
+            re[i] = re[j]
+            re[j] = tr
+            let ti = im[i]
+            im[i] = im[j]
+            im[j] = ti
+        }
+    }
+
+    // 2. Stage len=2 (half=1, twiddle = 1+0i): pure add/sub, zero multiplies.
+    let s0: u64 = 0u64
+    while s0 < FFT_SIZE {
+        let ur = re[s0]
+        let ui = im[s0]
+        let vr = re[s0 + 1u64]
+        let vi = im[s0 + 1u64]
+        re[s0] = ur + vr
+        im[s0] = ui + vi
+        re[s0 + 1u64] = ur - vr
+        im[s0 + 1u64] = ui - vi
+        s0 += 2u64
+    }
+
+    // 3. Stage len=4 (half=2, twiddles = [1+0i, 0-1i]): zero multiplies.
+    let s1: u64 = 0u64
+    while s1 < FFT_SIZE {
+        // k = 0: w = (1, 0)
+        let u0r = re[s1]
+        let u0i = im[s1]
+        let v0r = re[s1 + 2u64]
+        let v0i = im[s1 + 2u64]
+        re[s1] = u0r + v0r
+        im[s1] = u0i + v0i
+        re[s1 + 2u64] = u0r - v0r
+        im[s1 + 2u64] = u0i - v0i
+        // k = 1: w = (0, -1), so v * w = (v_im, -v_re)
+        let u1r = re[s1 + 1u64]
+        let u1i = im[s1 + 1u64]
+        let v1r = im[s1 + 3u64]
+        let v1i = -re[s1 + 3u64]
+        re[s1 + 1u64] = u1r + v1r
+        im[s1 + 1u64] = u1i + v1i
+        re[s1 + 3u64] = u1r - v1r
+        im[s1 + 3u64] = u1i - v1i
+        s1 += 4u64
+    }
+
+    // 4. SIMD stages len = 8 .. 2048 (half >= 4): 4 butterflies per iteration with f32x4.
+    let len: u64 = 8u64
+    while len <= FFT_SIZE {
+        let half = len >> 1
+        let stride = FFT_SIZE / len
+        // Gather contiguous stage twiddles once so butterflies use aligned vector loads.
+        for k in 0u64..half {
+            let tidx = k * stride
+            stage_w_re[k] = twiddle_re[tidx]
+            stage_w_im[k] = twiddle_im[tidx]
+        }
+
+        let start: u64 = 0u64
+        while start < FFT_SIZE {
+            let k: u64 = 0u64
+            while k < half {
+                let ui_base = start + k
+                let vi_base = ui_base + half
+                let u_re = std.simd.f32x4.load_slice(re, ui_base)
+                let u_im = std.simd.f32x4.load_slice(im, ui_base)
+                let v_re = std.simd.f32x4.load_slice(re, vi_base)
+                let v_im = std.simd.f32x4.load_slice(im, vi_base)
+                let w_re = std.simd.f32x4.load_slice(stage_w_re, k)
+                let w_im = std.simd.f32x4.load_slice(stage_w_im, k)
+                let t_re = std.simd.f32x4.fma(v_re, w_re, -(v_im * w_im))
+                let t_im = std.simd.f32x4.fma(v_re, w_im, v_im * w_re)
+                std.simd.f32x4.store_slice(u_re + t_re, mut re, ui_base)
+                std.simd.f32x4.store_slice(u_im + t_im, mut im, ui_base)
+                std.simd.f32x4.store_slice(u_re - t_re, mut re, vi_base)
+                std.simd.f32x4.store_slice(u_im - t_im, mut im, vi_base)
+                k += 4u64
+            }
+            start += len
+        }
+        len = len << 1
+    }
+}
+
+priv fn analyze_one_channel(
+    ring: [f32],
+    write_pos: u64,
+    hann: [f32],
+    bitrev: [u32],
+    twiddle_re: [f32],
+    twiddle_im: [f32],
+    mut stage_w_re: [f32],
+    mut stage_w_im: [f32],
+    band_start: [u32],
+    band_end: [u32],
+    band_treble: [f32],
+    mut scratch_re: [f32],
+    mut scratch_im: [f32],
+    mut out_mag: [f32],
+    mut out_raw: [f32],
+) -> f32 {
+    let mask = FFT_SIZE - 1u64
+    let sum_sq_vec = std.simd.f32x4.splat(0.0)
+    // Copy ring buffer in chronological order, apply Hann window, and accumulate RMS.
+    // Split at wraparound point so both halves use contiguous SIMD loads.
+    let tail = FFT_SIZE - write_pos
+    let i: u64 = 0u64
+    let zero_v = std.simd.f32x4.splat(0.0)
+    while i + 4u64 <= tail {
+        let s = std.simd.f32x4.load_slice(ring, write_pos + i)
+        let h = std.simd.f32x4.load_slice(hann, i)
+        sum_sq_vec = std.simd.f32x4.fma(s, s, sum_sq_vec)
+        std.simd.f32x4.store_slice(s * h, mut scratch_re, i)
+        std.simd.f32x4.store_slice(zero_v, mut scratch_im, i)
+        i += 4u64
+    }
+    while i < tail {
+        let s = ring[write_pos + i]
+        sum_sq_vec = sum_sq_vec + std.simd.f32x4.from_array([s * s, 0.0, 0.0, 0.0])
+        scratch_re[i] = s * hann[i]
+        scratch_im[i] = 0.0
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < write_pos {
+        let dst = tail + j
+        let s = ring[j]
+        sum_sq_vec = sum_sq_vec + std.simd.f32x4.from_array([s * s, 0.0, 0.0, 0.0])
+        scratch_re[dst] = s * hann[dst]
+        scratch_im[dst] = 0.0
+        j += 1u64
+    }
+    let rms = std.f32.sqrt(std.simd.f32x4.reduce_add(sum_sq_vec) / FFT_SIZE.to_f32())
+    let _ = mask
+
+    fft_radix2_simd(
+        mut scratch_re,
+        mut scratch_im,
+        bitrev,
+        twiddle_re,
+        twiddle_im,
+        mut stage_w_re,
+        mut stage_w_im,
+    )
+
+    // Compensate Hann window coherent gain (0.5) & real symmetry (2.0).
+    let norm: f32 = 4.0 / FFT_SIZE.to_f32()
+    let norm_v = std.simd.f32x4.splat(norm)
+    let bin: u64 = 0u64
+    while bin + 4u64 <= FFT_HALF {
+        let rv = std.simd.f32x4.load_slice(scratch_re, bin)
+        let iv = std.simd.f32x4.load_slice(scratch_im, bin)
+        let mv = std.simd.f32x4.sqrt(std.simd.f32x4.fma(rv, rv, iv * iv)) * norm_v
+        std.simd.f32x4.store_slice(mv, mut out_mag, bin)
+        bin += 4u64
+    }
+    while bin <= FFT_HALF {
+        let r = scratch_re[bin]
+        let imv = scratch_im[bin]
+        out_mag[bin] = std.f32.sqrt(r * r + imv * imv) * norm
+        bin += 1u64
+    }
+
+    for band in 0u64..BANDS_PER_CHANNEL {
+        let b0 = band_start[band].to_u64()
+        let b1 = band_end[band].to_u64()
+        let max_mag: f32 = 0.0
+        let sum_mag: f32 = 0.0
+        for b in b0..=b1 {
+            let m = out_mag[b]
+            if m > max_mag { max_mag = m }
+            sum_mag += m
+        }
+        let count = (b1 - b0 + 1u64).to_f32()
+        let avg_mag = sum_mag / count
+        let val = (0.6 * max_mag + 0.4 * avg_mag) * band_treble[band]
+        out_raw[band] = if val < SILENCE_THRESHOLD { 0.0 } else { val }
+    }
+    rms
+}
+
+/// Runs stereo FFT + AGC + tilt + temporal smoothing over the current ring buffer.
+/// Zero heap allocations.
+pub fn SpectrumAnalyzer.compute_snapshot(mut a: SpectrumAnalyzer) -> AudioSpectrumSnapshot {
+    let rms_l = analyze_one_channel(
+        a.ring_l.view_of(),
+        a.write_pos,
+        a.hann.view_of(),
+        a.bitrev.view_of(),
+        a.twiddle_re.view_of(),
+        a.twiddle_im.view_of(),
+        mut a.stage_w_re.items.slice_mut(0u64, FFT_HALF),
+        mut a.stage_w_im.items.slice_mut(0u64, FFT_HALF),
+        a.band_start.view_of(),
+        a.band_end.view_of(),
+        a.band_treble.view_of(),
+        mut a.scratch_re.items.slice_mut(0u64, FFT_SIZE),
+        mut a.scratch_im.items.slice_mut(0u64, FFT_SIZE),
+        mut a.mag_l.items.slice_mut(0u64, FFT_HALF + 1u64),
+        mut a.raw_l.items.slice_mut(0u64, BANDS_PER_CHANNEL),
+    )
+    let rms_r = analyze_one_channel(
+        a.ring_r.view_of(),
+        a.write_pos,
+        a.hann.view_of(),
+        a.bitrev.view_of(),
+        a.twiddle_re.view_of(),
+        a.twiddle_im.view_of(),
+        mut a.stage_w_re.items.slice_mut(0u64, FFT_HALF),
+        mut a.stage_w_im.items.slice_mut(0u64, FFT_HALF),
+        a.band_start.view_of(),
+        a.band_end.view_of(),
+        a.band_treble.view_of(),
+        mut a.scratch_re.items.slice_mut(0u64, FFT_SIZE),
+        mut a.scratch_im.items.slice_mut(0u64, FFT_SIZE),
+        mut a.mag_r.items.slice_mut(0u64, FFT_HALF + 1u64),
+        mut a.raw_r.items.slice_mut(0u64, BANDS_PER_CHANNEL),
+    )
+
+    let frame_raw_peak: f32 = 0.0
+    for i in 0u64..BANDS_PER_CHANNEL {
+        let l = a.raw_l[i]
+        let r = a.raw_r[i]
+        if l > frame_raw_peak { frame_raw_peak = l }
+        if r > frame_raw_peak { frame_raw_peak = r }
+    }
+
+    // Gentle AGC matching frame-audio loudness adaptation while keeping true silence at 0.0.
+    if frame_raw_peak > SILENCE_THRESHOLD {
+        if frame_raw_peak > a.agc_peak {
+            a.agc_peak = a.agc_peak + (frame_raw_peak - a.agc_peak) * 0.35
+        } else {
+            let decayed = a.agc_peak * 0.992
+            a.agc_peak = if decayed < AGC_FLOOR { AGC_FLOOR } else { decayed }
+        }
+        let denom = if a.agc_peak < AGC_FLOOR { AGC_FLOOR } else { a.agc_peak }
+        let gain_raw = 0.85 / denom
+        let agc_gain: f32 = if gain_raw < 1.0 { 1.0 } else { gain_raw }
+        for i in 0u64..BANDS_PER_CHANNEL {
+            let ti = a.tilt[i]
+            let vl = pow_075(a.raw_l[i] * agc_gain) * ti
+            let vr = pow_075(a.raw_r[i] * agc_gain) * ti
+            let cl = if vl > 2.0 { 2.0 } else if vl < SILENCE_THRESHOLD { 0.0 } else { vl }
+            let cr = if vr > 2.0 { 2.0 } else if vr < SILENCE_THRESHOLD { 0.0 } else { vr }
+            a.raw_l[i] = cl
+            a.raw_r[i] = cr
+        }
+    } else {
+        let decayed = a.agc_peak * 0.99
+        a.agc_peak = if decayed < 0.08 { 0.08 } else { decayed }
+        for i in 0u64..BANDS_PER_CHANNEL {
+            a.raw_l[i] = 0.0
+            a.raw_r[i] = 0.0
+        }
+    }
+
+    let out_l: [f32; 64] = [0.0; 64]
+    let out_r: [f32; 64] = [0.0; 64]
+    let peak: f32 = 0.0
+    for i in 0u64..BANDS_PER_CHANNEL {
+        let sl = smooth_band(a.smooth_l[i], a.raw_l[i])
+        let sr = smooth_band(a.smooth_r[i], a.raw_r[i])
+        a.smooth_l[i] = sl
+        a.smooth_r[i] = sr
+        out_l[i] = sl
+        out_r[i] = sr
+        if sl > peak { peak = sl }
+        if sr > peak { peak = sr }
+    }
+
+    AudioSpectrumSnapshot {
+        left_64: out_l,
+        right_64: out_r,
+        peak,
+        rms_l,
+        rms_r,
+    }
+}
+
+/// Pushes interleaved stereo samples and runs one full FFT + smoothing update with zero heap allocations.
+pub fn SpectrumAnalyzer.process_frame(
+    mut a: SpectrumAnalyzer,
+    interleaved_lr: [f32],
+) -> AudioSpectrumSnapshot {
+    a.push_stereo(interleaved_lr)
+    a.compute_snapshot()
+}
+
+/// Smoothly decays the stored spectrum toward `0.0` during idle silence without running FFT.
+pub fn SpectrumAnalyzer.decay_silence(mut a: SpectrumAnalyzer) -> AudioSpectrumSnapshot {
+    let out_l: [f32; 64] = [0.0; 64]
+    let out_r: [f32; 64] = [0.0; 64]
+    let peak: f32 = 0.0
+    for i in 0u64..BANDS_PER_CHANNEL {
+        let sl = smooth_band(a.smooth_l[i], 0.0)
+        let sr = smooth_band(a.smooth_r[i], 0.0)
+        a.smooth_l[i] = sl
+        a.smooth_r[i] = sr
+        out_l[i] = sl
+        out_r[i] = sr
+        if sl > peak { peak = sl }
+        if sr > peak { peak = sr }
+    }
+    AudioSpectrumSnapshot {
+        left_64: out_l,
+        right_64: out_r,
+        peak,
+        rms_l: 0.0,
+        rms_r: 0.0,
+    }
+}
+
+/// Detects local spectral peaks in `[min_hz, max_hz]` using parabolic sub-bin interpolation.
+/// Returned peaks are sorted descending by magnitude (up to `max_peaks`).
+pub fn SpectrumAnalyzer.detect_peaks(
+    a: SpectrumAnalyzer,
+    left: bool,
+    min_hz: f32,
+    max_hz: f32,
+    threshold: f32,
+    max_peaks: u64,
+) -> Vec<FrequencyPeak> {
+    let mag = if left { a.mag_l.view_of() } else { a.mag_r.view_of() }
+    let hz_per_bin = a.sample_rate.to_f32() / FFT_SIZE.to_f32()
+    let b_lo_raw = std.f32.floor(min_hz / hz_per_bin).to_u64()
+    let b_lo = if b_lo_raw < 1u64 { 1u64 } else { b_lo_raw }
+    let b_hi_raw = std.f32.ceil(max_hz / hz_per_bin).to_u64()
+    let b_hi = if b_hi_raw >= FFT_HALF { FFT_HALF - 1u64 } else { b_hi_raw }
+
+    let peaks: Vec<FrequencyPeak> = []
+    if b_hi < b_lo { return peaks }
+
+    for k in b_lo..=b_hi {
+        let m0 = mag[k - 1u64]
+        let m1 = mag[k]
+        let m2 = mag[k + 1u64]
+        if m1 >= threshold && m1 >= m0 && m1 >= m2 && (m1 > m0 || m1 > m2) {
+            // Parabolic interpolation on log-magnitudes gives sharper sub-bin accuracy for Hann window.
+            let y0 = std.f32.ln(if m0 > 1e-12 { m0 } else { 1e-12 })
+            let y1 = std.f32.ln(if m1 > 1e-12 { m1 } else { 1e-12 })
+            let y2 = std.f32.ln(if m2 > 1e-12 { m2 } else { 1e-12 })
+            let denom = y0 - 2.0 * y1 + y2
+            let delta = if core.abs_f32(denom) > 1e-9 {
+                core.clamp_f32(0.5 * (y0 - y2) / denom, -0.5, 0.5)
+            } else {
+                0.0
+            }
+            let freq_hz = (k.to_f32() + delta) * hz_per_bin
+            peaks.push(FrequencyPeak { bin: k, freq_hz, magnitude: m1 })
+        }
+    }
+
+    peaks.sort_by { pa, pb =>
+        if pa.magnitude > pb.magnitude {
+            .Less
+        } else if pa.magnitude < pb.magnitude {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    if max_peaks > 0u64 && peaks.len() > max_peaks {
+        peaks.slice(0u64, max_peaks)
+    } else {
+        peaks
+    }
+}

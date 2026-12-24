@@ -1,0 +1,550 @@
+/// Single-pass zero-copy JSONC lexer directly over raw `[u8]` bytes.
+/// Handles UTF-8 BOM, `//` line comments, `/* ... */` block comments, and trailing commas
+/// before `}` or `]` (even across comments/whitespace) with ZERO intermediate string allocation.
+/// Comment-like sequences inside quoted strings are preserved verbatim.
+namespace scene
+
+pub const JSONC_MAX_DEPTH: u32 = 128u32
+
+/// JSONC token kind emitted by `JsoncLexer.next_token`.
+@derive(Eq, Copy)
+pub enum TokenKind {
+    LBrace
+    RBrace
+    LBracket
+    RBracket
+    Colon
+    Comma
+    String
+    Number
+    True
+    False
+    Null
+    Eof
+}
+
+/// Zero-copy token referencing `[start..end]` in the source `[u8]` slice.
+/// For `.String` tokens, `[start..end]` covers the INNER bytes (excluding surrounding quotes).
+@derive(Eq, Copy)
+pub struct Token {
+    pub kind: TokenKind
+    pub start: u64
+    pub end: u64
+    pub has_escape: bool
+}
+
+/// Single-pass JSONC lexer state (`Copy`, zero heap allocation).
+@derive(Copy)
+pub struct JsoncLexer {
+    pub pos: u64
+    pub len: u64
+}
+
+@inline
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+@inline
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+@inline
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some((b - 48u8).to_u32())
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some((b - 55u8).to_u32())
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some((b - 87u8).to_u32())
+    } else {
+        .None
+    }
+}
+
+/// Creates a lexer over `src`, skipping an optional leading UTF-8 BOM (`EF BB BF`).
+@inline
+pub fn JsoncLexer.new(src: [u8]) -> JsoncLexer {
+    let n = src.len()
+    let start: u64 = 0u64
+    if n >= 3u64 && src[0u64] == 0xEFu8 && src[1u64] == 0xBBu8 && src[2u64] == 0xBFu8 {
+        start = 3u64
+    }
+    JsoncLexer { pos: start, len: n }
+}
+
+/// Advances `pos` past ASCII whitespace, `// ...` line comments, and `/* ... */` block comments.
+@inline
+priv fn skip_ws_and_comments(src: [u8], pos: u64, n: u64) -> u64 {
+    let i: u64 = pos
+    while i < n {
+        let b = src[i]
+        if is_ws(b) {
+            i += 1u64
+        } else if b == 47u8 && n - i >= 2u64 {
+            let next = src[i + 1u64]
+            if next == 47u8 {
+                // `//` line comment -> skip to `\n` or EOF.
+                i += 2u64
+                while i < n && src[i] != 10u8 {
+                    i += 1u64
+                }
+            } else if next == 42u8 {
+                // `/* ... */` block comment -> skip to `*/` or EOF.
+                i += 2u64
+                let closed = false
+                while n - i >= 2u64 {
+                    if src[i] == 42u8 && src[i + 1u64] == 47u8 {
+                        i += 2u64
+                        closed = true
+                        break
+                    }
+                    i += 1u64
+                }
+                if !closed {
+                    i = n
+                }
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// Checks whether `src[after_comma..]` begins with `}` or `]` after whitespace/comments.
+@inline
+priv fn is_trailing_comma(src: [u8], after_comma: u64, n: u64) -> bool {
+    let k = skip_ws_and_comments(src, after_comma, n)
+    k < n && (src[k] == 125u8 || src[k] == 93u8)
+}
+
+/// Scans a quoted JSON string starting at `lex.pos` (pointing to the opening `"`).
+priv fn scan_string(src: [u8], start_quote: u64, n: u64) -> Token fails { Error } {
+    let i: u64 = start_quote + 1u64
+    let inner_start = i
+    let has_escape = false
+    while i < n {
+        let b = src[i]
+        if b == 34u8 {
+            return Token { kind: .String, start: inner_start, end: i, has_escape }
+        }
+        if b == 92u8 {
+            has_escape = true
+            if n - i < 2u64 {
+                fail .UnexpectedEof { offset: i }
+            }
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    fail .UnexpectedEof { offset: start_quote }
+}
+
+/// Scans a JSON number token starting at `start`.
+priv fn scan_number(src: [u8], start: u64, n: u64) -> Token fails { Error } {
+    let i: u64 = start
+    if src[i] == 45u8 {
+        i += 1u64
+        if i >= n {
+            fail .InvalidNumber { offset: start }
+        }
+    }
+    if src[i] == 48u8 {
+        i += 1u64
+    } else if is_digit(src[i]) {
+        while i < n && is_digit(src[i]) {
+            i += 1u64
+        }
+    } else {
+        fail .InvalidNumber { offset: start }
+    }
+    if i < n && src[i] == 46u8 {
+        i += 1u64
+        if i >= n || !is_digit(src[i]) {
+            fail .InvalidNumber { offset: start }
+        }
+        while i < n && is_digit(src[i]) {
+            i += 1u64
+        }
+    }
+    if i < n && (src[i] == 101u8 || src[i] == 69u8) {
+        i += 1u64
+        if i < n && (src[i] == 43u8 || src[i] == 45u8) {
+            i += 1u64
+        }
+        if i >= n || !is_digit(src[i]) {
+            fail .InvalidNumber { offset: start }
+        }
+        while i < n && is_digit(src[i]) {
+            i += 1u64
+        }
+    }
+    Token { kind: .Number, start, end: i, has_escape: false }
+}
+
+/// Checks keyword literal match at `src[pos..]` (exact length, `pos + len <= n`).
+@inline
+priv fn match_kw4(src: [u8], pos: u64, n: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    n - pos >= 4u64
+        && src[pos] == a
+        && src[pos + 1u64] == b
+        && src[pos + 2u64] == c
+        && src[pos + 3u64] == d
+}
+
+/// Reads the next JSONC token from `src`, skipping whitespace, comments, and trailing commas.
+/// Zero heap allocations.
+pub fn JsoncLexer.next_token(mut lex: JsoncLexer, src: [u8]) -> Token fails { Error } {
+    let n = lex.len
+    while true {
+        let p = skip_ws_and_comments(src, lex.pos, n)
+        lex.pos = p
+        if p >= n {
+            return Token { kind: .Eof, start: n, end: n, has_escape: false }
+        }
+        let b = src[p]
+        if b == 44u8 {
+            // Trailing comma before `}` or `]` (even across comments/ws): suppress inline!
+            if is_trailing_comma(src, p + 1u64, n) {
+                lex.pos = p + 1u64
+                continue
+            }
+            lex.pos = p + 1u64
+            return Token { kind: .Comma, start: p, end: p + 1u64, has_escape: false }
+        }
+        if b == 123u8 {
+            lex.pos = p + 1u64
+            return Token { kind: .LBrace, start: p, end: p + 1u64, has_escape: false }
+        }
+        if b == 125u8 {
+            lex.pos = p + 1u64
+            return Token { kind: .RBrace, start: p, end: p + 1u64, has_escape: false }
+        }
+        if b == 91u8 {
+            lex.pos = p + 1u64
+            return Token { kind: .LBracket, start: p, end: p + 1u64, has_escape: false }
+        }
+        if b == 93u8 {
+            lex.pos = p + 1u64
+            return Token { kind: .RBracket, start: p, end: p + 1u64, has_escape: false }
+        }
+        if b == 58u8 {
+            lex.pos = p + 1u64
+            return Token { kind: .Colon, start: p, end: p + 1u64, has_escape: false }
+        }
+        if b == 34u8 {
+            let tok = scan_string(src, p, n)?
+            lex.pos = tok.end + 1u64
+            return tok
+        }
+        if b == 45u8 || is_digit(b) {
+            let tok = scan_number(src, p, n)?
+            lex.pos = tok.end
+            return tok
+        }
+        if match_kw4(src, p, n, 116u8, 114u8, 117u8, 101u8) {
+            lex.pos = p + 4u64
+            return Token { kind: .True, start: p, end: p + 4u64, has_escape: false }
+        }
+        if n - p >= 5u64
+            && src[p] == 102u8
+            && src[p + 1u64] == 97u8
+            && src[p + 2u64] == 108u8
+            && src[p + 3u64] == 115u8
+            && src[p + 4u64] == 101u8
+        {
+            lex.pos = p + 5u64
+            return Token { kind: .False, start: p, end: p + 5u64, has_escape: false }
+        }
+        if match_kw4(src, p, n, 110u8, 117u8, 108u8, 108u8) {
+            lex.pos = p + 4u64
+            return Token { kind: .Null, start: p, end: p + 4u64, has_escape: false }
+        }
+        fail .InvalidSyntax { offset: p, code: b.to_u32() }
+    }
+    Token { kind: .Eof, start: n, end: n, has_escape: false }
+}
+
+/// Peeks the next token without advancing `lex.pos`. Zero heap allocations.
+@inline
+pub fn JsoncLexer.peek_token(lex: JsoncLexer, src: [u8]) -> Token fails { Error } {
+    let tmp = lex
+    tmp.next_token(src)?
+}
+
+/// Returns the raw zero-copy byte slice covered by `tok` (unquoted for `.String`).
+@inline
+pub fn token_bytes(src: [u8], tok: Token) -> [u8] {
+    src[tok.start..tok.end]
+}
+
+/// Zero-alloc exact match between a `.String` token and an ASCII/UTF-8 key literal.
+@inline
+pub fn token_eq_str(src: [u8], tok: Token, key: str) -> bool {
+    if tok.kind != .String || tok.has_escape {
+        return false
+    }
+    let kb: [u8] = key
+    let tlen = tok.end - tok.start
+    if tlen != kb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < tlen {
+        if src[tok.start + i] != kb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Parses a 4-hex-digit `\uXXXX` escape starting at `src[at..at + 4]`.
+priv fn parse_hex4(src: [u8], at: u64, end: u64) -> u32 fails { Error } {
+    if end - at < 4u64 {
+        fail .InvalidString { offset: at }
+    }
+    let .Some(d0) = hex_val(src[at]) else { fail .InvalidString { offset: at } }
+    let .Some(d1) = hex_val(src[at + 1u64]) else { fail .InvalidString { offset: at + 1u64 } }
+    let .Some(d2) = hex_val(src[at + 2u64]) else { fail .InvalidString { offset: at + 2u64 } }
+    let .Some(d3) = hex_val(src[at + 3u64]) else { fail .InvalidString { offset: at + 3u64 } }
+    (d0 << 12u32) | (d1 << 8u32) | (d2 << 4u32) | d3
+}
+
+/// Appends a Unicode scalar value as UTF-8 bytes into `out`.
+priv fn push_utf8_scalar(mut out: Vec<u8>, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+/// Decodes a `.String` token into caller buffer `out` (fast zero-escape byte copy path).
+pub fn decode_token_bytes_into(src: [u8], tok: Token, mut out: Vec<u8>) fails { Error } {
+    out.clear()
+    let raw = token_bytes(src, tok)
+    if !tok.has_escape {
+        out.reserve(raw.len())
+        let i: u64 = 0u64
+        while i < raw.len() {
+            out.push(raw[i])
+            i += 1u64
+        }
+        return
+    }
+    let i: u64 = 0u64
+    let n = raw.len()
+    out.reserve(n)
+    while i < n {
+        let b = raw[i]
+        if b == 92u8 {
+            if n - i < 2u64 {
+                fail .InvalidString { offset: tok.start + i }
+            }
+            let esc = raw[i + 1u64]
+            i += 2u64
+            match esc {
+                34u8 => out.push(34u8)
+                92u8 => out.push(92u8)
+                47u8 => out.push(47u8)
+                98u8 => out.push(8u8)
+                102u8 => out.push(12u8)
+                110u8 => out.push(10u8)
+                114u8 => out.push(13u8)
+                116u8 => out.push(9u8)
+                117u8 => {
+                    let hi = parse_hex4(raw, i, n)?
+                    i += 4u64
+                    if hi >= 0xD800u32 && hi <= 0xDBFFu32 && n - i >= 6u64 && raw[i] == 92u8 && raw[i + 1u64] == 117u8 {
+                        let lo = parse_hex4(raw, i + 2u64, n)?
+                        if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+                            i += 6u64
+                            let cp = 0x10000u32 + (((hi - 0xD800u32) << 10u32) | (lo - 0xDC00u32))
+                            push_utf8_scalar(mut out, cp)
+                        } else {
+                            push_utf8_scalar(mut out, hi)
+                        }
+                    } else {
+                        push_utf8_scalar(mut out, hi)
+                    }
+                }
+                _ => fail .InvalidString { offset: tok.start + i - 1u64 }
+            }
+        } else {
+            out.push(b)
+            i += 1u64
+        }
+    }
+}
+
+/// Decodes a `.String` token into an owned `str` (<= 23 bytes stays inline zero-alloc).
+pub fn decode_token_str(src: [u8], tok: Token) -> str fails { Error } {
+    let raw = token_bytes(src, tok)
+    if !tok.has_escape {
+        return try {
+            std.text.from_utf8_slice(raw)?
+        } catch {
+            std.Malformed { at } => fail .InvalidUtf8 { offset: tok.start + at }
+        }
+    }
+    let tmp: Vec<u8> = []
+    decode_token_bytes_into(src, tok, mut tmp)?
+    try {
+        std.text.from_utf8_slice(tmp.view_of())?
+    } catch {
+        std.Malformed { at } => fail .InvalidUtf8 { offset: tok.start + at }
+    }
+}
+
+/// Parses a `.Number` token directly from `[u8]` into `f64` (zero heap allocation).
+@inline
+pub fn parse_token_f64(src: [u8], tok: Token) -> f64 fails { Error } {
+    if tok.kind != .Number {
+        fail .TypeMismatch { offset: tok.start }
+    }
+    try {
+        std.num.parse_f64_bytes(token_bytes(src, tok))?
+    } catch {
+        std.Malformed { .. } => fail .InvalidNumber { offset: tok.start }
+    }
+}
+
+/// Parses a `.Number` token directly from `[u8]` into `f32` (zero heap allocation).
+@inline
+pub fn parse_token_f32(src: [u8], tok: Token) -> f32 fails { Error } {
+    if tok.kind != .Number {
+        fail .TypeMismatch { offset: tok.start }
+    }
+    try {
+        std.num.parse_f32_bytes(token_bytes(src, tok))?
+    } catch {
+        std.Malformed { .. } => fail .InvalidNumber { offset: tok.start }
+    }
+}
+
+/// Parses a `.Number` token directly into `u64` (accepts integer tokens without heap alloc).
+pub fn parse_token_u64(src: [u8], tok: Token) -> u64 fails { Error } {
+    if tok.kind != .Number {
+        fail .TypeMismatch { offset: tok.start }
+    }
+    let raw = token_bytes(src, tok)
+    if raw.len() == 0u64 || raw[0u64] == 45u8 {
+        fail .InvalidNumber { offset: tok.start }
+    }
+    let val: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if !is_digit(b) {
+            fail .InvalidNumber { offset: tok.start + i }
+        }
+        let d = (b - 48u8).to_u64()
+        if val > (std.u64.MAX - d) / 10u64 {
+            fail .Overflow
+        }
+        val = val * 10u64 + d
+        i += 1u64
+    }
+    val
+}
+
+/// Parses a `.Number` token directly into `i64` (zero heap allocation).
+pub fn parse_token_i64(src: [u8], tok: Token) -> i64 fails { Error } {
+    if tok.kind != .Number {
+        fail .TypeMismatch { offset: tok.start }
+    }
+    let raw = token_bytes(src, tok)
+    if raw.len() == 0u64 {
+        fail .InvalidNumber { offset: tok.start }
+    }
+    let neg = raw[0u64] == 45u8
+    let i: u64 = if neg { 1u64 } else { 0u64 }
+    if i >= raw.len() {
+        fail .InvalidNumber { offset: tok.start }
+    }
+    let acc: u64 = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if !is_digit(b) {
+            fail .InvalidNumber { offset: tok.start + i }
+        }
+        let d = (b - 48u8).to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 {
+            fail .Overflow
+        }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    if neg {
+        if acc > 9223372036854775808u64 {
+            fail .Overflow
+        }
+        if acc == 9223372036854775808u64 {
+            std.i64.MIN
+        } else {
+            -(acc.to_i64())
+        }
+    } else {
+        if acc > 9223372036854775807u64 {
+            fail .Overflow
+        }
+        acc.to_i64()
+    }
+}
+
+/// Skips one complete JSONC value starting at already-consumed token `first`. Zero heap allocations.
+pub fn JsoncLexer.skip_value(mut lex: JsoncLexer, src: [u8], first: Token) fails { Error } {
+    match first.kind {
+        .LBrace => {}
+        .LBracket => {}
+        .RBrace => fail .InvalidSyntax { offset: first.start, code: 125u32 }
+        .RBracket => fail .InvalidSyntax { offset: first.start, code: 93u32 }
+        .Colon => fail .InvalidSyntax { offset: first.start, code: 58u32 }
+        .Comma => fail .InvalidSyntax { offset: first.start, code: 44u32 }
+        .Eof => fail .UnexpectedEof { offset: first.start }
+        _ => return
+    }
+    let depth: u32 = 1u32
+    while depth > 0u32 {
+        let t = lex.next_token(src)?
+        match t.kind {
+            .LBrace => {
+                depth += 1u32
+                if depth > JSONC_MAX_DEPTH { fail .NestingLimit { depth } }
+            }
+            .LBracket => {
+                depth += 1u32
+                if depth > JSONC_MAX_DEPTH { fail .NestingLimit { depth } }
+            }
+            .RBrace => depth -= 1u32
+            .RBracket => depth -= 1u32
+            .Eof => fail .UnexpectedEof { offset: t.start }
+            _ => {}
+        }
+    }
+}
+
+/// Skips one complete JSONC value starting at `first` and returns its exact raw byte span
+/// `(start, end)` in `src` (including quotes for `.String`). Zero heap allocations.
+pub fn JsoncLexer.capture_value_span(mut lex: JsoncLexer, src: [u8], first: Token) -> (u64, u64) fails { Error } {
+    let start = if first.kind == .String { first.start - 1u64 } else { first.start }
+    lex.skip_value(src, first)?
+    let end = lex.pos
+    (start, end)
+}

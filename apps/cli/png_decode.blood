@@ -1,0 +1,182 @@
+/// Pure-Blood 8-bit PNG decoder using `std.compress.deflate.inflate_zlib`.
+/// Supports color types 0 (Gray), 2 (RGB), 4 (Gray+Alpha), and 6 (RGBA), and all 5 PNG filters.
+namespace cli
+
+pub struct DecodedImage {
+    pub w: u32
+    pub h: u32
+    pub rgba: Vec<u8>
+}
+
+@derive(Copy)
+pub enum PngDecodeError {
+    BadSignature
+    BadChunk
+    UnsupportedFormat
+    DecompressFailed
+    Truncated
+}
+
+priv fn read_u32_be(src: [u8], at: u64) -> u32 {
+    (src[at].to_u32() << 24)
+        | (src[at + 1u64].to_u32() << 16)
+        | (src[at + 2u64].to_u32() << 8)
+        | src[at + 3u64].to_u32()
+}
+
+@overflow(wrap)
+priv fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
+    let ai = a.to_i32()
+    let bi = b.to_i32()
+    let ci = c.to_i32()
+    let p = ai + bi - ci
+    let pa = if p >= ai { p - ai } else { ai - p }
+    let pb = if p >= bi { p - bi } else { bi - p }
+    let pc = if p >= ci { p - ci } else { ci - p }
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+@overflow(wrap)
+pub fn decode_png_rgba(data: [u8]) -> DecodedImage fails { PngDecodeError } {
+    if data.len() < 8u64 { fail .BadSignature }
+    let sig: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    for i in 0u64..8u64 {
+        if data[i] != sig[i] { fail .BadSignature }
+    }
+
+    let pos: u64 = 8u64
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+    let bit_depth: u8 = 0u8
+    let color_type: u8 = 0u8
+    let interlace: u8 = 0u8
+    let seen_ihdr = false
+    let idat: Vec<u8> = []
+
+    while pos + 12u64 <= data.len() {
+        let clen = read_u32_be(data, pos).to_u64()
+        let t0 = data[pos + 4u64]
+        let t1 = data[pos + 5u64]
+        let t2 = data[pos + 6u64]
+        let t3 = data[pos + 7u64]
+        let dstart = pos + 8u64
+        if dstart + clen + 4u64 > data.len() { fail .Truncated }
+
+        if t0 == 73u8 && t1 == 72u8 && t2 == 68u8 && t3 == 82u8 {
+            // IHDR
+            if clen < 13u64 { fail .BadChunk }
+            width = read_u32_be(data, dstart)
+            height = read_u32_be(data, dstart + 4u64)
+            bit_depth = data[dstart + 8u64]
+            color_type = data[dstart + 9u64]
+            let comp = data[dstart + 10u64]
+            let filt = data[dstart + 11u64]
+            interlace = data[dstart + 12u64]
+            if comp != 0u8 || filt != 0u8 || interlace != 0u8 || bit_depth != 8u8 {
+                fail .UnsupportedFormat
+            }
+            seen_ihdr = true
+        } else if t0 == 73u8 && t1 == 68u8 && t2 == 65u8 && t3 == 84u8 {
+            // IDAT
+            idat.reserve(clen)
+            for k in 0u64..clen {
+                idat.push(data[dstart + k])
+            }
+        } else if t0 == 73u8 && t1 == 69u8 && t2 == 78u8 && t3 == 68u8 {
+            // IEND
+            break
+        }
+        pos = dstart + clen + 4u64
+    }
+
+    if !seen_ihdr || width == 0u32 || height == 0u32 { fail .BadChunk }
+    let bpp: u64 = match color_type {
+        0u8 => 1u64
+        2u8 => 3u64
+        4u8 => 2u64
+        6u8 => 4u64
+        _ => fail .UnsupportedFormat
+    }
+
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let stride = w * bpp
+    let expected = h * (1u64 + stride)
+    let opts = std.compress.deflate.Options {
+        max_out: expected + 1024u64,
+        max_blocks: 1_000_000u64,
+        size_hint: expected,
+    }
+    let raw = try {
+        std.compress.deflate.inflate_zlib(idat.view_of(), opts)?
+    } catch {
+        _ => fail .DecompressFailed
+    }
+    if raw.len() < expected { fail .Truncated }
+
+    let recon: Vec<u8> = Vec.filled<u8>(h * stride, 0u8)
+    for y in 0u64..h {
+        let ftype = raw[y * (1u64 + stride)]
+        let src_row = y * (1u64 + stride) + 1u64
+        let dst_row = y * stride
+        for x in 0u64..stride {
+            let rv = raw[src_row + x]
+            let left: u8 = if x >= bpp { recon[dst_row + x - bpp] } else { 0u8 }
+            let up: u8 = if y > 0u64 { recon[dst_row - stride + x] } else { 0u8 }
+            let up_left: u8 = if y > 0u64 && x >= bpp { recon[dst_row - stride + x - bpp] } else { 0u8 }
+            let v: u8 = match ftype {
+                0u8 => rv
+                1u8 => rv + left
+                2u8 => rv + up
+                3u8 => rv + (((left.to_u32() + up.to_u32()) >> 1).to_u8())
+                4u8 => rv + paeth_predictor(left, up, up_left)
+                _ => fail .UnsupportedFormat
+            }
+            recon[dst_row + x] = v
+        }
+    }
+
+    let rgba: Vec<u8> = Vec.with_capacity<u8>(w * h * 4u64)
+    for y in 0u64..h {
+        let row = y * stride
+        for x in 0u64..w {
+            let p = row + x * bpp
+            match color_type {
+                6u8 => {
+                    rgba.push(recon[p])
+                    rgba.push(recon[p + 1u64])
+                    rgba.push(recon[p + 2u64])
+                    rgba.push(recon[p + 3u64])
+                }
+                2u8 => {
+                    rgba.push(recon[p])
+                    rgba.push(recon[p + 1u64])
+                    rgba.push(recon[p + 2u64])
+                    rgba.push(255u8)
+                }
+                4u8 => {
+                    let g = recon[p]
+                    rgba.push(g)
+                    rgba.push(g)
+                    rgba.push(g)
+                    rgba.push(recon[p + 1u64])
+                }
+                _ => {
+                    let g = recon[p]
+                    rgba.push(g)
+                    rgba.push(g)
+                    rgba.push(g)
+                    rgba.push(255u8)
+                }
+            }
+        }
+    }
+
+    DecodedImage { w: width, h: height, rgba }
+}

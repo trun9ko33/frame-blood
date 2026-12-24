@@ -1,0 +1,211 @@
+/// Fast deterministic non-cryptographic hashes using `@overflow(wrap)`:
+/// FNV1a-64, FNV1a-128, SplitMix64, and a Wyhash-style 64-bit mixing hash for shader cache and map keys.
+namespace core
+
+/// 128-bit hash pair (little-endian low/high limbs).
+@repr(C)
+@derive(Eq, Copy)
+pub struct Hash128 {
+    pub lo: u64 = 0
+    pub hi: u64 = 0
+}
+
+pub const FNV64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+pub const FNV64_PRIME: u64 = 0x0000_0100_0000_01b3u64
+
+pub const FNV128_OFFSET_HI: u64 = 0x6c62_272e_07bb_0142u64
+pub const FNV128_OFFSET_LO: u64 = 0x62b8_2175_6295_c58du64
+pub const FNV128_PRIME_LO: u64 = 0x0000_0000_0000_013bu64
+
+priv const WY_SECRET0: u64 = 0xa076_1d64_78bd_642fu64
+priv const WY_SECRET1: u64 = 0xe703_7ed1_a0b4_28dbu64
+priv const WY_SECRET2: u64 = 0x8ebc_6af0_9c88_c6e3u64
+priv const WY_SECRET3: u64 = 0x5899_65cc_7537_4cc3u64
+
+/// Exact unsigned 64x64 -> 128-bit multiplication returning `Hash128 { lo, hi }`.
+@inline
+@overflow(wrap)
+pub fn mul_u64_wide(a: u64, b: u64) -> Hash128 {
+    let a0 = a & 0xFFFF_FFFFu64
+    let a1 = a >> 32
+    let b0 = b & 0xFFFF_FFFFu64
+    let b1 = b >> 32
+    let p00 = a0 * b0
+    let p01 = a0 * b1
+    let p10 = a1 * b0
+    let p11 = a1 * b1
+    let mid = (p00 >> 32) + (p01 & 0xFFFF_FFFFu64) + (p10 & 0xFFFF_FFFFu64)
+    let lo = (p00 & 0xFFFF_FFFFu64) | (mid << 32)
+    let hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32)
+    Hash128 { lo, hi }
+}
+
+/// Computes `lo ^ hi` of the 128-bit product `a * b` (Wyhash `mum` primitive).
+@inline
+@overflow(wrap)
+priv fn wymum(a: u64, b: u64) -> u64 {
+    let p = mul_u64_wide(a, b)
+    p.lo ^ p.hi
+}
+
+/// Incrementally hashes `data` into an FNV1a-64 state.
+@overflow(wrap)
+pub fn fnv1a_64_update(state: u64, data: [u8]) -> u64 {
+    let h: u64 = state
+    let n = data.len()
+    for i in 0u64..n {
+        h = (h ^ data[i].to_u64()) * FNV64_PRIME
+    }
+    h
+}
+
+/// FNV1a-64 hash over a byte slice.
+@inline
+@overflow(wrap)
+pub fn fnv1a_64(data: [u8]) -> u64 {
+    fnv1a_64_update(FNV64_OFFSET, data)
+}
+
+/// FNV1a-64 hash over a UTF-8 string without allocating.
+@inline
+@overflow(wrap)
+pub fn fnv1a_64_str(s: str) -> u64 {
+    let b: [u8] = s
+    fnv1a_64(b)
+}
+
+/// Multiplies a 128-bit integer `(hi, lo)` by FNV-128 prime `2^88 + 0x13b` modulo `2^128`.
+@inline
+@overflow(wrap)
+priv fn fnv128_mul_prime(hi: u64, lo: u64) -> Hash128 {
+    // (hi * 2^64 + lo) * (2^88 + 0x13b) mod 2^128
+    // = lo * 0x13b + (hi * 0x13b + (lo << 24)) * 2^64
+    let low_prod = mul_u64_wide(lo, FNV128_PRIME_LO)
+    let new_hi = low_prod.hi + (hi * FNV128_PRIME_LO) + (lo << 24)
+    Hash128 { lo: low_prod.lo, hi: new_hi }
+}
+
+/// Incrementally hashes `data` into an FNV1a-128 state.
+@overflow(wrap)
+pub fn fnv1a_128_update(state: Hash128, data: [u8]) -> Hash128 {
+    let lo: u64 = state.lo
+    let hi: u64 = state.hi
+    let n = data.len()
+    for i in 0u64..n {
+        lo = lo ^ data[i].to_u64()
+        let next = fnv128_mul_prime(hi, lo)
+        lo = next.lo
+        hi = next.hi
+    }
+    Hash128 { lo, hi }
+}
+
+/// FNV1a-128 hash over a byte slice.
+@inline
+@overflow(wrap)
+pub fn fnv1a_128(data: [u8]) -> Hash128 {
+    fnv1a_128_update(Hash128 { lo: FNV128_OFFSET_LO, hi: FNV128_OFFSET_HI }, data)
+}
+
+/// FNV1a-128 hash over a UTF-8 string without allocating.
+@inline
+@overflow(wrap)
+pub fn fnv1a_128_str(s: str) -> Hash128 {
+    let b: [u8] = s
+    fnv1a_128(b)
+}
+
+/// SplitMix64 64-bit bijective finalizer/mixer.
+@inline
+@overflow(wrap)
+pub fn splitmix64(x: u64) -> u64 {
+    let z = x + 0x9e37_79b9_7f4a_7c15u64
+    let z1 = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9u64
+    let z2 = (z1 ^ (z1 >> 27)) * 0x94d0_49bb_1331_11ebu64
+    z2 ^ (z2 >> 31)
+}
+
+/// Mixes a `u64` value into an existing 64-bit hash state.
+@inline
+@overflow(wrap)
+pub fn mix_u64(h: u64, v: u64) -> u64 {
+    wymum(h ^ WY_SECRET0, v ^ WY_SECRET1)
+}
+
+/// Fast Wyhash-style 64-bit seeded byte-slice hash for shader caches and lookup tables.
+@overflow(wrap)
+pub fn wyhash_64(data: [u8], seed: u64) -> u64 {
+    let len = data.len()
+    let s: u64 = seed ^ wymum(seed ^ WY_SECRET0, WY_SECRET1)
+    let a: u64 = 0u64
+    let b: u64 = 0u64
+    if len <= 16u64 {
+        if len >= 4u64 {
+            let p0 = std.bytes.load_u32_le(data, 0u64).to_u64()
+            let p1 = std.bytes.load_u32_le(data, (len >> 3) << 2).to_u64()
+            let p2 = std.bytes.load_u32_le(data, len - 4u64).to_u64()
+            let p3 = std.bytes.load_u32_le(data, len - 4u64 - ((len >> 3) << 2)).to_u64()
+            a = (p0 << 32) | p1
+            b = (p2 << 32) | p3
+        } else if len > 0u64 {
+            let b0 = data[0u64].to_u64()
+            let bm = data[len >> 1].to_u64()
+            let bl = data[len - 1u64].to_u64()
+            a = (b0 << 16) | (bm << 8) | bl
+            b = 0u64
+        }
+    } else {
+        let off: u64 = 0u64
+        let rem: u64 = len
+        if rem > 48u64 {
+            let see1: u64 = s
+            let see2: u64 = s
+            while rem > 48u64 {
+                s = wymum(
+                    std.bytes.load_u64_le(data, off) ^ WY_SECRET1,
+                    std.bytes.load_u64_le(data, off + 8u64) ^ s,
+                )
+                see1 = wymum(
+                    std.bytes.load_u64_le(data, off + 16u64) ^ WY_SECRET2,
+                    std.bytes.load_u64_le(data, off + 24u64) ^ see1,
+                )
+                see2 = wymum(
+                    std.bytes.load_u64_le(data, off + 32u64) ^ WY_SECRET3,
+                    std.bytes.load_u64_le(data, off + 40u64) ^ see2,
+                )
+                off += 48u64
+                rem -= 48u64
+            }
+            s = s ^ see1 ^ see2
+        }
+        while rem > 16u64 {
+            s = wymum(
+                std.bytes.load_u64_le(data, off) ^ WY_SECRET1,
+                std.bytes.load_u64_le(data, off + 8u64) ^ s,
+            )
+            off += 16u64
+            rem -= 16u64
+        }
+        a = std.bytes.load_u64_le(data, len - 16u64)
+        b = std.bytes.load_u64_le(data, len - 8u64)
+    }
+    a = a ^ WY_SECRET1
+    b = b ^ s
+    let prod = mul_u64_wide(a, b)
+    wymum(prod.lo ^ WY_SECRET0 ^ len, prod.hi ^ WY_SECRET1)
+}
+
+/// Fast 64-bit mixing hash with default seed `0`.
+@inline
+@overflow(wrap)
+pub fn mix_bytes_64(data: [u8]) -> u64 {
+    wyhash_64(data, 0u64)
+}
+
+/// Fast 64-bit mixing hash over a UTF-8 string without allocating.
+@inline
+@overflow(wrap)
+pub fn mix_str_64(s: str) -> u64 {
+    let b: [u8] = s
+    wyhash_64(b, 0u64)
+}

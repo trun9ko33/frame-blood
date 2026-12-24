@@ -1,0 +1,1303 @@
+/// Typed `scene.json` schema and single-pass zero-copy JSONC parser.
+/// Covers `general` (incl. `ssao`/`ssaostrength`/`ssaoradius`/`ssaobias`), `camera`, `objects`,
+/// `effects`, `particles`, `lights`, `castshadow`, `text`, `sound`, `script` bindings, and
+/// zero-allocation summary scanning.
+namespace scene
+
+/// High-level classification of a `SceneObject` (matches `frame-rust` precedence).
+@derive(Eq, Copy)
+pub enum SceneObjectKind {
+    ImageOrModel
+    Model3d
+    Particle
+    Sound
+    Text
+    Light
+    Camera
+    Other
+}
+
+/// `camera` block in `scene.json`.
+pub struct SceneCamera {
+    pub has_center: bool
+    pub center: str
+    pub has_eye: bool
+    pub eye: str
+    pub has_up: bool
+    pub up: str
+    pub paths: Vec<str>
+    pub unknown_count: u32
+}
+
+/// `general.orthogonalprojection` dimensions.
+@derive(Eq, Copy)
+pub struct OrthogonalProjection {
+    pub width: u32
+    pub height: u32
+}
+
+/// `general` block in `scene.json`.
+pub struct SceneGeneral {
+    pub has_ambientcolor: bool
+    pub ambientcolor: DynamicValue
+    pub has_skylightcolor: bool
+    pub skylightcolor: DynamicValue
+    pub has_clearcolor: bool
+    pub clearcolor: DynamicValue
+    pub has_clearenabled: bool
+    pub clearenabled: bool
+    pub has_bloom: bool
+    pub bloom: DynamicValue
+    pub has_bloomstrength: bool
+    pub bloomstrength: DynamicValue
+    pub has_bloomthreshold: bool
+    pub bloomthreshold: DynamicValue
+    pub has_bloomtint: bool
+    pub bloomtint: DynamicValue
+    pub has_bloomhdrfeather: bool
+    pub bloomhdrfeather: DynamicValue
+    pub has_bloomhdriterations: bool
+    pub bloomhdriterations: DynamicValue
+    pub has_bloomhdrscatter: bool
+    pub bloomhdrscatter: DynamicValue
+    pub has_bloomhdrstrength: bool
+    pub bloomhdrstrength: DynamicValue
+    pub has_bloomhdrthreshold: bool
+    pub bloomhdrthreshold: DynamicValue
+    pub has_camerafade: bool
+    pub camerafade: bool
+    pub has_cameraparallax: bool
+    pub cameraparallax: DynamicValue
+    pub has_cameraparallaxamount: bool
+    pub cameraparallaxamount: DynamicValue
+    pub has_cameraparallaxdelay: bool
+    pub cameraparallaxdelay: DynamicValue
+    pub has_cameraparallaxmouseinfluence: bool
+    pub cameraparallaxmouseinfluence: DynamicValue
+    pub has_camerapreview: bool
+    pub camerapreview: bool
+    pub has_camerashake: bool
+    pub camerashake: DynamicValue
+    pub has_camerashakeamplitude: bool
+    pub camerashakeamplitude: DynamicValue
+    pub has_camerashakeroughness: bool
+    pub camerashakeroughness: DynamicValue
+    pub has_camerashakespeed: bool
+    pub camerashakespeed: DynamicValue
+    pub has_fov: bool
+    pub fov: f32
+    pub has_perspectiveoverridefov: bool
+    pub perspectiveoverridefov: f32
+    pub has_nearz: bool
+    pub nearz: f32
+    pub has_farz: bool
+    pub farz: f32
+    pub has_orthogonalprojection: bool
+    pub orthogonalprojection: OrthogonalProjection
+    pub has_zoom: bool
+    pub zoom: f32
+    pub has_hdr: bool
+    pub hdr: bool
+    pub has_fogdistance: bool
+    pub fogdistance: bool
+    pub has_fogdistancecolor: bool
+    pub fogdistancecolor: DynamicValue
+    pub has_fogdistancestart: bool
+    pub fogdistancestart: f32
+    pub has_fogdistanceend: bool
+    pub fogdistanceend: f32
+    pub has_fogdistancestartdensity: bool
+    pub fogdistancestartdensity: f32
+    pub has_fogdistanceenddensity: bool
+    pub fogdistanceenddensity: f32
+    pub has_ssao: bool
+    pub ssao: DynamicValue
+    pub ssao_enabled: bool
+    pub has_ssaostrength: bool
+    pub ssaostrength: DynamicValue
+    pub has_ssaoradius: bool
+    pub ssaoradius: DynamicValue
+    pub has_ssaobias: bool
+    pub ssaobias: DynamicValue
+    pub unknown_count: u32
+}
+
+/// Per-pass override block inside `objects[i].effects[j].passes[k]`.
+pub struct EffectPassOverride {
+    pub has_id: bool
+    pub id: u64
+    pub combos: Vec<KeyValueRaw>
+    pub constantshadervalues: Vec<KeyValueRaw>
+    pub textures: Vec<Option<str>>
+    pub unknown_count: u32
+}
+
+/// Effect attached to a `SceneObject`.
+pub struct SceneEffect {
+    pub file: str
+    pub has_id: bool
+    pub id: u64
+    pub has_name: bool
+    pub name: str
+    pub has_visible: bool
+    pub visible: DynamicValue
+    pub passes: Vec<EffectPassOverride>
+    pub unknown_count: u32
+}
+
+/// Single node inside `scene.json` `objects[]`.
+pub struct SceneObject {
+    pub has_id: bool
+    pub id: u64
+    pub name: str
+    pub has_parent: bool
+    pub parent: u64
+    pub has_attachment: bool
+    pub attachment: str
+    pub has_image: bool
+    pub image: str
+    pub has_model: bool
+    pub model: str
+    pub has_camera: bool
+    pub camera: str
+    pub has_fov: bool
+    pub fov: f32
+    pub has_zoom: bool
+    pub zoom: f32
+    pub has_path: bool
+    pub path: str
+    pub has_queuemode: bool
+    pub queuemode: str
+    pub has_reflected: bool
+    pub reflected: bool
+    pub has_particle: bool
+    pub particle: str
+    pub sound: Vec<str>
+    pub has_text: bool
+    pub text: DynamicValue
+    pub has_light: bool
+    pub light: str
+    pub has_origin: bool
+    pub origin: DynamicValue
+    pub has_scale: bool
+    pub scale: DynamicValue
+    pub has_angles: bool
+    pub angles: DynamicValue
+    pub has_size: bool
+    pub size: str
+    pub has_parallax_depth: bool
+    pub parallax_depth: str
+    pub has_alignment: bool
+    pub alignment: str
+    pub has_visible: bool
+    pub visible: DynamicValue
+    pub has_alpha: bool
+    pub alpha: DynamicValue
+    pub has_color: bool
+    pub color: DynamicValue
+    pub has_brightness: bool
+    pub brightness: DynamicValue
+    pub has_color_blend_mode: bool
+    pub color_blend_mode: i32
+    pub has_solid: bool
+    pub solid: bool
+    pub has_shape: bool
+    pub shape: str
+    pub has_copybackground: bool
+    pub copybackground: bool
+    pub has_fullscreen: bool
+    pub fullscreen: bool
+    pub has_perspective: bool
+    pub perspective: bool
+    pub has_locktransforms: bool
+    pub locktransforms: bool
+    pub effects: Vec<SceneEffect>
+    pub has_instanceoverride: bool
+    pub instanceoverride_raw: str
+    pub has_instance: bool
+    pub instance_raw: str
+    pub animationlayers_count: u32
+    pub has_playbackmode: bool
+    pub playbackmode: str
+    pub has_mintime: bool
+    pub mintime: f32
+    pub has_maxtime: bool
+    pub maxtime: f32
+    pub has_startsilent: bool
+    pub startsilent: bool
+    pub has_volume: bool
+    pub volume: DynamicValue
+    pub has_radius: bool
+    pub radius: DynamicValue
+    pub has_intensity: bool
+    pub intensity: DynamicValue
+    pub has_castshadow: bool
+    pub castshadow: bool
+    pub has_sprite: bool
+    pub sprite: str
+    pub has_camerarelative: bool
+    pub camerarelative: bool
+    pub has_font: bool
+    pub font: str
+    pub has_pointsize: bool
+    pub pointsize: DynamicValue
+    pub has_horizontalalign: bool
+    pub horizontalalign: str
+    pub has_verticalalign: bool
+    pub verticalalign: str
+    pub has_padding: bool
+    pub padding_raw: str
+    pub has_opaquebackground: bool
+    pub opaquebackground: bool
+    pub has_backgroundcolor: bool
+    pub backgroundcolor: DynamicValue
+    pub has_backgroundbrightness: bool
+    pub backgroundbrightness: DynamicValue
+    pub has_anchor: bool
+    pub anchor: str
+    pub has_limitwidth: bool
+    pub limitwidth: bool
+    pub has_maxwidth: bool
+    pub maxwidth: f32
+    pub has_limitrows: bool
+    pub limitrows: bool
+    pub has_maxrows: bool
+    pub maxrows: u32
+    pub has_limituseellipsis: bool
+    pub limituseellipsis: bool
+    pub unknown_count: u32
+}
+
+/// Root `scene.json` document.
+pub struct SceneDocument {
+    pub camera: SceneCamera
+    pub general: SceneGeneral
+    pub objects: Vec<SceneObject>
+    pub has_version: bool
+    pub version: u32
+    pub unknown_count: u32
+}
+
+/// Zero-allocation summary returned by `scan_scene_summary`.
+@derive(Eq, Copy)
+pub struct SceneSummary {
+    pub token_count: u64
+    pub object_count: u32
+    pub effect_count: u32
+    pub particle_count: u32
+    pub light_count: u32
+    pub shadow_light_count: u32
+    pub text_count: u32
+    pub sound_count: u32
+    pub script_count: u32
+    pub has_ssao: bool
+}
+
+/// Classifies a `SceneObject` with exact `frame-rust` precedence.
+pub fn SceneObject.kind(obj: SceneObject) -> SceneObjectKind {
+    if obj.has_particle {
+        .Particle
+    } else if obj.sound.len() > 0u64 {
+        .Sound
+    } else if obj.has_text {
+        .Text
+    } else if obj.has_light {
+        .Light
+    } else if obj.has_camera {
+        .Camera
+    } else if obj.has_model {
+        .Model3d
+    } else if obj.has_image
+        || obj.has_sprite
+        || (obj.has_solid && obj.solid)
+        || (obj.has_shape && eq_ascii_icase(obj.shape, "quad"))
+    {
+        .ImageOrModel
+    } else {
+        .Other
+    }
+}
+
+/// Resolves scalar or `"x y"` padding into `max(x, y)` pixels.
+pub fn SceneObject.padding_px(obj: SceneObject) -> f32 {
+    if !obj.has_padding {
+        return 0.0
+    }
+    let raw: [u8] = obj.padding_raw
+    if raw.len() == 0u64 {
+        return 0.0
+    }
+    if raw[0u64] == 34u8 && raw.len() >= 2u64 {
+        let inner = raw[1u64..raw.len() - 1u64]
+        match parse_vec2_bytes(inner) {
+            .Some(v) => if v.x > v.y { v.x } else { v.y }
+            .None => std.num.parse_f32_bytes(inner) catch { std.Malformed { .. } => 0.0 }
+        }
+    } else {
+        std.num.parse_f32_bytes(raw) catch { std.Malformed { .. } => 0.0 }
+    }
+}
+
+/// Counts properties and effects on this object carrying inline SceneScript bindings.
+pub fn SceneObject.script_binding_count(obj: SceneObject) -> u32 {
+    let n: u32 = 0u32
+    if obj.has_origin && obj.origin.has_script { n += 1u32 }
+    if obj.has_scale && obj.scale.has_script { n += 1u32 }
+    if obj.has_angles && obj.angles.has_script { n += 1u32 }
+    if obj.has_visible && obj.visible.has_script { n += 1u32 }
+    if obj.has_alpha && obj.alpha.has_script { n += 1u32 }
+    if obj.has_color && obj.color.has_script { n += 1u32 }
+    if obj.has_brightness && obj.brightness.has_script { n += 1u32 }
+    if obj.has_text && obj.text.has_script { n += 1u32 }
+    if obj.has_volume && obj.volume.has_script { n += 1u32 }
+    if obj.has_radius && obj.radius.has_script { n += 1u32 }
+    if obj.has_intensity && obj.intensity.has_script { n += 1u32 }
+    if obj.has_pointsize && obj.pointsize.has_script { n += 1u32 }
+    let i: u64 = 0u64
+    while i < obj.effects.len() {
+        if obj.effects[i].has_visible && obj.effects[i].visible.has_script {
+            n += 1u32
+        }
+        i += 1u64
+    }
+    n
+}
+
+priv fn empty_camera() -> SceneCamera {
+    SceneCamera {
+        has_center: false, center: "",
+        has_eye: false, eye: "",
+        has_up: false, up: "",
+        paths: [], unknown_count: 0u32,
+    }
+}
+
+priv fn empty_general() -> SceneGeneral {
+    SceneGeneral {
+        has_ambientcolor: false, ambientcolor: DynamicValue.empty(),
+        has_skylightcolor: false, skylightcolor: DynamicValue.empty(),
+        has_clearcolor: false, clearcolor: DynamicValue.empty(),
+        has_clearenabled: false, clearenabled: false,
+        has_bloom: false, bloom: DynamicValue.empty(),
+        has_bloomstrength: false, bloomstrength: DynamicValue.empty(),
+        has_bloomthreshold: false, bloomthreshold: DynamicValue.empty(),
+        has_bloomtint: false, bloomtint: DynamicValue.empty(),
+        has_bloomhdrfeather: false, bloomhdrfeather: DynamicValue.empty(),
+        has_bloomhdriterations: false, bloomhdriterations: DynamicValue.empty(),
+        has_bloomhdrscatter: false, bloomhdrscatter: DynamicValue.empty(),
+        has_bloomhdrstrength: false, bloomhdrstrength: DynamicValue.empty(),
+        has_bloomhdrthreshold: false, bloomhdrthreshold: DynamicValue.empty(),
+        has_camerafade: false, camerafade: false,
+        has_cameraparallax: false, cameraparallax: DynamicValue.empty(),
+        has_cameraparallaxamount: false, cameraparallaxamount: DynamicValue.empty(),
+        has_cameraparallaxdelay: false, cameraparallaxdelay: DynamicValue.empty(),
+        has_cameraparallaxmouseinfluence: false, cameraparallaxmouseinfluence: DynamicValue.empty(),
+        has_camerapreview: false, camerapreview: false,
+        has_camerashake: false, camerashake: DynamicValue.empty(),
+        has_camerashakeamplitude: false, camerashakeamplitude: DynamicValue.empty(),
+        has_camerashakeroughness: false, camerashakeroughness: DynamicValue.empty(),
+        has_camerashakespeed: false, camerashakespeed: DynamicValue.empty(),
+        has_fov: false, fov: 0.0,
+        has_perspectiveoverridefov: false, perspectiveoverridefov: 0.0,
+        has_nearz: false, nearz: 0.0,
+        has_farz: false, farz: 0.0,
+        has_orthogonalprojection: false,
+        orthogonalprojection: OrthogonalProjection { width: 0u32, height: 0u32 },
+        has_zoom: false, zoom: 1.0,
+        has_hdr: false, hdr: false,
+        has_fogdistance: false, fogdistance: false,
+        has_fogdistancecolor: false, fogdistancecolor: DynamicValue.empty(),
+        has_fogdistancestart: false, fogdistancestart: 0.0,
+        has_fogdistanceend: false, fogdistanceend: 0.0,
+        has_fogdistancestartdensity: false, fogdistancestartdensity: 0.0,
+        has_fogdistanceenddensity: false, fogdistanceenddensity: 0.0,
+        has_ssao: false, ssao: DynamicValue.empty(), ssao_enabled: false,
+        has_ssaostrength: false, ssaostrength: DynamicValue.empty(),
+        has_ssaoradius: false, ssaoradius: DynamicValue.empty(),
+        has_ssaobias: false, ssaobias: DynamicValue.empty(),
+        unknown_count: 0u32,
+    }
+}
+
+priv fn empty_object() -> SceneObject {
+    SceneObject {
+        has_id: false, id: 0u64, name: "",
+        has_parent: false, parent: 0u64,
+        has_attachment: false, attachment: "",
+        has_image: false, image: "",
+        has_model: false, model: "",
+        has_camera: false, camera: "",
+        has_fov: false, fov: 0.0,
+        has_zoom: false, zoom: 1.0,
+        has_path: false, path: "",
+        has_queuemode: false, queuemode: "",
+        has_reflected: false, reflected: false,
+        has_particle: false, particle: "",
+        sound: [],
+        has_text: false, text: DynamicValue.empty(),
+        has_light: false, light: "",
+        has_origin: false, origin: DynamicValue.empty(),
+        has_scale: false, scale: DynamicValue.empty(),
+        has_angles: false, angles: DynamicValue.empty(),
+        has_size: false, size: "",
+        has_parallax_depth: false, parallax_depth: "",
+        has_alignment: false, alignment: "",
+        has_visible: false, visible: DynamicValue.empty(),
+        has_alpha: false, alpha: DynamicValue.empty(),
+        has_color: false, color: DynamicValue.empty(),
+        has_brightness: false, brightness: DynamicValue.empty(),
+        has_color_blend_mode: false, color_blend_mode: 0i32,
+        has_solid: false, solid: false,
+        has_shape: false, shape: "",
+        has_copybackground: false, copybackground: false,
+        has_fullscreen: false, fullscreen: false,
+        has_perspective: false, perspective: false,
+        has_locktransforms: false, locktransforms: false,
+        effects: [],
+        has_instanceoverride: false, instanceoverride_raw: "",
+        has_instance: false, instance_raw: "",
+        animationlayers_count: 0u32,
+        has_playbackmode: false, playbackmode: "",
+        has_mintime: false, mintime: 0.0,
+        has_maxtime: false, maxtime: 0.0,
+        has_startsilent: false, startsilent: false,
+        has_volume: false, volume: DynamicValue.empty(),
+        has_radius: false, radius: DynamicValue.empty(),
+        has_intensity: false, intensity: DynamicValue.empty(),
+        has_castshadow: false, castshadow: false,
+        has_sprite: false, sprite: "",
+        has_camerarelative: false, camerarelative: false,
+        has_font: false, font: "",
+        has_pointsize: false, pointsize: DynamicValue.empty(),
+        has_horizontalalign: false, horizontalalign: "",
+        has_verticalalign: false, verticalalign: "",
+        has_padding: false, padding_raw: "",
+        has_opaquebackground: false, opaquebackground: false,
+        has_backgroundcolor: false, backgroundcolor: DynamicValue.empty(),
+        has_backgroundbrightness: false, backgroundbrightness: DynamicValue.empty(),
+        has_anchor: false, anchor: "",
+        has_limitwidth: false, limitwidth: false,
+        has_maxwidth: false, maxwidth: 0.0,
+        has_limitrows: false, limitrows: false,
+        has_maxrows: false, maxrows: 0u32,
+        has_limituseellipsis: false, limituseellipsis: false,
+        unknown_count: 0u32,
+    }
+}
+
+priv fn parse_camera(mut lex: JsoncLexer, src: [u8], first: Token) -> SceneCamera fails { Error } {
+    let cam = empty_camera()
+    if first.kind != .LBrace {
+        lex.skip_value(src, first)?
+        return cam
+    }
+    while true {
+        let k = lex.next_token(src)?
+        if k.kind == .RBrace { break }
+        if k.kind == .Comma { continue }
+        if k.kind != .String { fail .InvalidSyntax { offset: k.start, code: 34u32 } }
+        let c = lex.next_token(src)?
+        if c.kind != .Colon { fail .InvalidSyntax { offset: c.start, code: 58u32 } }
+        let v = lex.next_token(src)?
+        if token_eq_str(src, k, "center") {
+            if v.kind != .Null {
+                cam.has_center = true
+                cam.center = read_lenient_string(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "eye") {
+            if v.kind != .Null {
+                cam.has_eye = true
+                cam.eye = read_lenient_string(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "up") {
+            if v.kind != .Null {
+                cam.has_up = true
+                cam.up = read_lenient_string(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "paths") {
+            read_string_or_vec(mut lex, src, v, mut cam.paths)?
+        } else {
+            lex.skip_value(src, v)?
+            cam.unknown_count += 1u32
+        }
+    }
+    cam
+}
+
+priv fn parse_ortho(mut lex: JsoncLexer, src: [u8], first: Token) -> OrthogonalProjection fails { Error } {
+    let w: u32 = 0u32
+    let h: u32 = 0u32
+    if first.kind != .LBrace {
+        lex.skip_value(src, first)?
+        return OrthogonalProjection { width: 0u32, height: 0u32
+    } }
+    while true {
+        let k = lex.next_token(src)?
+        if k.kind == .RBrace { break }
+        if k.kind == .Comma { continue }
+        if k.kind != .String { fail .InvalidSyntax { offset: k.start, code: 34u32 } }
+        let c = lex.next_token(src)?
+        if c.kind != .Colon { fail .InvalidSyntax { offset: c.start, code: 58u32 } }
+        let v = lex.next_token(src)?
+        if token_eq_str(src, k, "width") {
+            w = (read_lenient_opt_u64(mut lex, src, v)? ?? 0u64).to_u32()
+        } else if token_eq_str(src, k, "height") {
+            h = (read_lenient_opt_u64(mut lex, src, v)? ?? 0u64).to_u32()
+        } else {
+            lex.skip_value(src, v)?
+        }
+    }
+    OrthogonalProjection { width: w, height: h }
+}
+
+priv fn parse_general(mut lex: JsoncLexer, src: [u8], first: Token) -> SceneGeneral fails { Error } {
+    let g = empty_general()
+    if first.kind != .LBrace {
+        lex.skip_value(src, first)?
+        return g
+    }
+    while true {
+        let k = lex.next_token(src)?
+        if k.kind == .RBrace { break }
+        if k.kind == .Comma { continue }
+        if k.kind != .String { fail .InvalidSyntax { offset: k.start, code: 34u32 } }
+        let c = lex.next_token(src)?
+        if c.kind != .Colon { fail .InvalidSyntax { offset: c.start, code: 58u32 } }
+        let v = lex.next_token(src)?
+        if token_eq_str(src, k, "ambientcolor") {
+            g.has_ambientcolor = true
+            g.ambientcolor = read_dynamic_value(mut lex, src, v)?
+        } else if token_eq_str(src, k, "skylightcolor") {
+            g.has_skylightcolor = true
+            g.skylightcolor = read_dynamic_value(mut lex, src, v)?
+        } else if token_eq_str(src, k, "clearcolor") {
+            g.has_clearcolor = true
+            g.clearcolor = read_dynamic_value(mut lex, src, v)?
+        } else if token_eq_str(src, k, "clearenabled") {
+            match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { g.has_clearenabled = true
+                    g.clearenabled = b }
+                .None => {} }
+        } else if token_eq_str(src, k, "bloom") {
+            g.has_bloom = true
+            g.bloom = read_dynamic_value(mut lex, src, v)?
+        } else if token_eq_str(src, k, "bloomstrength") {
+            g.has_bloomstrength = true
+            g.bloomstrength = read_dynamic_value(mut lex, src, v)?
+        } else if token_eq_str(src, k, "bloomthreshold") {
+            g.has_bloomthreshold = true
+            g.bloomthreshold = read_dynamic_value(mut lex, src, v)?
+        } else if token_eq_str(src, k, "bloomtint") {
+            g.has_bloomtint = true
+            g.bloomtint = read_dynamic_value(mut lex, src, v)?
+        } else if token_eq_str(src, k, "bloomhdrfeather") {
+            g.has_bloomhdrfeather = true
+            g.bloomhdrfeather = read_dynamic_value(mut lex, src, v)?
+        } else if token_eq_str(src, k, "bloomhdriterations") {
+            g.has_bloomhdriterations = true
+            g.bloomhdriterations = read_dynamic_value(mut lex, src, v)?
+        } else if token_eq_str(src, k, "bloomhdrscatter") {
+            g.has_bloomhdrscatter = true
+            g.bloomhdrscatter = read_dynamic_value(mut lex, src, v)?
+        } else if token_eq_str(src, k, "bloomhdrstrength") {
+            g.has_bloomhdrstrength = true
+            g.bloomhdrstrength = read_dynamic_value(mut lex, src, v)?
+        } else if token_eq_str(src, k, "bloomhdrthreshold") {
+            g.has_bloomhdrthreshold = true
+            g.bloomhdrthreshold = read_dynamic_value(mut lex, src, v)?
+        } else if token_eq_str(src, k, "camerafade") {
+            match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { g.has_camerafade = true
+                    g.camerafade = b }
+                .None => {} }
+        } else if token_eq_str(src, k, "cameraparallax") {
+            g.has_cameraparallax = true
+            g.cameraparallax = read_dynamic_value(mut lex, src, v)?
+        } else if token_eq_str(src, k, "cameraparallaxamount") {
+            g.has_cameraparallaxamount = true
+            g.cameraparallaxamount = read_dynamic_value(mut lex, src, v)?
+        } else if token_eq_str(src, k, "cameraparallaxdelay") {
+            g.has_cameraparallaxdelay = true
+            g.cameraparallaxdelay = read_dynamic_value(mut lex, src, v)?
+        } else if token_eq_str(src, k, "cameraparallaxmouseinfluence") {
+            g.has_cameraparallaxmouseinfluence = true
+            g.cameraparallaxmouseinfluence = read_dynamic_value(mut lex, src, v)?
+        } else if token_eq_str(src, k, "camerapreview") {
+            match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { g.has_camerapreview = true
+                    g.camerapreview = b }
+                .None => {} }
+        } else if token_eq_str(src, k, "camerashake") {
+            g.has_camerashake = true
+            g.camerashake = read_dynamic_value(mut lex, src, v)?
+        } else if token_eq_str(src, k, "camerashakeamplitude") {
+            g.has_camerashakeamplitude = true
+            g.camerashakeamplitude = read_dynamic_value(mut lex, src, v)?
+        } else if token_eq_str(src, k, "camerashakeroughness") {
+            g.has_camerashakeroughness = true
+            g.camerashakeroughness = read_dynamic_value(mut lex, src, v)?
+        } else if token_eq_str(src, k, "camerashakespeed") {
+            g.has_camerashakespeed = true
+            g.camerashakespeed = read_dynamic_value(mut lex, src, v)?
+        } else if token_eq_str(src, k, "fov") {
+            match read_lenient_opt_f32(mut lex, src, v)? { .Some(fv) => { g.has_fov = true
+                    g.fov = fv }
+                .None => {} }
+        } else if token_eq_str(src, k, "perspectiveoverridefov") {
+            match read_lenient_opt_f32(mut lex, src, v)? { .Some(fv) => { g.has_perspectiveoverridefov = true
+                    g.perspectiveoverridefov = fv }
+                .None => {} }
+        } else if token_eq_str(src, k, "nearz") {
+            match read_lenient_opt_f32(mut lex, src, v)? { .Some(fv) => { g.has_nearz = true
+                    g.nearz = fv }
+                .None => {} }
+        } else if token_eq_str(src, k, "farz") {
+            match read_lenient_opt_f32(mut lex, src, v)? { .Some(fv) => { g.has_farz = true
+                    g.farz = fv }
+                .None => {} }
+        } else if token_eq_str(src, k, "orthogonalprojection") {
+            if v.kind != .Null {
+                g.has_orthogonalprojection = true
+                g.orthogonalprojection = parse_ortho(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "zoom") {
+            match read_lenient_opt_f32(mut lex, src, v)? { .Some(fv) => { g.has_zoom = true
+                    g.zoom = fv }
+                .None => {} }
+        } else if token_eq_str(src, k, "hdr") {
+            match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { g.has_hdr = true
+                    g.hdr = b }
+                .None => {} }
+        } else if token_eq_str(src, k, "fogdistance") {
+            match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { g.has_fogdistance = true
+                    g.fogdistance = b }
+                .None => {} }
+        } else if token_eq_str(src, k, "fogdistancecolor") {
+            g.has_fogdistancecolor = true
+            g.fogdistancecolor = read_dynamic_value(mut lex, src, v)?
+        } else if token_eq_str(src, k, "fogdistancestart") {
+            match read_lenient_opt_f32(mut lex, src, v)? { .Some(fv) => { g.has_fogdistancestart = true
+                    g.fogdistancestart = fv }
+                .None => {} }
+        } else if token_eq_str(src, k, "fogdistanceend") {
+            match read_lenient_opt_f32(mut lex, src, v)? { .Some(fv) => { g.has_fogdistanceend = true
+                    g.fogdistanceend = fv }
+                .None => {} }
+        } else if token_eq_str(src, k, "fogdistancestartdensity") {
+            match read_lenient_opt_f32(mut lex, src, v)? { .Some(fv) => { g.has_fogdistancestartdensity = true
+                    g.fogdistancestartdensity = fv }
+                .None => {} }
+        } else if token_eq_str(src, k, "fogdistanceenddensity") {
+            match read_lenient_opt_f32(mut lex, src, v)? { .Some(fv) => { g.has_fogdistanceenddensity = true
+                    g.fogdistanceenddensity = fv }
+                .None => {} }
+        } else if token_eq_str(src, k, "ssao") {
+            g.has_ssao = true
+            if v.kind == .True {
+                g.ssao_enabled = true
+                g.ssao = read_dynamic_value(mut lex, src, v)?
+            } else if v.kind == .False {
+                g.ssao_enabled = false
+                g.ssao = read_dynamic_value(mut lex, src, v)?
+            } else if v.kind == .LBrace {
+                // Support both DynamicValue and `{ enabled, radius, intensity, strength, bias }`.
+                let saved_pos = lex.pos
+                while true {
+                    let sk = lex.next_token(src)?
+                    if sk.kind == .RBrace { break }
+                    if sk.kind == .Comma { continue }
+                    if sk.kind != .String { fail .InvalidSyntax { offset: sk.start, code: 34u32 } }
+                    let sc = lex.next_token(src)?
+                    if sc.kind != .Colon { fail .InvalidSyntax { offset: sc.start, code: 58u32 } }
+                    let sv = lex.next_token(src)?
+                    if token_eq_str(src, sk, "enabled") {
+                        g.ssao_enabled = read_lenient_opt_bool(mut lex, src, sv)? ?? false
+                    } else if token_eq_str(src, sk, "radius") {
+                        g.has_ssaoradius = true
+                        g.ssaoradius = read_dynamic_value(mut lex, src, sv)?
+                    } else if token_eq_str(src, sk, "strength") || token_eq_str(src, sk, "intensity") {
+                        g.has_ssaostrength = true
+                        g.ssaostrength = read_dynamic_value(mut lex, src, sv)?
+                    } else if token_eq_str(src, sk, "bias") {
+                        g.has_ssaobias = true
+                        g.ssaobias = read_dynamic_value(mut lex, src, sv)?
+                    } else {
+                        lex.skip_value(src, sv)?
+                    }
+                }
+                let _ = saved_pos
+            } else {
+                g.ssao = read_dynamic_value(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "ssaostrength") {
+            g.has_ssaostrength = true
+            g.ssaostrength = read_dynamic_value(mut lex, src, v)?
+        } else if token_eq_str(src, k, "ssaoradius") {
+            g.has_ssaoradius = true
+            g.ssaoradius = read_dynamic_value(mut lex, src, v)?
+        } else if token_eq_str(src, k, "ssaobias") {
+            g.has_ssaobias = true
+            g.ssaobias = read_dynamic_value(mut lex, src, v)?
+        } else {
+            lex.skip_value(src, v)?
+            g.unknown_count += 1u32
+        }
+    }
+    g
+}
+
+priv fn parse_effect_pass_override(mut lex: JsoncLexer, src: [u8]) -> EffectPassOverride fails { Error } {
+    let p = EffectPassOverride {
+        has_id: false, id: 0u64,
+        combos: [], constantshadervalues: [], textures: [],
+        unknown_count: 0u32,
+    }
+    while true {
+        let k = lex.next_token(src)?
+        if k.kind == .RBrace { break }
+        if k.kind == .Comma { continue }
+        if k.kind != .String { fail .InvalidSyntax { offset: k.start, code: 34u32 } }
+        let c = lex.next_token(src)?
+        if c.kind != .Colon { fail .InvalidSyntax { offset: c.start, code: 58u32 } }
+        let v = lex.next_token(src)?
+        if token_eq_str(src, k, "id") {
+            match read_lenient_opt_u64(mut lex, src, v)? { .Some(u) => { p.has_id = true
+                    p.id = u }
+                .None => {} }
+        } else if token_eq_str(src, k, "combos") {
+            read_kv_object(mut lex, src, v, mut p.combos)?
+        } else if token_eq_str(src, k, "constantshadervalues") {
+            read_kv_object(mut lex, src, v, mut p.constantshadervalues)?
+        } else if token_eq_str(src, k, "textures") {
+            read_opt_string_vec(mut lex, src, v, mut p.textures)?
+        } else {
+            lex.skip_value(src, v)?
+            p.unknown_count += 1u32
+        }
+    }
+    p
+}
+
+priv fn parse_scene_effect(mut lex: JsoncLexer, src: [u8]) -> SceneEffect fails { Error } {
+    let e = SceneEffect {
+        file: "", has_id: false, id: 0u64, has_name: false, name: "",
+        has_visible: false, visible: DynamicValue.empty(), passes: [], unknown_count: 0u32,
+    }
+    while true {
+        let k = lex.next_token(src)?
+        if k.kind == .RBrace { break }
+        if k.kind == .Comma { continue }
+        if k.kind != .String { fail .InvalidSyntax { offset: k.start, code: 34u32 } }
+        let c = lex.next_token(src)?
+        if c.kind != .Colon { fail .InvalidSyntax { offset: c.start, code: 58u32 } }
+        let v = lex.next_token(src)?
+        if token_eq_str(src, k, "file") {
+            e.file = read_lenient_string(mut lex, src, v)?
+        } else if token_eq_str(src, k, "id") {
+            match read_lenient_opt_u64(mut lex, src, v)? { .Some(u) => { e.has_id = true
+                    e.id = u }
+                .None => {} }
+        } else if token_eq_str(src, k, "name") {
+            if v.kind != .Null {
+                e.has_name = true
+                e.name = read_lenient_string(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "visible") {
+            e.has_visible = true
+            e.visible = read_dynamic_value(mut lex, src, v)?
+        } else if token_eq_str(src, k, "passes") {
+            if v.kind == .LBracket {
+                while true {
+                    let pt = lex.next_token(src)?
+                    if pt.kind == .RBracket { break }
+                    if pt.kind == .Comma { continue }
+                    if pt.kind == .LBrace {
+                        e.passes.push(parse_effect_pass_override(mut lex, src)?)
+                    } else {
+                        lex.skip_value(src, pt)?
+                    }
+                }
+            } else {
+                lex.skip_value(src, v)?
+            }
+        } else {
+            lex.skip_value(src, v)?
+            e.unknown_count += 1u32
+        }
+    }
+    e
+}
+
+priv fn parse_scene_object(mut lex: JsoncLexer, src: [u8]) -> SceneObject fails { Error } {
+    let o = empty_object()
+    while true {
+        let k = lex.next_token(src)?
+        if k.kind == .RBrace { break }
+        if k.kind == .Comma { continue }
+        if k.kind != .String { fail .InvalidSyntax { offset: k.start, code: 34u32 } }
+        let c = lex.next_token(src)?
+        if c.kind != .Colon { fail .InvalidSyntax { offset: c.start, code: 58u32 } }
+        let v = lex.next_token(src)?
+        if token_eq_str(src, k, "id") {
+            match read_lenient_opt_u64(mut lex, src, v)? { .Some(u) => { o.has_id = true
+                    o.id = u }
+                .None => {} }
+        } else if token_eq_str(src, k, "name") {
+            o.name = read_lenient_string(mut lex, src, v)?
+        } else if token_eq_str(src, k, "parent") {
+            match read_lenient_opt_u64(mut lex, src, v)? { .Some(u) => { o.has_parent = true
+                    o.parent = u }
+                .None => {} }
+        } else if token_eq_str(src, k, "attachment") {
+            if v.kind != .Null {
+                o.has_attachment = true
+                o.attachment = read_lenient_string(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "image") {
+            if v.kind != .Null {
+                o.has_image = true
+                o.image = read_lenient_string(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "model") {
+            if v.kind != .Null {
+                o.has_model = true
+                o.model = read_lenient_string(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "camera") {
+            if v.kind != .Null {
+                o.has_camera = true
+                o.camera = read_lenient_string(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "fov") {
+            match read_lenient_opt_f32(mut lex, src, v)? { .Some(fv) => { o.has_fov = true
+                    o.fov = fv }
+                .None => {} }
+        } else if token_eq_str(src, k, "zoom") {
+            match read_lenient_opt_f32(mut lex, src, v)? { .Some(fv) => { o.has_zoom = true
+                    o.zoom = fv }
+                .None => {} }
+        } else if token_eq_str(src, k, "path") {
+            if v.kind != .Null {
+                o.has_path = true
+                o.path = read_lenient_string(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "queuemode") {
+            if v.kind != .Null {
+                o.has_queuemode = true
+                o.queuemode = read_lenient_string(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "reflected") {
+            match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { o.has_reflected = true
+                    o.reflected = b }
+                .None => {} }
+        } else if token_eq_str(src, k, "particle") {
+            if v.kind != .Null {
+                o.has_particle = true
+                o.particle = read_lenient_string(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "sound") {
+            read_string_or_vec(mut lex, src, v, mut o.sound)?
+        } else if token_eq_str(src, k, "text") {
+            o.has_text = true
+            o.text = read_dynamic_value(mut lex, src, v)?
+        } else if token_eq_str(src, k, "light") {
+            if v.kind != .Null {
+                o.has_light = true
+                o.light = read_lenient_string(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "origin") {
+            o.has_origin = true
+            o.origin = read_dynamic_value(mut lex, src, v)?
+        } else if token_eq_str(src, k, "scale") {
+            o.has_scale = true
+            o.scale = read_dynamic_value(mut lex, src, v)?
+        } else if token_eq_str(src, k, "angles") {
+            o.has_angles = true
+            o.angles = read_dynamic_value(mut lex, src, v)?
+        } else if token_eq_str(src, k, "size") {
+            if v.kind != .Null {
+                o.has_size = true
+                o.size = read_lenient_string(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "parallaxDepth") || token_eq_str(src, k, "parallax_depth") {
+            if v.kind != .Null {
+                o.has_parallax_depth = true
+                o.parallax_depth = read_lenient_string(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "alignment") {
+            if v.kind != .Null {
+                o.has_alignment = true
+                o.alignment = read_lenient_string(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "visible") {
+            o.has_visible = true
+            o.visible = read_dynamic_value(mut lex, src, v)?
+        } else if token_eq_str(src, k, "alpha") {
+            o.has_alpha = true
+            o.alpha = read_dynamic_value(mut lex, src, v)?
+        } else if token_eq_str(src, k, "color") {
+            o.has_color = true
+            o.color = read_dynamic_value(mut lex, src, v)?
+        } else if token_eq_str(src, k, "brightness") {
+            o.has_brightness = true
+            o.brightness = read_dynamic_value(mut lex, src, v)?
+        } else if token_eq_str(src, k, "colorBlendMode") {
+            match read_lenient_opt_i32(mut lex, src, v)? { .Some(iv) => { o.has_color_blend_mode = true
+                    o.color_blend_mode = iv }
+                .None => {} }
+        } else if token_eq_str(src, k, "solid") {
+            match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { o.has_solid = true
+                    o.solid = b }
+                .None => {} }
+        } else if token_eq_str(src, k, "shape") {
+            if v.kind != .Null {
+                o.has_shape = true
+                o.shape = read_lenient_string(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "copybackground") {
+            match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { o.has_copybackground = true
+                    o.copybackground = b }
+                .None => {} }
+        } else if token_eq_str(src, k, "fullscreen") {
+            match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { o.has_fullscreen = true
+                    o.fullscreen = b }
+                .None => {} }
+        } else if token_eq_str(src, k, "perspective") {
+            match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { o.has_perspective = true
+                    o.perspective = b }
+                .None => {} }
+        } else if token_eq_str(src, k, "locktransforms") {
+            match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { o.has_locktransforms = true
+                    o.locktransforms = b }
+                .None => {} }
+        } else if token_eq_str(src, k, "effects") {
+            if v.kind == .LBracket {
+                while true {
+                    let et = lex.next_token(src)?
+                    if et.kind == .RBracket { break }
+                    if et.kind == .Comma { continue }
+                    if et.kind == .LBrace {
+                        o.effects.push(parse_scene_effect(mut lex, src)?)
+                    } else {
+                        lex.skip_value(src, et)?
+                    }
+                }
+            } else {
+                lex.skip_value(src, v)?
+            }
+        } else if token_eq_str(src, k, "instanceoverride") {
+            if v.kind != .Null {
+                o.has_instanceoverride = true
+                o.instanceoverride_raw = read_raw_json_str(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "instance") {
+            if v.kind != .Null {
+                o.has_instance = true
+                o.instance_raw = read_raw_json_str(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "animationlayers") {
+            if v.kind == .LBracket {
+                while true {
+                    let at = lex.next_token(src)?
+                    if at.kind == .RBracket { break }
+                    if at.kind == .Comma { continue }
+                    lex.skip_value(src, at)?
+                    o.animationlayers_count += 1u32
+                }
+            } else {
+                lex.skip_value(src, v)?
+            }
+        } else if token_eq_str(src, k, "playbackmode") {
+            if v.kind != .Null {
+                o.has_playbackmode = true
+                o.playbackmode = read_lenient_string(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "mintime") {
+            match read_lenient_opt_f32(mut lex, src, v)? { .Some(fv) => { o.has_mintime = true
+                    o.mintime = fv }
+                .None => {} }
+        } else if token_eq_str(src, k, "maxtime") {
+            match read_lenient_opt_f32(mut lex, src, v)? { .Some(fv) => { o.has_maxtime = true
+                    o.maxtime = fv }
+                .None => {} }
+        } else if token_eq_str(src, k, "startsilent") {
+            match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { o.has_startsilent = true
+                    o.startsilent = b }
+                .None => {} }
+        } else if token_eq_str(src, k, "volume") {
+            o.has_volume = true
+            o.volume = read_dynamic_value(mut lex, src, v)?
+        } else if token_eq_str(src, k, "radius") {
+            o.has_radius = true
+            o.radius = read_dynamic_value(mut lex, src, v)?
+        } else if token_eq_str(src, k, "intensity") {
+            o.has_intensity = true
+            o.intensity = read_dynamic_value(mut lex, src, v)?
+        } else if token_eq_str(src, k, "castshadow") {
+            match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { o.has_castshadow = true
+                    o.castshadow = b }
+                .None => {} }
+        } else if token_eq_str(src, k, "sprite") {
+            if v.kind != .Null {
+                o.has_sprite = true
+                o.sprite = read_lenient_string(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "camerarelative") {
+            match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { o.has_camerarelative = true
+                    o.camerarelative = b }
+                .None => {} }
+        } else if token_eq_str(src, k, "font") {
+            if v.kind != .Null {
+                o.has_font = true
+                o.font = read_lenient_string(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "pointsize") {
+            o.has_pointsize = true
+            o.pointsize = read_dynamic_value(mut lex, src, v)?
+        } else if token_eq_str(src, k, "horizontalalign") {
+            if v.kind != .Null {
+                o.has_horizontalalign = true
+                o.horizontalalign = read_lenient_string(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "verticalalign") {
+            if v.kind != .Null {
+                o.has_verticalalign = true
+                o.verticalalign = read_lenient_string(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "padding") {
+            if v.kind != .Null {
+                o.has_padding = true
+                o.padding_raw = read_raw_json_str(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "opaquebackground") {
+            match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { o.has_opaquebackground = true
+                    o.opaquebackground = b }
+                .None => {} }
+        } else if token_eq_str(src, k, "backgroundcolor") {
+            o.has_backgroundcolor = true
+            o.backgroundcolor = read_dynamic_value(mut lex, src, v)?
+        } else if token_eq_str(src, k, "backgroundbrightness") {
+            o.has_backgroundbrightness = true
+            o.backgroundbrightness = read_dynamic_value(mut lex, src, v)?
+        } else if token_eq_str(src, k, "anchor") {
+            if v.kind != .Null {
+                o.has_anchor = true
+                o.anchor = read_lenient_string(mut lex, src, v)?
+            }
+        } else if token_eq_str(src, k, "limitwidth") {
+            match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { o.has_limitwidth = true
+                    o.limitwidth = b }
+                .None => {} }
+        } else if token_eq_str(src, k, "maxwidth") {
+            match read_lenient_opt_f32(mut lex, src, v)? { .Some(fv) => { o.has_maxwidth = true
+                    o.maxwidth = fv }
+                .None => {} }
+        } else if token_eq_str(src, k, "limitrows") {
+            match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { o.has_limitrows = true
+                    o.limitrows = b }
+                .None => {} }
+        } else if token_eq_str(src, k, "maxrows") {
+            match read_lenient_opt_u64(mut lex, src, v)? { .Some(u) => { o.has_maxrows = true
+                    o.maxrows = u.to_u32() }
+                .None => {} }
+        } else if token_eq_str(src, k, "limituseellipsis") {
+            match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { o.has_limituseellipsis = true
+                    o.limituseellipsis = b }
+                .None => {} }
+        } else {
+            lex.skip_value(src, v)?
+            o.unknown_count += 1u32
+        }
+    }
+    o
+}
+
+/// Parses a `scene.json` byte slice directly via single-pass zero-copy JSONC lexer.
+pub fn SceneDocument.parse(src: [u8]) -> SceneDocument fails { Error } {
+    let lex = JsoncLexer.new(src)
+    let first = lex.next_token(src)?
+    if first.kind != .LBrace { fail .InvalidSyntax { offset: first.start, code: 123u32 } }
+    let doc = SceneDocument {
+        camera: empty_camera(),
+        general: empty_general(),
+        objects: [],
+        has_version: false,
+        version: 0u32,
+        unknown_count: 0u32,
+    }
+    while true {
+        let k = lex.next_token(src)?
+        if k.kind == .RBrace { break }
+        if k.kind == .Comma { continue }
+        if k.kind != .String { fail .InvalidSyntax { offset: k.start, code: 34u32 } }
+        let c = lex.next_token(src)?
+        if c.kind != .Colon { fail .InvalidSyntax { offset: c.start, code: 58u32 } }
+        let v = lex.next_token(src)?
+        if token_eq_str(src, k, "camera") {
+            doc.camera = parse_camera(mut lex, src, v)?
+        } else if token_eq_str(src, k, "general") {
+            doc.general = parse_general(mut lex, src, v)?
+        } else if token_eq_str(src, k, "objects") {
+            if v.kind == .LBracket {
+                while true {
+                    let ot = lex.next_token(src)?
+                    if ot.kind == .RBracket { break }
+                    if ot.kind == .Comma { continue }
+                    if ot.kind == .LBrace {
+                        doc.objects.push(parse_scene_object(mut lex, src)?)
+                    } else {
+                        lex.skip_value(src, ot)?
+                    }
+                }
+            } else {
+                lex.skip_value(src, v)?
+            }
+        } else if token_eq_str(src, k, "version") {
+            match read_lenient_opt_u64(mut lex, src, v)? { .Some(u) => { doc.has_version = true
+                    doc.version = u.to_u32() }
+                .None => {} }
+        } else {
+            lex.skip_value(src, v)?
+            doc.unknown_count += 1u32
+        }
+    }
+    doc
+}
+
+/// Parses a `scene.json` string directly via single-pass zero-copy JSONC lexer.
+@inline
+pub fn SceneDocument.parse_str(json: str) -> SceneDocument fails { Error } {
+    let b: [u8] = json
+    SceneDocument.parse(b)?
+}
+
+/// Single-pass zero-allocation JSONC token & scene-structure scan (passes `@budget(max_heap_allocs: 0)`).
+pub fn scan_scene_summary(src: [u8]) -> SceneSummary fails { Error } {
+    let lex = JsoncLexer.new(src)
+    let token_count: u64 = 0u64
+    let object_count: u32 = 0u32
+    let effect_count: u32 = 0u32
+    let particle_count: u32 = 0u32
+    let light_count: u32 = 0u32
+    let shadow_light_count: u32 = 0u32
+    let text_count: u32 = 0u32
+    let sound_count: u32 = 0u32
+    let script_count: u32 = 0u32
+    let has_ssao = false
+
+    let depth: u32 = 0u32
+    let in_objects_arr = false
+    let objects_depth: u32 = 0u32
+    let in_sound_arr = false
+    let sound_arr_depth: u32 = 0u32
+    let sound_arr_counted = false
+    let last_key = Token { kind: .Null, start: 0u64, end: 0u64, has_escape: false }
+    let expect_value = false
+
+    while true {
+        let t = lex.next_token(src)?
+        if t.kind == .Eof { break }
+        token_count += 1u64
+        let is_obj_field_value = expect_value && in_objects_arr && depth == objects_depth + 1u32
+        match t.kind {
+            .LBrace => {
+                if is_obj_field_value && token_eq_str(src, last_key, "text") {
+                    text_count += 1u32
+                }
+                depth += 1u32
+                if in_objects_arr && depth == objects_depth + 1u32 {
+                    object_count += 1u32
+                }
+                expect_value = false
+            }
+            .RBrace => {
+                if depth > 0u32 { depth -= 1u32 }
+                expect_value = false
+            }
+            .LBracket => {
+                if is_obj_field_value && token_eq_str(src, last_key, "text") {
+                    text_count += 1u32
+                }
+                let is_sound_arr = is_obj_field_value && token_eq_str(src, last_key, "sound")
+                depth += 1u32
+                if expect_value && token_eq_str(src, last_key, "objects") && depth == 2u32 {
+                    in_objects_arr = true
+                    objects_depth = depth
+                }
+                if is_sound_arr {
+                    in_sound_arr = true
+                    sound_arr_depth = depth
+                    sound_arr_counted = false
+                }
+                expect_value = false
+            }
+            .RBracket => {
+                if in_sound_arr && depth == sound_arr_depth {
+                    in_sound_arr = false
+                    sound_arr_counted = false
+                }
+                if in_objects_arr && depth == objects_depth {
+                    in_objects_arr = false
+                }
+                if depth > 0u32 { depth -= 1u32 }
+                expect_value = false
+            }
+            .Colon => expect_value = true
+            .Comma => expect_value = false
+            .String => {
+                if expect_value {
+                    if token_eq_str(src, last_key, "particle") { particle_count += 1u32 }
+                    if token_eq_str(src, last_key, "light") { light_count += 1u32 }
+                    if is_obj_field_value && token_eq_str(src, last_key, "text") {
+                        text_count += 1u32
+                    }
+                    if is_obj_field_value && token_eq_str(src, last_key, "sound") {
+                        sound_count += 1u32
+                    }
+                    if token_eq_str(src, last_key, "script") { script_count += 1u32 }
+                    if token_eq_str(src, last_key, "file") && in_objects_arr && depth > objects_depth + 1u32 {
+                        effect_count += 1u32
+                    }
+                    expect_value = false
+                } else if in_sound_arr && depth == sound_arr_depth {
+                    if !sound_arr_counted {
+                        sound_count += 1u32
+                        sound_arr_counted = true
+                    }
+                } else {
+                    last_key = t
+                }
+            }
+            .True => {
+                if expect_value {
+                    if token_eq_str(src, last_key, "castshadow") { shadow_light_count += 1u32 }
+                    if token_eq_str(src, last_key, "ssao") { has_ssao = true }
+                    if is_obj_field_value && token_eq_str(src, last_key, "text") {
+                        text_count += 1u32
+                    }
+                    expect_value = false
+                }
+            }
+            _ => {
+                if expect_value {
+                    if token_eq_str(src, last_key, "ssao") && t.kind == .Null {
+                        has_ssao = false
+                    }
+                    if is_obj_field_value && token_eq_str(src, last_key, "text") {
+                        text_count += 1u32
+                    }
+                    expect_value = false
+                }
+            }
+        }
+    }
+    SceneSummary {
+        token_count,
+        object_count,
+        effect_count,
+        particle_count,
+        light_count,
+        shadow_light_count,
+        text_count,
+        sound_count,
+        script_count,
+        has_ssao,
+    }
+}

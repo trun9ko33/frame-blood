@@ -1,0 +1,11 @@
+/// `core`: zero-copy binary readers, reusable arenas, fast hashes, PRNG, SIMD math, and shared types.
+/// Pure Blood: no capabilities, no FFI, no `unsafe`.
+Package {
+    name: "core"
+    src: "."
+    caps: []
+    batches: [
+        Batch { name: "core", include: ["pkg/core/*.blood"], exclude: ["pkg/core/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/core/*_tests.blood"] }
+    ]
+}

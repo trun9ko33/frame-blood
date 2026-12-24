@@ -1,0 +1,20 @@
+/// `harness`: 12-benchmark 1-to-1 Blood harness + V0..V5 optimization ablation suite.
+/// Wires ALL 11 real `frame-blood` packages (`core`..`ui`) against `bench/fixtures/data/`.
+Package {
+    name: "harness"
+    entry: "harness.main"
+    caps: [.Fs, .Env, .Stdio, .Clock, .Process]
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "pkg" }
+        Dep { name: "scene" }
+        Dep { name: "shader" }
+        Dep { name: "script" }
+        Dep { name: "render" }
+        Dep { name: "audio" }
+        Dep { name: "video" }
+        Dep { name: "web" }
+        Dep { name: "desktop" }
+        Dep { name: "ui" }
+    ]
+}

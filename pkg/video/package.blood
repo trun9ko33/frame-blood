@@ -1,0 +1,10 @@
+Package {
+    name: "video"
+    src: "."
+    caps: []
+    deps: [Dep { name: "core" }]
+    batches: [
+        Batch { name: "video", include: ["pkg/video/*.blood"], exclude: ["pkg/video/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/video/*_tests.blood"] }
+    ]
+}

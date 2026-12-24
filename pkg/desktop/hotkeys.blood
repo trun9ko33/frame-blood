@@ -1,0 +1,125 @@
+/// Global hotkey action router matching `Ctrl+Alt+P`, `Ctrl+Alt+M`, and `Ctrl+Alt+N`.
+namespace desktop
+
+pub const HOTKEY_ID_PAUSE: i32 = 1
+pub const HOTKEY_ID_MUTE: i32 = 2
+pub const HOTKEY_ID_NEXT: i32 = 3
+
+pub const MOD_ALT: u32 = 0x0001u32
+pub const MOD_CONTROL: u32 = 0x0002u32
+pub const MOD_SHIFT: u32 = 0x0004u32
+pub const MOD_NOREPEAT: u32 = 0x4000u32
+
+pub const VK_M: u32 = 0x4Du32
+pub const VK_N: u32 = 0x4Eu32
+pub const VK_P: u32 = 0x50u32
+
+/// Action dispatched by global hotkeys or tray menu commands.
+@derive(Eq, Copy)
+pub enum HotkeyAction {
+    TogglePause
+    ToggleMute
+    NextWallpaper
+}
+
+/// Registered modifier + virtual-key binding for one global hotkey action.
+@repr(C)
+@derive(Eq, Copy)
+pub struct HotkeyBinding {
+    pub id: i32 = 0
+    pub modifiers: u32 = 0
+    pub vk: u32 = 0
+    pub action: HotkeyAction = .TogglePause
+}
+
+/// Zero-allocation global hotkey router and fixed-capacity ring queue.
+@derive(Eq)
+pub struct HotkeyRouter {
+    pub enabled: bool = true
+    pub bindings: [HotkeyBinding; 3]
+    pub queue: [HotkeyAction; 16]
+    pub head: u64 = 0
+    pub count: u64 = 0
+}
+
+pub fn HotkeyRouter.default() -> HotkeyRouter {
+    let mods = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT
+    HotkeyRouter {
+        enabled: true,
+        bindings: [
+            HotkeyBinding { id: HOTKEY_ID_PAUSE, modifiers: mods, vk: VK_P, action: .TogglePause },
+            HotkeyBinding { id: HOTKEY_ID_MUTE, modifiers: mods, vk: VK_M, action: .ToggleMute },
+            HotkeyBinding { id: HOTKEY_ID_NEXT, modifiers: mods, vk: VK_N, action: .NextWallpaper },
+        ],
+        queue: [.TogglePause; 16],
+        head: 0u64,
+        count: 0u64,
+    }
+}
+
+/// Maps a Win32 `WM_HOTKEY` `wParam` ID to its configured action.
+pub fn HotkeyRouter.route_id(r: HotkeyRouter, id: i32) -> Option<HotkeyAction> {
+    if !r.enabled {
+        return .None
+    }
+    for i in 0u64..3u64 {
+        if r.bindings[i].id == id {
+            return .Some(r.bindings[i].action)
+        }
+    }
+    .None
+}
+
+/// Maps raw `(modifiers, vk)` (ignoring `MOD_NOREPEAT` when matching key chords) to an action.
+pub fn HotkeyRouter.route_chord(r: HotkeyRouter, modifiers: u32, vk: u32) -> Option<HotkeyAction> {
+    if !r.enabled {
+        return .None
+    }
+    let norm_mods = modifiers & (MOD_ALT | MOD_CONTROL | MOD_SHIFT)
+    for i in 0u64..3u64 {
+        let b_mods = r.bindings[i].modifiers & (MOD_ALT | MOD_CONTROL | MOD_SHIFT)
+        if b_mods == norm_mods && r.bindings[i].vk == vk {
+            return .Some(r.bindings[i].action)
+        }
+    }
+    .None
+}
+
+/// Updates the modifier+VK chord assigned to `action`.
+pub fn HotkeyRouter.rebind(mut r: HotkeyRouter, action: HotkeyAction, modifiers: u32, vk: u32) -> bool {
+    for i in 0u64..3u64 {
+        if r.bindings[i].action == action {
+            r.bindings[i] = HotkeyBinding {
+                id: r.bindings[i].id,
+                modifiers: modifiers | MOD_NOREPEAT,
+                vk,
+                action,
+            }
+            return true
+        }
+    }
+    false
+}
+
+/// Enqueues a hotkey action by `WM_HOTKEY` ID without heap allocation.
+pub fn HotkeyRouter.enqueue_id(mut r: HotkeyRouter, id: i32) -> bool {
+    let .Some(action) = r.route_id(id) else { return false }
+    if r.count >= 16u64 {
+        return false
+    }
+    let tail = (r.head + r.count) & 15u64
+    r.queue[tail] = action
+    r.count += 1u64
+    true
+}
+
+/// Pops the oldest queued action in FIFO order.
+pub fn HotkeyRouter.pop_action(mut r: HotkeyRouter) -> Option<HotkeyAction> {
+    if r.count == 0u64 {
+        return .None
+    }
+    let act = r.queue[r.head & 15u64]
+    r.head = (r.head + 1u64) & 15u64
+    r.count -= 1u64
+    .Some(act)
+}

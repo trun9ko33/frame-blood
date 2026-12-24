@@ -1,0 +1,13 @@
+/// `manager`: `frame-blood-ui` native manager, tray daemon, and 2-process worker supervisor.
+/// Wires `core`, `scene`, `desktop`, and `ui`.
+Package {
+    name: "manager"
+    entry: "manager.main"
+    caps: [.Fs, .Env, .Stdio]
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "scene" }
+        Dep { name: "desktop" }
+        Dep { name: "ui" }
+    ]
+}

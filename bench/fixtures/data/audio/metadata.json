@@ -1,0 +1,20 @@
+{
+  "format": "f32le_interleaved_stereo",
+  "sample_rate": 48000,
+  "channels": 2,
+  "duration_sec": 10,
+  "frames": 480000,
+  "samples": 960000,
+  "fft_size": 2048,
+  "bands_per_channel": 64,
+  "left_peaks_hz": [
+    60.0,
+    440.0,
+    2000.0
+  ],
+  "right_peaks_hz": [
+    110.0,
+    880.0,
+    4000.0
+  ]
+}

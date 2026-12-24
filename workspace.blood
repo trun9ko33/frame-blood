@@ -1,0 +1,20 @@
+/// frame-blood workspace manifest.
+/// All core engine, platform adapter, and app packages are registered here.
+Workspace {
+    members: [
+        "pkg/core",
+        "pkg/pkg",
+        "pkg/scene",
+        "pkg/shader",
+        "pkg/script",
+        "pkg/render",
+        "pkg/audio",
+        "pkg/video",
+        "pkg/web",
+        "pkg/desktop",
+        "pkg/ui",
+        "apps/cli",
+        "apps/worker",
+        "apps/manager",
+    ]
+}

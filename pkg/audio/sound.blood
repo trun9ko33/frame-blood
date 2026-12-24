@@ -1,0 +1,447 @@
+/// Pure-Blood scene sound layer scheduler (`kind=Sound` in `scene.json`).
+/// Handles loop, random interval (`mintime`/`maxtime`), single-shot effects, `startsilent`,
+/// per-layer volume/mute, global mute/pause, voice cap, and multi-track fade envelopes.
+namespace audio
+
+/// Maximum simultaneous overlapping voices for a single `startsilent` effect layer.
+pub const MAX_VOICES_PER_LAYER: u64 = 4u64
+
+/// Wallpaper Engine `playbackmode` for a `kind=Sound` scene object.
+@derive(Eq, Copy)
+pub enum SoundPlaybackMode {
+    Loop
+    Random
+    Single
+}
+
+/// Parses a `scene.json` `playbackmode` string (`"loop"`, `"random"`, `"single"`).
+pub fn SoundPlaybackMode.parse_str(raw: str) -> SoundPlaybackMode {
+    let t = raw.trim()
+    if equals_ascii_ci(t, "random") {
+        .Random
+    } else if equals_ascii_ci(t, "single") {
+        .Single
+    } else {
+        .Loop
+    }
+}
+
+/// Configuration for one scene sound layer.
+pub struct SoundLayerSpec {
+    pub name: str
+    pub track_count: u64 = 1
+    pub volume: f32 = 1.0
+    pub mode: SoundPlaybackMode = .Loop
+    pub start_silent: bool = false
+    pub min_time: f32 = 0.0
+    pub max_time: f32 = 0.0
+    pub fade_in_sec: f32 = 0.0
+    pub fade_out_sec: f32 = 0.0
+}
+
+pub fn SoundLayerSpec.new(
+    name: str,
+    track_count: u64,
+    volume: f32,
+    mode: SoundPlaybackMode,
+    start_silent: bool,
+    min_time: f32,
+    max_time: f32,
+) -> SoundLayerSpec {
+    SoundLayerSpec {
+        name: name.clone(),
+        track_count,
+        volume,
+        mode,
+        start_silent,
+        min_time,
+        max_time,
+        fade_in_sec: 0.0,
+        fade_out_sec: 0.0,
+    }
+}
+
+/// Action emitted by the scheduler to drive the platform audio mixer (e.g. WASAPI shared-mode).
+@derive(Eq, Copy)
+pub enum SoundSchedulerEvent {
+    StartTrack { layer_idx: u64, track_idx: u64, repeat: bool }
+    StopLayer { layer_idx: u64 }
+    PauseLayer { layer_idx: u64 }
+    ResumeLayer { layer_idx: u64 }
+    TrackFinished { layer_idx: u64 }
+}
+
+/// Per-layer runtime scheduling and fade state.
+pub struct ScheduledLayer {
+    pub name: str
+    pub track_count: u64
+    pub base_volume: f32
+    pub muted: bool = false
+    pub mode: SoundPlaybackMode
+    pub start_silent: bool
+    pub min_time: f32
+    pub max_time: f32
+    pub fade_in_sec: f32
+    pub fade_out_sec: f32
+    pub fade_gain: f32 = 1.0
+    pub fading_out: bool = false
+    pub running: bool = false
+    pub script_paused: bool = false
+    pub active_voices: u64 = 0
+    pub current_track: u64 = 0
+    pub next_track: u64 = 0
+    pub waiting: bool = false
+    pub wait_remaining: f32 = 0.0
+    pub reported_playing: bool = false
+    pub rng: core.XorShift64
+}
+
+priv fn ScheduledLayer.is_playing(l: ScheduledLayer) -> bool {
+    if !l.running || l.script_paused {
+        return false
+    }
+    match l.mode {
+        .Single => l.active_voices > 0u64
+        .Loop => true
+        .Random => true
+    }
+}
+
+priv fn layer_uses_cycle(mode: SoundPlaybackMode, track_count: u64) -> bool {
+    match mode {
+        .Random => true
+        .Loop => track_count > 1u64
+        .Single => false
+    }
+}
+
+priv fn pick_random_track(mut l: ScheduledLayer) -> u64 {
+    if l.track_count <= 1u64 { return 0u64 }
+    l.rng.range_u64(0u64, l.track_count)
+}
+
+priv fn pick_next_delay(mut l: ScheduledLayer) -> f32 {
+    if l.mode != .Random {
+        return 0.0
+    }
+    let lo = if l.min_time < 0.0 { 0.0 } else { l.min_time }
+    let hi = if l.max_time < lo { lo } else { l.max_time }
+    if hi <= lo {
+        lo
+    } else {
+        l.rng.range_f32(lo, hi)
+    }
+}
+
+/// Manages playback lifecycle, random delays, fades, and voice limits for all scene sound layers.
+pub struct SoundScheduler {
+    pub layers: Vec<ScheduledLayer>
+    pub master_volume: f32 = 1.0
+    pub muted: bool = false
+    pub paused: bool = false
+}
+
+pub fn SoundScheduler.new(master_volume: f32, start_paused: bool) -> SoundScheduler {
+    SoundScheduler {
+        layers: [],
+        master_volume: core.clamp_f32(master_volume, 0.0, 1.0),
+        muted: false,
+        paused: start_paused,
+    }
+}
+
+/// Registers a layer specification and returns its layer index (emitting start event if not `start_silent`).
+pub fn SoundScheduler.add_layer(
+    mut s: SoundScheduler,
+    spec: SoundLayerSpec,
+    seed: u64,
+    mut out_events: Vec<SoundSchedulerEvent>,
+) -> Option<u64> {
+    if spec.track_count == 0u64 {
+        return .None
+    }
+    let idx = s.layers.len()
+    let layer_seed = core.mix_u64(seed, idx + 1u64)
+    let lo = if spec.min_time < 0.0 { 0.0 } else { spec.min_time }
+    let hi = if spec.max_time < lo { lo } else { spec.max_time }
+    let init_fade: f32 = if spec.fade_in_sec > 0.0 { 0.0 } else { 1.0 }
+    let layer = ScheduledLayer {
+        name: spec.name.clone(),
+        track_count: spec.track_count,
+        base_volume: core.clamp_f32(spec.volume, 0.0, 1.0),
+        muted: false,
+        mode: spec.mode,
+        start_silent: spec.start_silent,
+        min_time: lo,
+        max_time: hi,
+        fade_in_sec: if spec.fade_in_sec > 0.0 { spec.fade_in_sec } else { 0.0 },
+        fade_out_sec: if spec.fade_out_sec > 0.0 { spec.fade_out_sec } else { 0.0 },
+        fade_gain: init_fade,
+        fading_out: false,
+        running: false,
+        script_paused: false,
+        active_voices: 0u64,
+        current_track: 0u64,
+        next_track: 0u64,
+        waiting: false,
+        wait_remaining: 0.0,
+        reported_playing: false,
+        rng: core.XorShift64.new(layer_seed),
+    }
+    s.layers.push(layer)
+    if !spec.start_silent {
+        s.begin_layer(idx, mut out_events)
+        s.layers[idx].reported_playing = s.layers[idx].is_playing()
+    }
+    .Some(idx)
+}
+
+priv fn SoundScheduler.begin_layer(
+    mut s: SoundScheduler,
+    idx: u64,
+    mut out_events: Vec<SoundSchedulerEvent>,
+) {
+    let uses_cycle = layer_uses_cycle(s.layers[idx].mode, s.layers[idx].track_count)
+    let track = if uses_cycle {
+        s.layers[idx].waiting = false
+        s.layers[idx].wait_remaining = 0.0
+        pick_random_track(mut s.layers[idx])
+    } else {
+        let t = s.layers[idx].next_track % s.layers[idx].track_count
+        s.layers[idx].next_track = s.layers[idx].next_track + 1u64
+        t
+    }
+    let repeat = !uses_cycle && s.layers[idx].mode == .Loop
+    s.layers[idx].current_track = track
+    s.layers[idx].active_voices += 1u64
+    s.layers[idx].running = true
+    s.layers[idx].fading_out = false
+    if s.layers[idx].fade_in_sec > 0.0 {
+        s.layers[idx].fade_gain = 0.0
+    } else {
+        s.layers[idx].fade_gain = 1.0
+    }
+    out_events.push(.StartTrack { layer_idx: idx, track_idx: track, repeat })
+}
+
+/// Finds a layer index by exact name.
+pub fn SoundScheduler.find_layer(s: SoundScheduler, name: str) -> Option<u64> {
+    let n = s.layers.len()
+    for i in 0u64..n {
+        if s.layers[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// SceneScript `layer.play()`. Overlapping copies of a `startsilent` `Single` effect are allowed
+/// up to `MAX_VOICES_PER_LAYER`, and only while audible.
+pub fn SoundScheduler.play(
+    mut s: SoundScheduler,
+    name: str,
+    mut out_events: Vec<SoundSchedulerEvent>,
+) {
+    let .Some(idx) = s.find_layer(name) else { return }
+    let audible = !s.paused && !s.muted && !s.layers[idx].muted && s.master_volume > 1e-4
+    if s.layers[idx].script_paused {
+        s.layers[idx].script_paused = false
+        s.layers[idx].fading_out = false
+        if !s.paused {
+            out_events.push(.ResumeLayer { layer_idx: idx })
+        }
+    }
+    let is_effect = s.layers[idx].start_silent && s.layers[idx].mode == .Single
+    let idle = match s.layers[idx].mode {
+        .Single => s.layers[idx].active_voices == 0u64
+        .Loop => !s.layers[idx].running
+        .Random => !s.layers[idx].running
+    }
+    if idle || (is_effect && audible && s.layers[idx].active_voices < MAX_VOICES_PER_LAYER) {
+        s.begin_layer(idx, mut out_events)
+    }
+    s.layers[idx].reported_playing = true
+}
+
+/// SceneScript `layer.stop()`. If `fade_out_sec > 0`, begins fade-out before halting.
+pub fn SoundScheduler.stop_layer(
+    mut s: SoundScheduler,
+    name: str,
+    mut out_events: Vec<SoundSchedulerEvent>,
+) {
+    let .Some(idx) = s.find_layer(name) else { return }
+    if s.layers[idx].fade_out_sec > 0.0 && s.layers[idx].running && !s.paused {
+        s.layers[idx].fading_out = true
+        return
+    }
+    s.layers[idx].active_voices = 0u64
+    s.layers[idx].running = false
+    s.layers[idx].script_paused = false
+    s.layers[idx].waiting = false
+    s.layers[idx].fading_out = false
+    s.layers[idx].reported_playing = false
+    out_events.push(.StopLayer { layer_idx: idx })
+}
+
+/// Immediately stops a layer without waiting for fade-out.
+pub fn SoundScheduler.stop_layer_immediate(
+    mut s: SoundScheduler,
+    name: str,
+    mut out_events: Vec<SoundSchedulerEvent>,
+) {
+    let .Some(idx) = s.find_layer(name) else { return }
+    s.layers[idx].active_voices = 0u64
+    s.layers[idx].running = false
+    s.layers[idx].script_paused = false
+    s.layers[idx].waiting = false
+    s.layers[idx].fading_out = false
+    s.layers[idx].fade_gain = 0.0
+    s.layers[idx].reported_playing = false
+    out_events.push(.StopLayer { layer_idx: idx })
+}
+
+/// SceneScript `layer.pause()`.
+pub fn SoundScheduler.pause_layer(
+    mut s: SoundScheduler,
+    name: str,
+    mut out_events: Vec<SoundSchedulerEvent>,
+) {
+    let .Some(idx) = s.find_layer(name) else { return }
+    if s.layers[idx].running {
+        s.layers[idx].script_paused = true
+        out_events.push(.PauseLayer { layer_idx: idx })
+    }
+    s.layers[idx].reported_playing = false
+}
+
+/// Updates per-layer volume (`0.0..=1.0`).
+pub fn SoundScheduler.set_layer_volume(mut s: SoundScheduler, name: str, volume: f32) {
+    let .Some(idx) = s.find_layer(name) else { return }
+    s.layers[idx].base_volume = core.clamp_f32(volume, 0.0, 1.0)
+}
+
+/// Updates per-layer mute flag.
+pub fn SoundScheduler.set_layer_muted(mut s: SoundScheduler, name: str, muted: bool) {
+    let .Some(idx) = s.find_layer(name) else { return }
+    s.layers[idx].muted = muted
+}
+
+/// Updates global master volume (`0.0..=1.0`).
+pub fn SoundScheduler.set_master_volume(mut s: SoundScheduler, volume: f32) {
+    s.master_volume = core.clamp_f32(volume, 0.0, 1.0)
+}
+
+/// Updates global mute flag.
+pub fn SoundScheduler.set_muted(mut s: SoundScheduler, muted: bool) {
+    s.muted = muted
+}
+
+/// Globally pauses or resumes all running layers (preserving individual script pauses).
+pub fn SoundScheduler.set_paused(
+    mut s: SoundScheduler,
+    paused: bool,
+    mut out_events: Vec<SoundSchedulerEvent>,
+) {
+    if s.paused == paused { return }
+    s.paused = paused
+    let n = s.layers.len()
+    for i in 0u64..n {
+        if s.layers[i].active_voices > 0u64 {
+            if paused {
+                out_events.push(.PauseLayer { layer_idx: i })
+            } else if !s.layers[i].script_paused {
+                out_events.push(.ResumeLayer { layer_idx: i })
+            }
+        }
+    }
+}
+
+/// Notifies the scheduler that one voice on `layer_idx` has finished playing.
+pub fn SoundScheduler.notify_track_ended(mut s: SoundScheduler, layer_idx: u64) {
+    if layer_idx >= s.layers.len() { return }
+    if s.layers[layer_idx].active_voices > 0u64 {
+        s.layers[layer_idx].active_voices -= 1u64
+    }
+}
+
+/// Returns whether layer `idx` reports `isPlaying() == true`.
+pub fn SoundScheduler.is_layer_playing(s: SoundScheduler, idx: u64) -> bool {
+    if idx >= s.layers.len() { return false }
+    s.layers[idx].is_playing()
+}
+
+/// Computes the effective linear output gain `[0.0, 1.0]` for layer `idx`.
+pub fn SoundScheduler.effective_gain(s: SoundScheduler, idx: u64) -> f32 {
+    if idx >= s.layers.len() || s.paused || s.muted {
+        return 0.0
+    }
+    let l = s.layers[idx]
+    if l.muted || !l.running || l.script_paused || l.active_voices == 0u64 {
+        return 0.0
+    }
+    core.clamp_f32(l.base_volume * l.fade_gain * s.master_volume, 0.0, 1.0)
+}
+
+/// Advances random-interval waits and fade-in / fade-out envelopes by `dt_sec`.
+/// Paused time does not count against random-interval delays.
+pub fn SoundScheduler.tick(
+    mut s: SoundScheduler,
+    dt_sec: f32,
+    mut out_events: Vec<SoundSchedulerEvent>,
+) {
+    if s.paused || dt_sec <= 0.0 { return }
+    let n = s.layers.len()
+    for i in 0u64..n {
+        if !s.layers[i].running || s.layers[i].script_paused {
+            continue
+        }
+        // Fade envelope update.
+        if s.layers[i].fading_out {
+            let step = if s.layers[i].fade_out_sec > 1e-5 { dt_sec / s.layers[i].fade_out_sec } else { 1.0 }
+            let next_g = s.layers[i].fade_gain - step
+            if next_g <= 0.0 {
+                s.layers[i].fade_gain = 0.0
+                s.layers[i].fading_out = false
+                s.layers[i].active_voices = 0u64
+                s.layers[i].running = false
+                s.layers[i].waiting = false
+                s.layers[i].reported_playing = false
+                out_events.push(.StopLayer { layer_idx: i })
+                continue
+            } else {
+                s.layers[i].fade_gain = next_g
+            }
+        } else if s.layers[i].fade_gain < 1.0 {
+            let step = if s.layers[i].fade_in_sec > 1e-5 { dt_sec / s.layers[i].fade_in_sec } else { 1.0 }
+            let next_g = s.layers[i].fade_gain + step
+            s.layers[i].fade_gain = if next_g >= 1.0 { 1.0 } else { next_g }
+        }
+
+        // Track cycle scheduling (for Random and multi-track Loop layers).
+        if layer_uses_cycle(s.layers[i].mode, s.layers[i].track_count) && s.layers[i].active_voices == 0u64 {
+            if !s.layers[i].waiting {
+                let d = pick_next_delay(mut s.layers[i])
+                s.layers[i].wait_remaining = d
+                s.layers[i].waiting = true
+            }
+            s.layers[i].wait_remaining = s.layers[i].wait_remaining - dt_sec
+            if s.layers[i].wait_remaining <= 0.0 {
+                s.layers[i].waiting = false
+                s.layers[i].wait_remaining = 0.0
+                let track = pick_random_track(mut s.layers[i])
+                s.layers[i].current_track = track
+                s.layers[i].active_voices = 1u64
+                out_events.push(.StartTrack { layer_idx: i, track_idx: track, repeat: false })
+            }
+        }
+
+        // Report autonomous playing state changes (e.g. Single track finished).
+        let now_playing = s.layers[i].is_playing()
+        if now_playing != s.layers[i].reported_playing {
+            s.layers[i].reported_playing = now_playing
+            if !now_playing {
+                out_events.push(.TrackFinished { layer_idx: i })
+            }
+        }
+    }
+}

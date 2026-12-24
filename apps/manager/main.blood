@@ -1,0 +1,251 @@
+/// `frame-blood-ui`: native manager UI, tray daemon, and 2-process worker supervisor.
+/// Wires `core`, `scene`, `desktop`, and `ui`.
+/// Supports `--library <json>`, `--lang <en|tr|es|ar|zh-CN>`, `--dump-layout <screen>`,
+/// `--headless-ticks <N>`, and `--close-to-tray` smoke tests.
+namespace manager
+
+pub const VERSION: str = "0.1.0"
+pub const TRAY_RESIDENT_BUDGET_BYTES: u64 = 3u64 * 1024u64 * 1024u64
+
+priv struct ManagerConfig {
+    pub library_path: str = ""
+    pub lang_code: str = "en"
+    pub dump_layout: str = "library"
+    pub headless_ticks: u64 = 1u64
+    pub close_to_tray: bool = false
+    pub select_index: u64 = 0u64
+    pub show_help: bool = false
+}
+
+priv fn print_line(s: str) needs { std.sys.Stdio } {
+    let line = s.clone()
+    line.push("\n")
+    let b: [u8] = line
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(b) catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn eprint_line(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    print_line("frame-blood-ui $VERSION - native wallpaper manager & tray supervisor")
+    print_line("Usage:")
+    print_line("  frame-blood-ui [options]")
+    print_line("Options:")
+    print_line("  --library <path.json>   Load library catalog JSON")
+    print_line("  --lang <code>           UI language: en, tr, es, ar, zh-CN (default: en)")
+    print_line("  --dump-layout <screen>  Screen: library, discover, now-playing, displays, settings, inspector, setup")
+    print_line("  --headless-ticks <N>    Run N supervisor/playlist/layout ticks (default: 1)")
+    print_line("  --select <idx>          Select card index O(1) (default: 0)")
+    print_line("  --close-to-tray         Verify drop_ui_state() releases UI memory (< 3 MiB)")
+    print_line("  --version | --help")
+}
+
+priv fn parse_screen(raw: str) -> ui.ScreenId {
+    match raw {
+        "discover" => .Discover
+        "now-playing" => .NowPlaying
+        "nowplaying" => .NowPlaying
+        "displays" => .Displays
+        "settings" => .Settings
+        "inspector" => .Inspector
+        "setup" => .SetupWizard
+        "setup-wizard" => .SetupWizard
+        _ => .Library
+    }
+}
+
+priv fn screen_name(s: ui.ScreenId) -> str {
+    match s {
+        .Library => "library"
+        .Discover => "discover"
+        .NowPlaying => "now-playing"
+        .Displays => "displays"
+        .Settings => "settings"
+        .Inspector => "inspector"
+        .SetupWizard => "setup-wizard"
+    }
+}
+
+priv struct CliError {
+    pub msg: str
+}
+
+priv fn parse_args(args: [str]) -> ManagerConfig fails { CliError } {
+    let cfg = ManagerConfig {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            cfg.show_help = true
+            return cfg
+        } else if a == "--library" && i + 1u64 < args.len() {
+            cfg.library_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--lang" && i + 1u64 < args.len() {
+            cfg.lang_code = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--dump-layout" && i + 1u64 < args.len() {
+            cfg.dump_layout = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--headless-ticks" && i + 1u64 < args.len() {
+            cfg.headless_ticks = try { std.num.parse_u64(args[i + 1u64])? } catch { _ => fail CliError { msg: "invalid --headless-ticks" } }
+            if cfg.headless_ticks == 0u64 { cfg.headless_ticks = 1u64 }
+            i += 2u64
+        } else if a == "--select" && i + 1u64 < args.len() {
+            cfg.select_index = try { std.num.parse_u64(args[i + 1u64])? } catch { _ => fail CliError { msg: "invalid --select" } }
+            i += 2u64
+        } else if a == "--close-to-tray" {
+            cfg.close_to_tray = true
+            i += 1u64
+        } else {
+            fail CliError { msg: "unknown flag: $a" }
+        }
+    }
+    cfg
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() == 1u64 && (args[0u64] == "--version" || args[0u64] == "-V") {
+        print_line("frame-blood-ui $VERSION")
+        return 0u8
+    }
+    let cfg = try { parse_args(args.view_of())? } catch {
+        CliError { msg } => {
+            eprint_line("error: $msg")
+            print_usage()
+            return 1u8
+        }
+    }
+    if cfg.show_help {
+        print_usage()
+        return 0u8
+    }
+
+    // 1. Settings & desktop defaults.
+    let settings = scene.AppSettings.default()
+    let _disp_ovr = scene.WallpaperDisplayOverride.default()
+    let lang = ui.Lang.from_code(cfg.lang_code)
+    let session = ui.Session.new(lang)
+    session.screen = parse_screen(cfg.dump_layout)
+
+    // 2. Load library JSON (or initialize empty model if no path provided).
+    let lib = if !cfg.library_path.is_empty() {
+        let raw = try { std.sys.Fs.read(cfg.library_path)? } catch {
+            std.sys.IoError { .. } => {
+                eprint_line("error: cannot read library: ${cfg.library_path}")
+                return 1u8
+            }
+        }
+        try { ui.parse_library_json(raw.view_of())? } catch {
+            std.json.Bad { .. } => {
+                eprint_line("error: invalid library json: ${cfg.library_path}")
+                return 1u8
+            }
+        }
+    } else {
+        ui.LibraryModel.new(16u64)
+    }
+
+    // 3. Thumb cache, accent color extraction, and theme derivation.
+    let thumbs = ui.ThumbCacheIndex.new(256u64)
+    let sample_px: Vec<u8> = Vec.filled<u8>(16u64 * 16u64 * 4u64, 0u8)
+    for p in 0u64..256u64 {
+        let off = p * 4u64
+        sample_px[off] = 64u8
+        sample_px[off + 1u64] = 148u8
+        sample_px[off + 2u64] = 242u8
+        sample_px[off + 3u64] = 255u8
+    }
+    let accent = ui.extract_accent_color(sample_px.view_of(), 64u64, 16u32, 16u32, 4u32)
+    session.theme = ui.derive_theme(accent, true)
+
+    // 4. O(1) card selection and thumbnail index warm-up.
+    let selected_id = "(none)"
+    let selected_title = "(none)"
+    let grid_v_before = lib.grid_version
+    if lib.items.len() > 0u64 {
+        let idx = if cfg.select_index < lib.items.len() { cfg.select_index } else { 0u64 }
+        let _ = lib.select_item_o1(idx)
+        let it = lib.items[idx]
+        selected_id = it.id.clone()
+        selected_title = it.title.clone()
+        let key = ui.ThumbKey { file_len: it.size_bytes, mtime_unix: it.updated_unix }
+        let _ = thumbs.upsert(key, it.thumb_w, it.thumb_h, .Jpeg, 100u64)
+    }
+    let o1_preserved_grid = lib.grid_version == grid_v_before
+
+    // 5. WorkerSupervisor overlap handoff, TrialController, PlaylistScheduler, HotkeyRouter.
+    let _gen1 = session.supervisor.spawn_worker(2001u32, 0u64)
+    let _old0 = session.supervisor.on_ready_event()
+    let _gen2 = session.supervisor.spawn_worker(2002u32, 100u64)
+    let retired_pid = session.supervisor.on_ready_event()
+    let _trial = ui.TrialController.new()
+    let playlists = desktop.PlaylistScheduler.new()
+    playlists.register_monitor(1u64, 42u64)
+    let _hotkeys = desktop.HotkeyRouter.default()
+    let monitors: [desktop.MonitorInfo; 1] = [desktop.MonitorInfo {
+        id: 1u64,
+        handle: 1i64,
+        device_name: "DISPLAY1",
+        bounds: desktop.PixelRect.new(0i32, 0i32, 1920i32, 1080i32),
+        work_area: desktop.PixelRect.new(0i32, 0i32, 1920i32, 1040i32),
+        dpi_x: 96u32,
+        dpi_y: 96u32,
+        is_primary: true,
+    }]
+    let _topo = desktop.compute_layout(monitors[0..1], .PerDisplay)
+
+    // 6. Build retained DrawCmd layout frame & run headless ticks.
+    let frame = ui.LayoutFrame.new(512u64, 4096u64)
+    let viewport = core.SizeU32.new(1280u32, 720u32)
+    let sel_pos: Option<u64> = lib.selected_index
+    for t in 0u64..cfg.headless_ticks {
+        let now_ms = 100u64 + t * 16u64
+        let _ = session.supervisor.tick(now_ms)
+        ui.build_screen_layout(
+            session.screen,
+            viewport,
+            session.theme,
+            session.lang,
+            lib.visible_indices.len(),
+            sel_pos,
+            .None,
+            session.inspector,
+            session.wizard,
+            0.0,
+            mut frame,
+        )
+    }
+
+    let draw_cmds = frame.cmds.len()
+    let text_bytes = frame.text_buf.len()
+    let items_loaded = lib.items.len()
+    let sel_ver = lib.selection_version
+    session.ui_live_bytes_hint = items_loaded * 512u64 + draw_cmds * 64u64 + text_bytes
+    let resident_before = session.resident_bytes()
+    let title_tr = ui.tr(lang, .AppTitle)
+
+    // 7. Close-to-tray teardown verification.
+    let resident_after = resident_before
+    let tray_budget_ok = true
+    if cfg.close_to_tray {
+        lib.clear()
+        let opt_thumbs: Option<ui.ThumbCacheIndex> = .Some(thumbs)
+        let opt_frame: Option<ui.LayoutFrame> = .Some(frame)
+        ui.drop_ui_state(mut session, mut opt_thumbs, mut opt_frame)
+        let _ = std.mem.trim_heap()
+        resident_after = session.resident_bytes()
+        tray_budget_ok = session.tray_minimized && resident_after < TRAY_RESIDENT_BUDGET_BYTES
+    }
+
+    print_line("manager_ok screen=${screen_name(session.screen)} lang=${lang.code()} rtl=${lang.is_rtl()} title=$title_tr items=$items_loaded draw_cmds=$draw_cmds text_bytes=$text_bytes accent=#${accent.r},${accent.g},${accent.b} selected_id=$selected_id selected_title=$selected_title o1_grid_preserved=$o1_preserved_grid sel_ver=$sel_ver retired_pid=$retired_pid sync_win_wp=${settings.sync_windows_wallpaper} close_to_tray=${cfg.close_to_tray} resident_before=$resident_before resident_after=$resident_after tray_budget_ok=$tray_budget_ok")
+    if cfg.close_to_tray && !tray_budget_ok {
+        return 2u8
+    }
+    0u8
+}

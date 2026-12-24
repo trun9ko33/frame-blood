@@ -1,0 +1,556 @@
+/// Pure-Blood SIMD 21-bone+ puppet skeletal warp, LBS vertex skinning, and `MDLA` channelmap evaluator.
+///
+/// Mirrors `crates/render/src/puppet.rs` & `RE_SPEC.md`:
+/// - `M_skin[i] = W_pose[i] * inverse(W_bind[i])`, packed as std140 `mat4x3` (64 B/bone).
+/// - Uses `default_local_poses` when present so sprite-atlas puppets assemble cleanly.
+/// - Early-skips `puppettexturechannels` blend evaluation when all layer weights `<= 1e-4`.
+/// - Zero heap allocations in `evaluate_pose`, `pack_skin_std140`, `evaluate_blend_weights`, and
+///   `skin_vertices_simd`.
+namespace render
+
+pub const BLEND_SKIP_EPS: f32 = 1e-4
+
+/// Decomposed local bone transform (`T * Rz * Ry * Rx * S`).
+@repr(C)
+@derive(Copy)
+pub struct BoneTrs {
+    pub pos: core.Vec3 = core.Vec3.ZERO
+    pub rot_rad: core.Vec3 = core.Vec3.ZERO
+    pub scale: core.Vec3 = core.Vec3.ONE
+}
+
+pub fn BoneTrs.identity() -> BoneTrs {
+    BoneTrs { pos: core.Vec3.ZERO, rot_rad: core.Vec3.ZERO, scale: core.Vec3.ONE }
+}
+
+@inline
+pub fn compose_bone_trs(trs: BoneTrs) -> core.Mat4 {
+    core.mat4_from_trs(trs.pos, trs.rot_rad, trs.scale)
+}
+
+/// Decomposes a column-major TRS matrix into `(pos, rot_xyz_rad, scale)`.
+pub fn decompose_mat4_trs(m: core.Mat4) -> BoneTrs {
+    let pos = core.Vec3.new(m.c3.x, m.c3.y, m.c3.z)
+    let sx = core.sqrt_f32(m.c0.x * m.c0.x + m.c0.y * m.c0.y + m.c0.z * m.c0.z)
+    let sy = core.sqrt_f32(m.c1.x * m.c1.x + m.c1.y * m.c1.y + m.c1.z * m.c1.z)
+    let sz = core.sqrt_f32(m.c2.x * m.c2.x + m.c2.y * m.c2.y + m.c2.z * m.c2.z)
+    let isx = if sx > core.EPSILON { 1.0 / sx } else { 0.0 }
+    let isy = if sy > core.EPSILON { 1.0 / sy } else { 0.0 }
+    let isz = if sz > core.EPSILON { 1.0 / sz } else { 0.0 }
+
+    let r00 = m.c0.x * isx
+    let r10 = m.c0.y * isx
+    let r20 = m.c0.z * isx
+    let r11 = m.c1.y * isy
+    let r21 = m.c1.z * isy
+    let r22 = m.c2.z * isz
+    let r12 = m.c2.y * isz
+
+    // Inverse of Rz * Ry * Rx
+    let sy_clamped = core.clamp_f32(-r20, -1.0, 1.0)
+    let ry = core.asin_f32(sy_clamped)
+    let cy = core.cos_f32(ry)
+    let rx = if core.abs_f32(cy) > 1e-4 { core.atan2_f32(r21, r22) } else { core.atan2_f32(-r12, r11) }
+    let rz = if core.abs_f32(cy) > 1e-4 { core.atan2_f32(r10, r00) } else { 0.0 }
+
+    BoneTrs { pos, rot_rad: core.Vec3.new(rx, ry, rz), scale: core.Vec3.new(sx, sy, sz) }
+}
+
+/// Animation playback wrapping mode (`MDLA`).
+@derive(Eq, Copy)
+pub enum AnimMode {
+    Loop
+    Mirror
+    Single
+}
+
+/// Bone definition in an `.mdl` `MDLS0002` skeleton.
+pub struct BoneDef {
+    pub parent: i32 = -1i32
+    pub bind_local: core.Mat4 = core.Mat4.IDENTITY
+    pub default_local: core.Mat4 = core.Mat4.IDENTITY
+    pub has_default_pose: bool = false
+}
+
+/// `MDAT0001` attachment attached to a skeleton bone.
+pub struct AttachmentDef {
+    pub bone_index: u32 = 0u32
+    pub local_matrix: core.Mat4 = core.Mat4.IDENTITY
+}
+
+/// Flat bone animation track (`frame_count` TRS keyframes).
+pub struct BoneTrack {
+    pub frames: Vec<BoneTrs>
+}
+
+/// Flat scalar track (`MDLA` `extra_tracks` channelmap weights or `MDLA0006` bone alphas).
+pub struct ScalarTrack {
+    pub values: Vec<f32>
+}
+
+/// Parsed animation clip matching `MDLA`.
+pub struct AnimClip {
+    pub id: u32 = 0u32
+    pub mode: AnimMode = .Loop
+    pub fps: f32 = 30.0
+    pub frame_count: u32 = 0u32
+    pub bone_tracks: Vec<BoneTrack>
+    pub extra_tracks: Vec<ScalarTrack>
+    pub bone_alpha_tracks: Vec<ScalarTrack>
+}
+
+/// Active animation layer entry from `scene.json` `animationlayers[]`.
+@derive(Copy)
+pub struct AnimLayer {
+    pub clip_index: u64 = 0u64
+    pub additive: bool = false
+    pub rate: f32 = 1.0
+    pub blend_weight: f32 = 1.0
+}
+
+/// Input skinned vertex (`position`, `normal`, `uv`, 4 bone indices & weights).
+@repr(C)
+@derive(Copy)
+pub struct SkinnedVertexIn {
+    pub pos: core.Vec3 = core.Vec3.ZERO
+    pub normal: core.Vec3 = core.Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    pub uv: core.Vec2 = core.Vec2.ZERO
+    pub i0: u32 = 0u32
+    pub i1: u32 = 0u32
+    pub i2: u32 = 0u32
+    pub i3: u32 = 0u32
+    pub w0: f32 = 1.0
+    pub w1: f32 = 0.0
+    pub w2: f32 = 0.0
+    pub w3: f32 = 0.0
+}
+
+/// Output deformed vertex produced by `skin_vertices_simd`.
+@repr(C)
+@derive(Copy)
+pub struct SkinnedVertexOut {
+    pub pos: core.Vec3 = core.Vec3.ZERO
+    pub normal: core.Vec3 = core.Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    pub uv: core.Vec2 = core.Vec2.ZERO
+}
+
+/// Evaluates frame wrap matching `puppet.rs` `wrap_frame`.
+@inline
+pub fn wrap_anim_frame(raw: f32, length: f32, mode: AnimMode) -> f32 {
+    if length <= 0.0 { return 0.0 }
+    match mode {
+        .Loop => core.rem_euclid_f32(raw, length)
+        .Mirror => {
+            let period = length * 2.0
+            let m = core.rem_euclid_f32(raw, period)
+            if m <= length { m } else { period - m }
+        }
+        .Single => core.clamp_f32(raw, 0.0, length)
+    }
+}
+
+priv fn sample_bone_track(track: BoneTrack, frame: f32) -> Option<BoneTrs> {
+    let len = track.frames.len()
+    if len == 0u64 { return .None }
+    if len == 1u64 { return .Some(track.frames[0u64]) }
+    let f = if frame < 0.0 { 0.0 } else { frame }
+    let i0 = f.to_u64()
+    let max_i = len - 1u64
+    let idx0 = if i0 < max_i { i0 } else { max_i }
+    let idx1 = if idx0 + 1u64 < len { idx0 + 1u64 } else { max_i }
+    let frac = clamp01(f - core.floor_f32(f))
+    let a = track.frames[idx0]
+    let b = track.frames[idx1]
+    .Some(BoneTrs {
+        pos: a.pos.lerp(b.pos, frac),
+        rot_rad: a.rot_rad.lerp(b.rot_rad, frac),
+        scale: a.scale.lerp(b.scale, frac),
+    })
+}
+
+priv fn sample_scalar_track(track: ScalarTrack, frame: f32) -> Option<f32> {
+    let len = track.values.len()
+    if len == 0u64 { return .None }
+    if len == 1u64 { return .Some(track.values[0u64]) }
+    let f = if frame < 0.0 { 0.0 } else { frame }
+    let i0 = f.to_u64()
+    let max_i = len - 1u64
+    let idx0 = if i0 < max_i { i0 } else { max_i }
+    let idx1 = if idx0 + 1u64 < len { idx0 + 1u64 } else { max_i }
+    let frac = clamp01(f - core.floor_f32(f))
+    .Some(core.lerp_f32(track.values[idx0], track.values[idx1], frac))
+}
+
+priv fn compute_world_pose(
+    parents: [i32],
+    locals: [core.Mat4],
+    mut world_out: [core.Mat4],
+    mut visit: [u8],
+) {
+    let n = parents.len()
+    for i in 0u64..n {
+        visit[i] = 0u8
+    }
+    // Iterative topological passes handle arbitrary parent ordering with zero recursion/alloc.
+    let pass: u64 = 0u64
+    while pass < n {
+        let resolved_any = false
+        for i in 0u64..n {
+            if visit[i] != 0u8 { continue }
+            let par = parents[i]
+            if par < 0i32 || par.to_u64() >= n {
+                world_out[i] = locals[i]
+                visit[i] = 2u8
+                resolved_any = true
+            } else {
+                let p_idx = par.to_u64()
+                if p_idx == i {
+                    world_out[i] = locals[i]
+                    visit[i] = 2u8
+                    resolved_any = true
+                } else if visit[p_idx] == 2u8 {
+                    world_out[i] = core.mul_mat4_mat4(world_out[p_idx], locals[i])
+                    visit[i] = 2u8
+                    resolved_any = true
+                }
+            }
+        }
+        if !resolved_any { break }
+        pass += 1u64
+    }
+    // Fallback for any malformed cyclic parent link.
+    for i in 0u64..n {
+        if visit[i] == 0u8 {
+            world_out[i] = locals[i]
+        }
+    }
+}
+
+/// Pre-allocated runtime evaluator for a skinned `.mdl` puppet rig.
+pub struct PuppetRig {
+    pub parents: Vec<i32>
+    pub inv_bind_world: Vec<core.Mat4>
+    pub default_local_trs: Vec<BoneTrs>
+    pub attachments: Vec<AttachmentDef>
+    pub clips: Vec<AnimClip>
+    pub layers: Vec<AnimLayer>
+    pub max_blend_channels: u64 = 0u64
+
+    // Reusable scratch arrays (zero heap allocations during per-frame evaluation).
+    pub cur_trs: Vec<BoneTrs>
+    pub local_mats: Vec<core.Mat4>
+    pub world_pose: Vec<core.Mat4>
+    pub skin_mats: Vec<core.Mat4>
+    pub visit_state: Vec<u8>
+}
+
+pub fn PuppetRig.new(
+    bones: [BoneDef],
+    move attachments: Vec<AttachmentDef>,
+    move clips: Vec<AnimClip>,
+    move layers: Vec<AnimLayer>,
+) -> PuppetRig {
+    let n = bones.len()
+    let parents: Vec<i32> = Vec.with_capacity<i32>(n)
+    let bind_locals: Vec<core.Mat4> = Vec.with_capacity<core.Mat4>(n)
+    let default_trs: Vec<BoneTrs> = Vec.with_capacity<BoneTrs>(n)
+    for i in 0u64..n {
+        parents.push(bones[i].parent)
+        bind_locals.push(bones[i].bind_local)
+        let base_m = if bones[i].has_default_pose { bones[i].default_local } else { bones[i].bind_local }
+        default_trs.push(decompose_mat4_trs(base_m))
+    }
+
+    let bind_world: Vec<core.Mat4> = Vec.filled<core.Mat4>(n, core.Mat4.IDENTITY)
+    let visit: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    compute_world_pose(
+        parents.view_of(),
+        bind_locals.view_of(),
+        mut bind_world.items.slice_mut(0u64, n),
+        mut visit.items.slice_mut(0u64, n),
+    )
+
+    let inv_bind: Vec<core.Mat4> = Vec.with_capacity<core.Mat4>(n)
+    for i in 0u64..n {
+        let inv = core.Mat4.inverse(bind_world[i]) ?? core.Mat4.IDENTITY
+        inv_bind.push(inv)
+    }
+
+    let max_ch: u64 = 0u64
+    for c in 0u64..clips.len() {
+        let cl = clips[c].extra_tracks.len()
+        if cl > max_ch { max_ch = cl }
+    }
+
+    PuppetRig {
+        parents,
+        inv_bind_world: inv_bind,
+        default_local_trs: default_trs,
+        attachments,
+        clips,
+        layers,
+        max_blend_channels: max_ch,
+        cur_trs: Vec.filled<BoneTrs>(n, BoneTrs.identity()),
+        local_mats: Vec.filled<core.Mat4>(n, core.Mat4.IDENTITY),
+        world_pose: Vec.filled<core.Mat4>(n, core.Mat4.IDENTITY),
+        skin_mats: Vec.filled<core.Mat4>(n, core.Mat4.IDENTITY),
+        visit_state: Vec.filled<u8>(n, 0u8),
+    }
+}
+
+@inline
+pub fn PuppetRig.bone_count(rig: PuppetRig) -> u64 {
+    rig.parents.len()
+}
+
+/// Evaluates local -> world -> skin matrices at `time_sec` with zero heap allocations.
+pub fn PuppetRig.evaluate_pose(mut rig: PuppetRig, time_sec: f32, blend_overrides: [f32]) {
+    let n = rig.parents.len()
+    if n == 0u64 { return }
+
+    let cur = rig.cur_trs.items.slice_mut(0u64, n)
+    for i in 0u64..n {
+        cur[i] = rig.default_local_trs[i]
+    }
+
+    let layer_count = rig.layers.len()
+    for li in 0u64..layer_count {
+        let layer = rig.layers[li]
+        if layer.clip_index >= rig.clips.len() { continue }
+        let w = if li < blend_overrides.len() && blend_overrides[li] >= 0.0 {
+            clamp01(blend_overrides[li])
+        } else {
+            clamp01(layer.blend_weight)
+        }
+        if w <= BLEND_SKIP_EPS { continue }
+        let clip = rig.clips.get_view(layer.clip_index)
+        let .Some(cl) = clip else { continue }
+        let length = if cl.frame_count > 1u32 { (cl.frame_count - 1u32).to_f32() } else { 0.0 }
+        let frame = wrap_anim_frame(time_sec * layer.rate * cl.fps, length, cl.mode)
+        let bt_len = cl.bone_tracks.len()
+        let lim = if bt_len < n { bt_len } else { n }
+        for bi in 0u64..lim {
+            let .Some(tr_v) = cl.bone_tracks.get_view(bi) else { continue }
+            let .Some(kf) = sample_bone_track(tr_v, frame) else { continue }
+            let base = rig.default_local_trs[bi]
+            let prev = cur[bi]
+            if layer.additive {
+                cur[bi] = BoneTrs {
+                    pos: prev.pos.add(kf.pos.sub(base.pos).mul_scalar(w)),
+                    rot_rad: prev.rot_rad.add(kf.rot_rad.sub(base.rot_rad).mul_scalar(w)),
+                    scale: prev.scale.add(kf.scale.sub(base.scale).mul_scalar(w)),
+                }
+            } else {
+                cur[bi] = BoneTrs {
+                    pos: prev.pos.lerp(kf.pos, w),
+                    rot_rad: prev.rot_rad.lerp(kf.rot_rad, w),
+                    scale: prev.scale.lerp(kf.scale, w),
+                }
+            }
+        }
+    }
+
+    let lm = rig.local_mats.items.slice_mut(0u64, n)
+    for i in 0u64..n {
+        lm[i] = compose_bone_trs(cur[i])
+    }
+
+    let wp = rig.world_pose.items.slice_mut(0u64, n)
+    let vs = rig.visit_state.items.slice_mut(0u64, n)
+    compute_world_pose(rig.parents.view_of(), lm, mut wp, mut vs)
+
+    let sm = rig.skin_mats.items.slice_mut(0u64, n)
+    for i in 0u64..n {
+        sm[i] = core.mul_mat4_mat4(wp[i], rig.inv_bind_world[i])
+    }
+}
+
+/// Evaluates an `MDAT0001` attachment's pose matrix after `evaluate_pose`.
+pub fn PuppetRig.evaluate_attachment(rig: PuppetRig, attachment_idx: u64) -> core.Mat4 {
+    let .Some(att) = rig.attachments.get_view(attachment_idx) else { return core.Mat4.IDENTITY }
+    let bi = att.bone_index.to_u64()
+    if bi >= rig.world_pose.len() { return att.local_matrix }
+    core.mul_mat4_mat4(rig.world_pose[bi], att.local_matrix)
+}
+
+/// Evaluates `MDLA` `extra_tracks` into `out_weights` (`g_BlendMap[BLENDROWCOUNT]`, zero alloc).
+/// Returns `false` and skips channel sampling immediately when all active weights `<= 1e-4`.
+pub fn PuppetRig.evaluate_blend_weights(
+    rig: PuppetRig,
+    time_sec: f32,
+    blend_overrides: [f32],
+    mut out_weights: [f32],
+) -> bool {
+    let out_len = out_weights.len()
+    for i in 0u64..out_len {
+        out_weights[i] = 0.0
+    }
+    if rig.max_blend_channels == 0u64 || out_len == 0u64 {
+        return false
+    }
+
+    let any_active = false
+    let layer_count = rig.layers.len()
+    for li in 0u64..layer_count {
+        let layer = rig.layers[li]
+        if layer.clip_index >= rig.clips.len() { continue }
+        let w = if li < blend_overrides.len() && blend_overrides[li] >= 0.0 {
+            clamp01(blend_overrides[li])
+        } else {
+            clamp01(layer.blend_weight)
+        }
+        // Early-skip matching #4 / RE_SPEC.md when layer weight <= 1e-4.
+        if w <= BLEND_SKIP_EPS { continue }
+        let .Some(cl) = rig.clips.get_view(layer.clip_index) else { continue }
+        if cl.extra_tracks.is_empty() { continue }
+        let length = if cl.frame_count > 1u32 { (cl.frame_count - 1u32).to_f32() } else { 0.0 }
+        let frame = wrap_anim_frame(time_sec * layer.rate * cl.fps, length, cl.mode)
+        let ch_lim = if cl.extra_tracks.len() < out_len { cl.extra_tracks.len() } else { out_len }
+        for ch in 0u64..ch_lim {
+            let .Some(tv) = cl.extra_tracks.get_view(ch) else { continue }
+            let .Some(sample) = sample_scalar_track(tv, frame) else { continue }
+            let v = if layer.additive {
+                out_weights[ch] + sample * w
+            } else {
+                out_weights[ch] + (sample - out_weights[ch]) * w
+            }
+            out_weights[ch] = v
+            if core.abs_f32(v) > BLEND_SKIP_EPS {
+                any_active = true
+            }
+        }
+    }
+    any_active
+}
+
+/// Evaluates `MDLA0006` per-bone alpha tracks into `out_alphas` (defaulting to `1.0`, zero alloc).
+pub fn PuppetRig.evaluate_bone_alphas(
+    rig: PuppetRig,
+    time_sec: f32,
+    blend_overrides: [f32],
+    mut out_alphas: [f32],
+) {
+    let n = out_alphas.len()
+    for i in 0u64..n {
+        out_alphas[i] = 1.0
+    }
+    for li in 0u64..rig.layers.len() {
+        let layer = rig.layers[li]
+        if layer.clip_index >= rig.clips.len() { continue }
+        let w = if li < blend_overrides.len() && blend_overrides[li] >= 0.0 {
+            clamp01(blend_overrides[li])
+        } else {
+            clamp01(layer.blend_weight)
+        }
+        if w <= BLEND_SKIP_EPS { continue }
+        let .Some(cl) = rig.clips.get_view(layer.clip_index) else { continue }
+        if cl.bone_alpha_tracks.is_empty() { continue }
+        let length = if cl.frame_count > 1u32 { (cl.frame_count - 1u32).to_f32() } else { 0.0 }
+        let frame = wrap_anim_frame(time_sec * layer.rate * cl.fps, length, cl.mode)
+        let lim = if cl.bone_alpha_tracks.len() < n { cl.bone_alpha_tracks.len() } else { n }
+        for bi in 0u64..lim {
+            let .Some(tv) = cl.bone_alpha_tracks.get_view(bi) else { continue }
+            let .Some(s) = sample_scalar_track(tv, frame) else { continue }
+            out_alphas[bi] = core.lerp_f32(out_alphas[bi], s, w)
+        }
+    }
+}
+
+priv fn write_f32_le(mut dst: [u8], off: u64, v: f32) {
+    let bits = std.f32.to_bits(v)
+    dst[off] = (bits & 0xFFu32).to_u8()
+    dst[off + 1u64] = ((bits >> 8) & 0xFFu32).to_u8()
+    dst[off + 2u64] = ((bits >> 16) & 0xFFu32).to_u8()
+    dst[off + 3u64] = ((bits >> 24) & 0xFFu32).to_u8()
+}
+
+/// Packs evaluated `skin_mats` into GLSL `std140` `mat4x3[BONECOUNT]` (64 bytes/bone, zero alloc).
+pub fn PuppetRig.pack_skin_std140(rig: PuppetRig, mut dst: [u8]) -> u64 fails { Error } {
+    let n = rig.skin_mats.len()
+    let needed = n * 64u64
+    if dst.len() < needed {
+        fail .BufferTooSmall { needed, available: dst.len() }
+    }
+    for i in 0u64..n {
+        let m = rig.skin_mats[i]
+        let b = i * 64u64
+        write_f32_le(mut dst, b + 0u64, m.c0.x)
+        write_f32_le(mut dst, b + 4u64, m.c0.y)
+        write_f32_le(mut dst, b + 8u64, m.c0.z)
+        write_f32_le(mut dst, b + 12u64, 0.0)
+        write_f32_le(mut dst, b + 16u64, m.c1.x)
+        write_f32_le(mut dst, b + 20u64, m.c1.y)
+        write_f32_le(mut dst, b + 24u64, m.c1.z)
+        write_f32_le(mut dst, b + 28u64, 0.0)
+        write_f32_le(mut dst, b + 32u64, m.c2.x)
+        write_f32_le(mut dst, b + 36u64, m.c2.y)
+        write_f32_le(mut dst, b + 40u64, m.c2.z)
+        write_f32_le(mut dst, b + 44u64, 0.0)
+        write_f32_le(mut dst, b + 48u64, m.c3.x)
+        write_f32_le(mut dst, b + 52u64, m.c3.y)
+        write_f32_le(mut dst, b + 56u64, m.c3.z)
+        write_f32_le(mut dst, b + 60u64, 0.0)
+    }
+    needed
+}
+
+/// Linear Blend Skinning (LBS) 4-bone SIMD `f32x4` vertex + normal skinning (zero heap alloc).
+pub fn PuppetRig.skin_vertices_simd(
+    rig: PuppetRig,
+    in_verts: [SkinnedVertexIn],
+    mut out_verts: [SkinnedVertexOut],
+) -> u64 {
+    let bone_n = rig.skin_mats.len()
+    let vn = in_verts.len()
+    let lim = if vn < out_verts.len() { vn } else { out_verts.len() }
+    if bone_n == 0u64 { return 0u64 }
+    let sm = rig.skin_mats.view_of()
+
+    for vi in 0u64..lim {
+        let v = in_verts[vi]
+        let pv = core.Vec4.new(v.pos.x, v.pos.y, v.pos.z, 1.0)
+        let nv = core.Vec4.new(v.normal.x, v.normal.y, v.normal.z, 0.0)
+
+        let acc_p = std.simd.f32x4.splat(0.0)
+        let acc_n = std.simd.f32x4.splat(0.0)
+
+        if v.w0 > 0.0 {
+            let b0 = if v.i0.to_u64() < bone_n { v.i0.to_u64() } else { 0u64 }
+            let m0 = sm[b0]
+            let sw0 = std.simd.f32x4.splat(v.w0)
+            acc_p = std.simd.f32x4.fma(core.mul_mat4_vec4(m0, pv).to_simd(), sw0, acc_p)
+            acc_n = std.simd.f32x4.fma(core.mul_mat4_vec4(m0, nv).to_simd(), sw0, acc_n)
+        }
+        if v.w1 > 0.0 {
+            let b1 = if v.i1.to_u64() < bone_n { v.i1.to_u64() } else { 0u64 }
+            let m1 = sm[b1]
+            let sw1 = std.simd.f32x4.splat(v.w1)
+            acc_p = std.simd.f32x4.fma(core.mul_mat4_vec4(m1, pv).to_simd(), sw1, acc_p)
+            acc_n = std.simd.f32x4.fma(core.mul_mat4_vec4(m1, nv).to_simd(), sw1, acc_n)
+        }
+        if v.w2 > 0.0 {
+            let b2 = if v.i2.to_u64() < bone_n { v.i2.to_u64() } else { 0u64 }
+            let m2 = sm[b2]
+            let sw2 = std.simd.f32x4.splat(v.w2)
+            acc_p = std.simd.f32x4.fma(core.mul_mat4_vec4(m2, pv).to_simd(), sw2, acc_p)
+            acc_n = std.simd.f32x4.fma(core.mul_mat4_vec4(m2, nv).to_simd(), sw2, acc_n)
+        }
+        if v.w3 > 0.0 {
+            let b3 = if v.i3.to_u64() < bone_n { v.i3.to_u64() } else { 0u64 }
+            let m3 = sm[b3]
+            let sw3 = std.simd.f32x4.splat(v.w3)
+            acc_p = std.simd.f32x4.fma(core.mul_mat4_vec4(m3, pv).to_simd(), sw3, acc_p)
+            acc_n = std.simd.f32x4.fma(core.mul_mat4_vec4(m3, nv).to_simd(), sw3, acc_n)
+        }
+
+        let op = core.Vec4.from_simd(acc_p)
+        let on = core.Vec4.from_simd(acc_n)
+        let n3 = core.Vec3.new(on.x, on.y, on.z).normalize()
+        out_verts[vi] = SkinnedVertexOut {
+            pos: core.Vec3.new(op.x, op.y, op.z),
+            normal: n3,
+            uv: v.uv,
+        }
+    }
+    lim
+}

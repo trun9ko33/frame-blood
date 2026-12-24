@@ -1,0 +1,36 @@
+# Blood compiler store & build artifacts
+.blood/
+target/
+build/
+dist/
+*.o
+*.obj
+*.ir
+*.ll
+*.exe
+*.dll
+*.so
+*.dylib
+*.a
+*.lib
+*.pdb
+
+# Temporary & benchmark scratch outputs
+*.tmp
+*.log
+__pycache__/
+*.pyc
+bench/results/*.raw
+bench/fixtures/data/*.png
+bench/blood-harness/blood-harness-*
+bench/blood-harness/pgo-profile/
+bench/blood-harness/pkg/
+bench/scripts/rss_probe
+*.profraw
+*.profdata
+
+# OS / editor metadata
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

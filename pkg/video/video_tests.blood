@@ -1,0 +1,204 @@
+/// Unit tests and zero-allocation `@budget(max_heap_allocs: 0)` checks for `video`.
+namespace video
+
+@budget(max_heap_allocs: 0)
+priv fn hot_pacer_and_watchdog(mut pacer: FramePacer, mut watch: StallWatch, now_ns: u64, pos_sec: f64) -> u32 {
+    let p = if pacer.should_present(now_ns) { 1u32 } else { 0u32 }
+    let r = if watch.needs_rebuild(now_ns, true, true, pos_sec) { 10u32 } else { 0u32 }
+    p + r
+}
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    core.abs_f32(a - b) <= eps
+}
+
+test "ultrawide scaling modes, quality tiers, and fallback ladder match RE_SPEC" {
+    let r_fill = VideoScaleMode.Fill.compute_dest_rect(1920u32, 1080u32, 3440u32, 1440u32)
+    assert(r_fill.x == 0i32 && r_fill.y == -248i32 && r_fill.w == 3440i32 && r_fill.h == 1935i32)
+
+    let r_fit = VideoScaleMode.Fit.compute_dest_rect(1920u32, 1080u32, 3440u32, 1440u32)
+    assert(r_fit.x == 440i32 && r_fit.y == 0i32 && r_fit.w == 2560i32 && r_fit.h == 1440i32)
+
+    let r_stretch = VideoScaleMode.Stretch.compute_dest_rect(1920u32, 1080u32, 3440u32, 1440u32)
+    assert(r_stretch.x == 0i32 && r_stretch.y == 0i32 && r_stretch.w == 3440i32 && r_stretch.h == 1440i32)
+
+    let r_center = VideoScaleMode.Center.compute_dest_rect(1920u32, 1080u32, 3440u32, 1440u32)
+    assert(r_center.x == 760i32 && r_center.y == 180i32 && r_center.w == 1920i32 && r_center.h == 1080i32)
+
+    assert(VideoScaleMode.Fill.mpv_properties().panscan == "1.0")
+    assert(VideoScaleMode.Fit.mpv_properties().panscan == "0.0")
+    assert(VideoScaleMode.Stretch.mpv_properties().keepaspect == "no")
+    assert(VideoScaleMode.Center.mpv_properties().video_unscaled == "yes")
+
+    // Fast = bilinear + dither-depth=no (#82), High = spline36/mitchell.
+    let fast_opts = VideoScalingQuality.Fast.mpv_options()
+    assert(fast_opts[0u64].key == "scale" && fast_opts[0u64].val == "bilinear")
+    assert(fast_opts[3u64].key == "dither-depth" && fast_opts[3u64].val == "no")
+
+    let high_opts = VideoScalingQuality.High.mpv_options()
+    assert(high_opts[0u64].val == "spline36" && high_opts[2u64].val == "mitchell")
+
+    // Backend fallback ladder and MKV/WebM/AVI fallback detection.
+    assert((VideoBackend.MediaFoundationD3d11.next_fallback() ?? .MpvSoftwareFallback) == .MpvGpuNextD3d11ZeroCopy)
+    assert(VideoBackend.MpvSoftwareFallback.next_fallback() is .None)
+    assert(should_fallback_to_mpv("clip.mkv"))
+    assert(should_fallback_to_mpv("loop.WEBM"))
+    assert(!should_fallback_to_mpv("scene.mp4"))
+
+    // Flip triggers d3d11va-copy only when requested (#93), and stop-screensaver=no always set.
+    let no_flip = VideoBackend.MpvGpuNextD3d11ZeroCopy.mpv_options(false)
+    assert(no_flip[2u64].val == "d3d11va")
+    let with_flip = VideoBackend.MpvGpuNextD3d11ZeroCopy.mpv_options(true)
+    assert(with_flip[2u64].val == "d3d11va-copy")
+    assert(with_flip[6u64].key == "stop-screensaver" && with_flip[6u64].val == "no")
+}
+
+test "FramePacer, ToneUniform, CloneShareTable, and StallWatch work with zero steady-state allocs" {
+    let pacer = FramePacer.new(.Fps30)
+    let watch = StallWatch.new()
+
+    // First frame presents immediately.
+    assert(hot_pacer_and_watchdog(mut pacer, mut watch, 1_000_000_000u64, 0.0) == 1u32)
+    // 10 ms later -> skipped under 30 FPS cap.
+    assert(hot_pacer_and_watchdog(mut pacer, mut watch, 1_010_000_000u64, 0.01) == 0u32)
+    // 34 ms later -> presents.
+    assert(hot_pacer_and_watchdog(mut pacer, mut watch, 1_034_000_000u64, 0.03) == 1u32)
+
+    pacer.set_paused(true)
+    assert(!pacer.should_present(5_000_000_000u64))
+    pacer.set_paused(false)
+    pacer.set_mode(.Uncapped)
+    assert(pacer.should_present(5_000_000_000u64))
+
+    // Tone & flip conversion.
+    let tone = core.ToneAdjust { brightness: 1.5, contrast: 0.5, saturation: 1.0, hue_deg: 90.0, gamma: 1.0 }
+    let u = VideoToneUniform.from_core(tone, .Both, .Fit, 1.5, 80.0, false, .Fast)
+    assert(u.needs_hwdec_copy_for_flip())
+    assert((mpv_flip_vf(true, true) ?? "") == "hflip,vflip")
+    assert((mpv_flip_vf(true, false) ?? "") == "hflip")
+    assert((mpv_flip_vf(false, true) ?? "") == "vflip")
+    assert(mpv_flip_vf(false, false) is .None)
+    let eq = u.to_mpv_eq()
+    assert(approx_eq(eq.brightness, 50.0, 1e-3))
+    assert(approx_eq(eq.contrast, -50.0, 1e-3))
+    assert(approx_eq(eq.hue, 50.0, 1e-3))
+
+    // Clone-mode single-decode 1% aspect ratio rule (#85).
+    assert(can_share_clone_decoder([core.SizeU32.new(2560u32, 1440u32), core.SizeU32.new(1920u32, 1080u32)], false))
+    assert(can_share_clone_decoder([core.SizeU32.new(2560u32, 1440u32), core.SizeU32.new(1366u32, 768u32)], false))
+    assert(!can_share_clone_decoder([core.SizeU32.new(1920u32, 1080u32), core.SizeU32.new(1920u32, 1200u32)], false))
+    assert(!can_share_clone_decoder([core.SizeU32.new(2560u32, 1440u32), core.SizeU32.new(1920u32, 1080u32)], true))
+    assert(can_share_clone_decoder([core.SizeU32.new(1920u32, 1080u32), core.SizeU32.new(1920u32, 1080u32)], true))
+
+    let tbl = CloneShareTable.new()
+    tbl.attach(1u64, 101u64, 1920u32, 1080u32)
+    tbl.attach(2u64, 102u64, 2560u32, 1440u32)
+    assert(tbl.active_count() == 2u64)
+    assert(tbl.composition_size.w == 2560u32 && tbl.composition_size.h == 1440u32)
+    assert(tbl.can_share_active(false))
+    assert(tbl.bind_swapchain(42u64))
+    tbl.mark_refused(42u64)
+    assert(!tbl.bind_swapchain(42u64))
+    assert(tbl.detach(2u64) == 1u64)
+
+    // StallWatch rebuilds after 3 s frozen time-pos, capped at MAX_STALL_REBUILDS = 3 (#91).
+    let sw = StallWatch.new()
+    for s in 0u64..10u64 {
+        assert(!sw.needs_rebuild(s * 1_000_000_000u64, true, true, s.to_f64()))
+    }
+    assert(!sw.needs_rebuild(20_000_000_000u64, true, false, 0.0))
+    assert(!sw.needs_rebuild(25_000_000_000u64, false, true, 1.0))
+    let rebuilds: u32 = 0u32
+    for s in 100u64..200u64 {
+        if sw.needs_rebuild(s * 1_000_000_000u64, true, true, 0.04) {
+            rebuilds += 1u32
+        }
+    }
+    assert(rebuilds == MAX_STALL_REBUILDS)
+
+    // StallTrace cadence: 1..=30 s, then 45 s and 60 s.
+    let tr = StallTrace.new()
+    assert(!tr.due(900_000_000u64))
+    assert(tr.due(1_000_000_000u64))
+    assert(!tr.due(1_500_000_000u64))
+    let count: u64 = 0u64
+    for s in 2u64..600u64 {
+        if tr.due(s * 1_000_000_000u64) { count += 1u64 }
+    }
+    assert(count == 31u64)
+}
+
+test "YouTube URL sanitizer, yt-dlp argv builder, and stream security options" {
+    let v1 = parse_and_validate_youtube_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s")?
+    assert(v1.video_id == "dQw4w9WgXcQ")
+    assert(v1.canonical_url == "https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+    assert(v1.folder_slug.starts_with("yt-dqw4w9wgxcq-"))
+
+    let v2 = parse_and_validate_youtube_url("https://youtu.be/dQw4w9WgXcQ?si=abc")?
+    assert(v2.video_id == "dQw4w9WgXcQ")
+
+    let v3 = parse_and_validate_youtube_url("https://youtube.com/shorts/abcdefghijk")?
+    assert(v3.video_id == "abcdefghijk")
+
+    // Reject hostile / malformed inputs.
+    let bad_urls: [str; 7] = [
+        "http://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "https://evil.com/watch?v=dQw4w9WgXcQ",
+        "https://user@youtube.com/watch?v=dQw4w9WgXcQ",
+        "https://youtube.com:8443/watch?v=dQw4w9WgXcQ",
+        "--exec=calc.exe",
+        "https://www.youtube.com/playlist?list=PL123",
+        "https://www.youtube.com/watch?v=short",
+    ]
+    for i in 0u64..7u64 {
+        let failed = try {
+            let _ = parse_and_validate_youtube_url(bad_urls[i])?
+            false
+        } catch {
+            UrlError.Empty => true
+            UrlError.TooLong => true
+            UrlError.InvalidChars => true
+            UrlError.NotHttps => true
+            UrlError.InvalidHost => true
+            UrlError.UnsupportedHost => true
+            UrlError.PlaylistNotSupported => true
+            UrlError.MissingVideoId => true
+            UrlError.InvalidVideoId => true
+            UrlError.UnsupportedFormat => true
+        }
+        assert(failed)
+    }
+
+    let (args, fallback) = build_ytdlp_download_args(v1, .P1080, false, true, "out.%(ext)s")
+    assert(!fallback)
+    assert(args.contains("--ignore-config"))
+    assert(args.contains("--no-plugin-dirs"))
+    assert(args.contains("--no-exec"))
+    assert(args.contains("--no-playlist"))
+    assert(args.contains("--"))
+    assert(args[args.len() - 1u64] == v1.canonical_url)
+
+    let ok_stream = sanitize_stream_url("https://cdn.example.com/loop.mp4")?
+    assert(ok_stream == "https://cdn.example.com/loop.mp4")
+    let bad_stream = try {
+        let _ = sanitize_stream_url("file:///etc/passwd")?
+        false
+    } catch {
+        UrlError.NotHttps => true
+        UrlError.Empty => true
+        UrlError.TooLong => true
+        UrlError.InvalidChars => true
+        UrlError.InvalidHost => true
+        UrlError.UnsupportedHost => true
+        UrlError.PlaylistNotSupported => true
+        UrlError.MissingVideoId => true
+        UrlError.InvalidVideoId => true
+        UrlError.UnsupportedFormat => true
+    }
+    assert(bad_stream)
+
+    let sopts = stream_protocol_options(false, false)
+    assert(sopts[7u64].val == STREAM_PROTOCOL_WHITELIST)
+    assert(sopts[8u64].key == "demuxer" && sopts[8u64].val == "lavf")
+    assert(sopts[11u64].key == "stop-screensaver" && sopts[11u64].val == "no")
+}

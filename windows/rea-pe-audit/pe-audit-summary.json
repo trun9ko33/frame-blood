@@ -1,0 +1,721 @@
+{
+  "frame_blood": {
+    "frame-blood-tools.exe": {
+      "pe": {
+        "bytes": 1051136,
+        "machine": "0x8664",
+        "pe_magic": "0x20b",
+        "subsystem": "CONSOLE",
+        "dll_chars": "0x8160",
+        "num_sections": 7,
+        "sections": {
+          ".text": {
+            "vsize": 931958,
+            "rva": 4096,
+            "raw_size": 932352,
+            "zero_bytes": 151189,
+            "zero_pct": 16.22
+          },
+          ".rdata": {
+            "vsize": 105536,
+            "rva": 937984,
+            "raw_size": 105984,
+            "zero_bytes": 22379,
+            "zero_pct": 21.12
+          },
+          ".data": {
+            "vsize": 1504,
+            "rva": 1044480,
+            "raw_size": 512,
+            "zero_bytes": 478,
+            "zero_pct": 93.36
+          },
+          ".pdata": {
+            "vsize": 7620,
+            "rva": 1048576,
+            "raw_size": 7680,
+            "zero_bytes": 2232,
+            "zero_pct": 29.06
+          },
+          ".tls": {
+            "vsize": 585,
+            "rva": 1056768,
+            "raw_size": 1024,
+            "zero_bytes": 1007,
+            "zero_pct": 98.34
+          },
+          ".rsrc": {
+            "vsize": 1600,
+            "rva": 1060864,
+            "raw_size": 2048,
+            "zero_bytes": 898,
+            "zero_pct": 43.85
+          },
+          ".reloc": {
+            "vsize": 196,
+            "rva": 1064960,
+            "raw_size": 512,
+            "zero_bytes": 351,
+            "zero_pct": 68.55
+          }
+        }
+      },
+      "objdump_dlls": [
+        "KERNEL32.dll",
+        "api-ms-win-core-synch-l1-2-0.dll",
+        "bcrypt.dll",
+        "WS2_32.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-environment-l1-1-0.dll",
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-locale-l1-1-0.dll",
+        "VCRUNTIME140.dll"
+      ],
+      "dup_case_dlls": [],
+      "rea_status": {
+        "artifact": "ok",
+        "hardening": "ok",
+        "entropy": "ok",
+        "imports": "ok",
+        "loadconfig": "ok",
+        "overlay": "ok",
+        "resources": "ok",
+        "unwind": "ok"
+      },
+      "rea_summary": {
+        "sha256": "0564dec77188ead531c9b190d5cd8914013b384d4a7f53653d929bc19eb8a6be",
+        "entropy": null,
+        "dll_count": 0,
+        "func_count": 0,
+        "dlls": [],
+        "hardening": {
+          "dynamic_base": "enabled",
+          "high_entropy_va": "enabled",
+          "nx_compat": "enabled",
+          "force_integrity": "disabled",
+          "no_seh": "disabled",
+          "guard_cf": "disabled",
+          "cfg_instrumented": "disabled",
+          "authenticode_present": "disabled",
+          "debug_record_present": "enabled"
+        },
+        "pdata_funcs": null
+      },
+      "markers": {
+        "libmpv": 0,
+        "mpv_": 0,
+        "WebView2Loader": 0,
+        "wgpu": 0,
+        "naga": 0,
+        "rquickjs": 0,
+        "quickjs": 0,
+        "rustls": 0,
+        "mocari": 0,
+        "tracing": 0,
+        "serde": 0,
+        "libbluray": 0,
+        "Java_org_videolan": 0,
+        "libavcodec": 0,
+        "svtav1": 0,
+        "libvpx": 0,
+        "shaderc": 0,
+        "SPIRV-Tools": 0,
+        "gnutls": 0,
+        "mbedtls": 0
+      }
+    },
+    "frame-blood-worker.exe": {
+      "pe": {
+        "bytes": 653824,
+        "machine": "0x8664",
+        "pe_magic": "0x20b",
+        "subsystem": "WINDOWS",
+        "dll_chars": "0x8160",
+        "num_sections": 8,
+        "sections": {
+          ".text": {
+            "vsize": 561206,
+            "rva": 4096,
+            "raw_size": 561664,
+            "zero_bytes": 86140,
+            "zero_pct": 15.34
+          },
+          ".rdata": {
+            "vsize": 79208,
+            "rva": 569344,
+            "raw_size": 79360,
+            "zero_bytes": 14989,
+            "zero_pct": 18.89
+          },
+          ".data": {
+            "vsize": 1676,
+            "rva": 651264,
+            "raw_size": 512,
+            "zero_bytes": 435,
+            "zero_pct": 84.96
+          },
+          ".pdata": {
+            "vsize": 6276,
+            "rva": 655360,
+            "raw_size": 6656,
+            "zero_bytes": 2167,
+            "zero_pct": 32.56
+          },
+          ".retplne": {
+            "vsize": 12,
+            "rva": 663552,
+            "raw_size": 512,
+            "zero_bytes": 501,
+            "zero_pct": 97.85
+          },
+          ".tls": {
+            "vsize": 585,
+            "rva": 667648,
+            "raw_size": 1024,
+            "zero_bytes": 1007,
+            "zero_pct": 98.34
+          },
+          ".rsrc": {
+            "vsize": 1600,
+            "rva": 671744,
+            "raw_size": 2048,
+            "zero_bytes": 898,
+            "zero_pct": 43.85
+          },
+          ".reloc": {
+            "vsize": 528,
+            "rva": 675840,
+            "raw_size": 1024,
+            "zero_bytes": 532,
+            "zero_pct": 51.95
+          }
+        }
+      },
+      "objdump_dlls": [
+        "KERNEL32.dll",
+        "api-ms-win-core-synch-l1-2-0.dll",
+        "bcrypt.dll",
+        "WS2_32.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-environment-l1-1-0.dll",
+        "VCRUNTIME140.dll",
+        "USER32.dll",
+        "SHELL32.dll",
+        "ole32.dll",
+        "ADVAPI32.dll",
+        "d3d12.dll",
+        "dxgi.dll",
+        "MFPlat.DLL",
+        "MFReadWrite.dll",
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-locale-l1-1-0.dll"
+      ],
+      "dup_case_dlls": [],
+      "rea_status": {
+        "artifact": "ok",
+        "hardening": "ok",
+        "entropy": "ok",
+        "imports": "ok",
+        "loadconfig": "ok",
+        "overlay": "ok",
+        "resources": "ok",
+        "unwind": "ok",
+        "exports": "ok"
+      },
+      "rea_summary": {
+        "sha256": "88ad1023173689dc186677b97dadf651679bb4769ff4aa3088a72c15884576ad",
+        "entropy": null,
+        "dll_count": 0,
+        "func_count": 0,
+        "dlls": [],
+        "hardening": {
+          "dynamic_base": "enabled",
+          "high_entropy_va": "enabled",
+          "nx_compat": "enabled",
+          "force_integrity": "disabled",
+          "no_seh": "disabled",
+          "guard_cf": "disabled",
+          "cfg_instrumented": "disabled",
+          "authenticode_present": "disabled",
+          "debug_record_present": "enabled"
+        },
+        "pdata_funcs": null,
+        "exports_raw": null
+      },
+      "markers": {
+        "libmpv": 0,
+        "mpv_": 15,
+        "WebView2Loader": 0,
+        "wgpu": 0,
+        "naga": 0,
+        "rquickjs": 0,
+        "quickjs": 0,
+        "rustls": 0,
+        "mocari": 0,
+        "tracing": 0,
+        "serde": 0,
+        "libbluray": 0,
+        "Java_org_videolan": 0,
+        "libavcodec": 0,
+        "svtav1": 0,
+        "libvpx": 0,
+        "shaderc": 0,
+        "SPIRV-Tools": 0,
+        "gnutls": 0,
+        "mbedtls": 0
+      }
+    },
+    "frame-blood-ui.exe": {
+      "pe": {
+        "bytes": 293888,
+        "machine": "0x8664",
+        "pe_magic": "0x20b",
+        "subsystem": "WINDOWS",
+        "dll_chars": "0x8160",
+        "num_sections": 7,
+        "sections": {
+          ".text": {
+            "vsize": 234710,
+            "rva": 4096,
+            "raw_size": 235008,
+            "zero_bytes": 34673,
+            "zero_pct": 14.75
+          },
+          ".rdata": {
+            "vsize": 48408,
+            "rva": 241664,
+            "raw_size": 48640,
+            "zero_bytes": 12517,
+            "zero_pct": 25.73
+          },
+          ".data": {
+            "vsize": 1516,
+            "rva": 290816,
+            "raw_size": 512,
+            "zero_bytes": 475,
+            "zero_pct": 92.77
+          },
+          ".pdata": {
+            "vsize": 3972,
+            "rva": 294912,
+            "raw_size": 4096,
+            "zero_bytes": 1343,
+            "zero_pct": 32.79
+          },
+          ".tls": {
+            "vsize": 585,
+            "rva": 299008,
+            "raw_size": 1024,
+            "zero_bytes": 1007,
+            "zero_pct": 98.34
+          },
+          ".rsrc": {
+            "vsize": 1600,
+            "rva": 303104,
+            "raw_size": 2048,
+            "zero_bytes": 898,
+            "zero_pct": 43.85
+          },
+          ".reloc": {
+            "vsize": 1116,
+            "rva": 307200,
+            "raw_size": 1536,
+            "zero_bytes": 462,
+            "zero_pct": 30.08
+          }
+        }
+      },
+      "objdump_dlls": [
+        "KERNEL32.dll",
+        "api-ms-win-core-synch-l1-2-0.dll",
+        "WS2_32.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-environment-l1-1-0.dll",
+        "VCRUNTIME140.dll",
+        "USER32.dll",
+        "SHELL32.dll",
+        "ole32.dll",
+        "ADVAPI32.dll",
+        "d3d12.dll",
+        "dxgi.dll",
+        "WINHTTP.dll",
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-locale-l1-1-0.dll"
+      ],
+      "dup_case_dlls": [],
+      "rea_status": {
+        "artifact": "ok",
+        "hardening": "ok",
+        "entropy": "ok",
+        "imports": "ok",
+        "loadconfig": "ok",
+        "overlay": "ok",
+        "resources": "ok",
+        "unwind": "ok",
+        "exports": "ok"
+      },
+      "rea_summary": {
+        "sha256": "953eacf9df804dde83d5bc1dd971bb444e37884094bd85e525fd6aec5894ddf7",
+        "entropy": null,
+        "dll_count": 0,
+        "func_count": 0,
+        "dlls": [],
+        "hardening": {
+          "dynamic_base": "enabled",
+          "high_entropy_va": "enabled",
+          "nx_compat": "enabled",
+          "force_integrity": "disabled",
+          "no_seh": "disabled",
+          "guard_cf": "disabled",
+          "cfg_instrumented": "disabled",
+          "authenticode_present": "disabled",
+          "debug_record_present": "enabled"
+        },
+        "pdata_funcs": null,
+        "exports_raw": null
+      },
+      "markers": {
+        "libmpv": 0,
+        "mpv_": 0,
+        "WebView2Loader": 0,
+        "wgpu": 0,
+        "naga": 0,
+        "rquickjs": 0,
+        "quickjs": 0,
+        "rustls": 0,
+        "mocari": 0,
+        "tracing": 0,
+        "serde": 0,
+        "libbluray": 0,
+        "Java_org_videolan": 0,
+        "libavcodec": 0,
+        "svtav1": 0,
+        "libvpx": 0,
+        "shaderc": 0,
+        "SPIRV-Tools": 0,
+        "gnutls": 0,
+        "mbedtls": 0
+      }
+    }
+  },
+  "frame_rust_baseline": {
+    "frame-rust.exe": {
+      "pe": {
+        "bytes": 6287360,
+        "machine": "0x8664",
+        "pe_magic": "0x20b",
+        "subsystem": "WINDOWS",
+        "dll_chars": "0x8160",
+        "num_sections": 7,
+        "sections": {
+          ".text": {
+            "vsize": 4820176,
+            "rva": 4096,
+            "raw_size": 4820480,
+            "zero_bytes": 717149,
+            "zero_pct": 14.88
+          },
+          ".rdata": {
+            "vsize": 1339070,
+            "rva": 4825088,
+            "raw_size": 1339392,
+            "zero_bytes": 154108,
+            "zero_pct": 11.51
+          },
+          ".data": {
+            "vsize": 9696,
+            "rva": 6164480,
+            "raw_size": 6656,
+            "zero_bytes": 5447,
+            "zero_pct": 81.84
+          },
+          ".pdata": {
+            "vsize": 61920,
+            "rva": 6176768,
+            "raw_size": 61952,
+            "zero_bytes": 16176,
+            "zero_pct": 26.11
+          },
+          ".fptable": {
+            "vsize": 256,
+            "rva": 6242304,
+            "raw_size": 512,
+            "zero_bytes": 512,
+            "zero_pct": 100.0
+          },
+          ".rsrc": {
+            "vsize": 41200,
+            "rva": 6246400,
+            "raw_size": 41472,
+            "zero_bytes": 1416,
+            "zero_pct": 3.41
+          },
+          ".reloc": {
+            "vsize": 15452,
+            "rva": 6291456,
+            "raw_size": 15872,
+            "zero_bytes": 1347,
+            "zero_pct": 8.49
+          }
+        }
+      },
+      "objdump_dlls": [
+        "bcryptprimitives.dll",
+        "kernel32.dll",
+        "api-ms-win-core-synch-l1-2-0.dll",
+        "ntdll.dll",
+        "oleaut32.dll",
+        "gdi32.dll",
+        "user32.dll",
+        "shell32.dll",
+        "api-ms-win-shcore-scaling-l1-1-1.dll",
+        "ole32.dll",
+        "api-ms-win-core-winrt-l1-1-0.dll",
+        "shlwapi.dll",
+        "comctl32.dll",
+        "combase.dll",
+        "advapi32.dll",
+        "mfplat.dll",
+        "winhttp.dll",
+        "dwmapi.dll",
+        "psapi.dll",
+        "mfreadwrite.dll",
+        "ADVAPI32.dll",
+        "KERNEL32.dll"
+      ],
+      "dup_case_dlls": [
+        "advapi32.dll",
+        "kernel32.dll"
+      ]
+    },
+    "frame-tools.exe": {
+      "pe": {
+        "bytes": 15071744,
+        "machine": "0x8664",
+        "pe_magic": "0x20b",
+        "subsystem": "CONSOLE",
+        "dll_chars": "0x8160",
+        "num_sections": 6,
+        "sections": {
+          ".text": {
+            "vsize": 12232736,
+            "rva": 4096,
+            "raw_size": 12233216,
+            "zero_bytes": 1878231,
+            "zero_pct": 15.35
+          },
+          ".rdata": {
+            "vsize": 2068752,
+            "rva": 12238848,
+            "raw_size": 2068992,
+            "zero_bytes": 460928,
+            "zero_pct": 22.28
+          },
+          ".data": {
+            "vsize": 568404,
+            "rva": 14311424,
+            "raw_size": 565248,
+            "zero_bytes": 563891,
+            "zero_pct": 99.76
+          },
+          ".pdata": {
+            "vsize": 158364,
+            "rva": 14880768,
+            "raw_size": 158720,
+            "zero_bytes": 41294,
+            "zero_pct": 26.02
+          },
+          ".fptable": {
+            "vsize": 256,
+            "rva": 15040512,
+            "raw_size": 512,
+            "zero_bytes": 512,
+            "zero_pct": 100.0
+          },
+          ".reloc": {
+            "vsize": 43876,
+            "rva": 15044608,
+            "raw_size": 44032,
+            "zero_bytes": 2703,
+            "zero_pct": 6.14
+          }
+        }
+      },
+      "objdump_dlls": [
+        "kernel32.dll",
+        "api-ms-win-core-synch-l1-2-0.dll",
+        "ntdll.dll",
+        "oleaut32.dll",
+        "ole32.dll",
+        "combase.dll",
+        "mmdevapi.dll",
+        "api-ms-win-core-winrt-l1-1-0.dll",
+        "gdi32.dll",
+        "user32.dll",
+        "shell32.dll",
+        "api-ms-win-shcore-scaling-l1-1-1.dll",
+        "shlwapi.dll",
+        "dcomp.dll",
+        "dxgi.dll",
+        "propsys.dll",
+        "comctl32.dll",
+        "setupapi.dll",
+        "api-ms-win-core-winrt-error-l1-1-0.dll",
+        "wtsapi32.dll",
+        "dwmapi.dll",
+        "mfplat.dll",
+        "d3d11.dll",
+        "mfreadwrite.dll",
+        "advapi32.dll",
+        "bcryptprimitives.dll",
+        "ADVAPI32.dll",
+        "KERNEL32.dll"
+      ],
+      "dup_case_dlls": [
+        "advapi32.dll",
+        "kernel32.dll"
+      ]
+    },
+    "libmpv-2.dll": {
+      "pe": {
+        "bytes": 103580672,
+        "machine": "0x8664",
+        "pe_magic": "0x20b",
+        "subsystem": "CONSOLE",
+        "dll_chars": "0x160",
+        "num_sections": 10,
+        "sections": {
+          ".text": {
+            "vsize": 81546678,
+            "rva": 4096,
+            "raw_size": 81546752,
+            "zero_bytes": 8843234,
+            "zero_pct": 10.84
+          },
+          ".rdata": {
+            "vsize": 20424372,
+            "rva": 81551360,
+            "raw_size": 20424704,
+            "zero_bytes": 5149033,
+            "zero_pct": 25.21
+          },
+          ".buildid": {
+            "vsize": 157,
+            "rva": 101978112,
+            "raw_size": 512,
+            "zero_bytes": 373,
+            "zero_pct": 72.85
+          },
+          ".data": {
+            "vsize": 11483864,
+            "rva": 101982208,
+            "raw_size": 210432,
+            "zero_bytes": 97474,
+            "zero_pct": 46.32
+          },
+          ".pdata": {
+            "vsize": 815028,
+            "rva": 113467392,
+            "raw_size": 815104,
+            "zero_bytes": 35297,
+            "zero_pct": 4.33
+          },
+          ".eh_fram": {
+            "vsize": 464,
+            "rva": 114282496,
+            "raw_size": 512,
+            "zero_bytes": 93,
+            "zero_pct": 18.16
+          },
+          ".rodata": {
+            "vsize": 672,
+            "rva": 114286592,
+            "raw_size": 1024,
+            "zero_bytes": 280,
+            "zero_pct": 27.34
+          },
+          ".tls": {
+            "vsize": 1392,
+            "rva": 114290688,
+            "raw_size": 1536,
+            "zero_bytes": 1533,
+            "zero_pct": 99.8
+          },
+          ".rsrc": {
+            "vsize": 273960,
+            "rva": 114294784,
+            "raw_size": 274432,
+            "zero_bytes": 16077,
+            "zero_pct": 5.86
+          },
+          ".reloc": {
+            "vsize": 304540,
+            "rva": 114569216,
+            "raw_size": 304640,
+            "zero_bytes": 14010,
+            "zero_pct": 4.6
+          }
+        }
+      },
+      "objdump_dlls": [
+        "GDI32.dll",
+        "ole32.dll",
+        "USER32.dll",
+        "VERSION.dll",
+        "vulkan-1.dll",
+        "ADVAPI32.dll",
+        "KERNEL32.dll",
+        "OLEAUT32.dll",
+        "api-ms-win-core-winrt-l1-1-0.dll",
+        "AVRT.dll",
+        "dwmapi.dll",
+        "IMM32.dll",
+        "api-ms-win-core-path-l1-1-0.dll",
+        "SHCORE.dll",
+        "UxTheme.dll",
+        "WINMM.dll",
+        "api-ms-win-core-winrt-error-l1-1-1.dll",
+        "SHELL32.dll",
+        "OPENGL32.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-environment-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-filesystem-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "api-ms-win-crt-private-l1-1-0.dll",
+        "api-ms-win-crt-locale-l1-1-0.dll",
+        "api-ms-win-crt-time-l1-1-0.dll",
+        "api-ms-win-crt-convert-l1-1-0.dll",
+        "api-ms-win-crt-utility-l1-1-0.dll",
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-multibyte-l1-1-0.dll",
+        "bcrypt.dll",
+        "SHLWAPI.dll",
+        "WS2_32.dll",
+        "DWrite.dll",
+        "Secur32.dll",
+        "IPHLPAPI.DLL",
+        "WLDAP32.dll",
+        "CRYPT32.dll",
+        "api-ms-win-core-synch-l1-2-0.dll",
+        "ntdll.dll",
+        "bcryptprimitives.dll",
+        "AVICAP32.dll",
+        "SETUPAPI.dll",
+        "Normaliz.dll",
+        "d2d1.dll"
+      ],
+      "dup_case_dlls": []
+    }
+  }
+}

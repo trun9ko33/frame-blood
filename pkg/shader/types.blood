@@ -1,0 +1,613 @@
+/// Core types, reflection metadata, reusable scratch buffers, module label escaping, and cache keys for `shader`.
+namespace shader
+
+/// Bump whenever transpilation, packing, or reflection semantics change so stale cache entries invalidate.
+pub const SHADER_CACHE_VERSION: str = "fb-hlsl-v1"
+
+/// Maximum `#include` nesting depth during preprocessing.
+pub const MAX_INCLUDE_DEPTH: u32 = 16u32
+
+/// Maximum `#if` / `#ifdef` nesting depth during preprocessing.
+pub const MAX_IF_DEPTH: u64 = 64u64
+
+/// Shader pipeline stage.
+@derive(Eq, Copy)
+pub enum Stage {
+    Vertex
+    Fragment
+}
+
+/// Structured error returned by preprocessing, transpilation, and binary cache deserialization.
+@derive(Eq, Copy)
+pub enum Error {
+    PreprocessError { line: u32, code: u32 }
+    ParseError { pos: u64, code: u32 }
+    UnsupportedFeature { code: u32 }
+    IncludeDepthExceeded
+    IncludeNotFound
+    CacheCorrupt { code: u32 }
+    InvalidUtf8
+}
+
+/// Caller-provided `#include` virtual header entry.
+pub struct IncludeEntry {
+    pub path: str
+    pub source: str
+}
+
+/// Caller-provided combo macro override (`#define NAME VALUE`).
+pub struct ComboValue {
+    pub name: str
+    pub value: i64
+}
+
+/// Extracted `// [COMBO] {"material":"...","combo":"...","default":N}` declaration.
+pub struct ComboDecl {
+    pub name: str
+    pub material: str
+    pub default_value: i64
+}
+
+/// Scalar, vector, or matrix uniform kind for HLSL `cbuffer` packing.
+@derive(Eq, Copy)
+pub enum UniformKind {
+    Float
+    Float2
+    Float3
+    Float4
+    Int
+    Int2
+    Int3
+    Int4
+    Uint
+    Bool
+    Mat2
+    Mat3
+    Mat4
+    Mat4x3
+    Mat3x4
+}
+
+/// Reflected non-sampler uniform hoisted into `cbuffer WeUniforms : register(b0)`.
+pub struct ReflectedUniform {
+    pub name: str
+    pub hlsl_type: str
+    pub kind: UniformKind
+    pub array_len: u32
+    pub offset: u32
+    pub size: u32
+    pub material_key: str
+    pub has_material_key: bool
+    pub default_f32: f32
+    pub has_default: bool
+}
+
+/// Reflected `Texture2D` / `TextureCube` + `SamplerState` pair.
+pub struct ReflectedSampler {
+    pub name: str
+    pub slot: u32
+    pub texture_reg: u32
+    pub sampler_reg: u32
+    pub is_cube: bool
+    pub default_texture: str
+    pub combo_name: str
+}
+
+/// Reflected vertex input or inter-stage varying with HLSL semantic binding.
+pub struct ReflectedVarying {
+    pub name: str
+    pub glsl_type: str
+    pub hlsl_type: str
+    pub semantic: str
+    pub semantic_index: u32
+}
+
+/// Complete reflection output matching the generated HLSL module.
+pub struct ShaderReflection {
+    pub stage: Stage
+    pub entry_point: str
+    pub module_label: str
+    pub uniforms: Vec<ReflectedUniform>
+    pub cbuffer_size: u32
+    pub samplers: Vec<ReflectedSampler>
+    pub inputs: Vec<ReflectedVarying>
+    pub outputs: Vec<ReflectedVarying>
+    pub combos: Vec<ComboDecl>
+    pub combo_mask: u64
+    pub uses_skinning: bool
+    pub uses_audio: bool
+    pub uses_ssao: bool
+}
+
+/// Full owned output of `transpile(...)` or `cache_deserialize(...)`.
+pub struct TranspileResult {
+    pub hlsl: str
+    pub reflection: ShaderReflection
+    pub cache_key: core.Hash128
+}
+
+/// Options for transpiling a Wallpaper Engine GLSL shader to HLSL (SM 5.1/6.0).
+pub struct TranspileOptions {
+    pub stage: Stage
+    pub name: str
+    pub entry_point: str
+    pub includes: Vec<IncludeEntry>
+    pub combos: Vec<ComboValue>
+    pub force_alpha_opaque: bool
+}
+
+/// Compact token record stored inside `TranspileScratch.tokens` (zero per-token heap alloc).
+@repr(C)
+@derive(Eq, Copy)
+pub struct Token {
+    pub kind: u8 = 0u8
+    pub start: u32 = 0u32
+    pub len: u32 = 0u32
+    pub line: u32 = 0u32
+}
+
+/// Span into a reusable byte pool (`meta_pool` or `preproc`).
+@repr(C)
+@derive(Eq, Copy)
+pub struct Span {
+    pub off: u32 = 0u32
+    pub len: u32 = 0u32
+}
+
+/// Zero-alloc uniform metadata record stored inside `TranspileScratch`.
+@derive(Eq, Copy)
+pub struct UniformRec {
+    pub name: Span
+    pub kind: UniformKind
+    pub array_len: u32
+    pub offset: u32
+    pub size: u32
+    pub material_key: Span
+    pub has_material_key: bool
+    pub default_f32: f32
+    pub has_default: bool
+}
+
+/// Zero-alloc sampler metadata record stored inside `TranspileScratch`.
+@derive(Eq, Copy)
+pub struct SamplerRec {
+    pub name: Span
+    pub slot: u32
+    pub is_cube: bool
+    pub default_texture: Span
+    pub combo_name: Span
+}
+
+/// Zero-alloc varying/attribute metadata record stored inside `TranspileScratch`.
+@derive(Eq, Copy)
+pub struct VaryingRec {
+    pub name: Span
+    pub glsl_type: Span
+    pub kind: u8
+    pub sem_id: u8
+    pub sem_index: u32
+}
+
+/// Zero-alloc combo metadata record stored inside `TranspileScratch`.
+@derive(Eq, Copy)
+pub struct ComboRec {
+    pub name: Span
+    pub material: Span
+    pub default_value: i64
+}
+
+/// Summary returned by zero-alloc `transpile_into(...)` pointing into `TranspileScratch`.
+@derive(Eq, Copy)
+pub struct TranspileSummary {
+    pub cache_key: core.Hash128
+    pub hlsl_len: u64
+    pub cbuffer_size: u32
+    pub uniform_count: u32
+    pub sampler_count: u32
+    pub input_count: u32
+    pub output_count: u32
+    pub combo_count: u32
+    pub combo_mask: u64
+    pub uses_skinning: bool
+    pub uses_audio: bool
+    pub uses_ssao: bool
+}
+
+/// Reusable transpiler scratch buffers so steady-state repeat transpilations allocate zero bytes.
+pub struct TranspileScratch {
+    pub preproc: std.bytes.Bytes
+    pub out: std.bytes.Bytes
+    pub decl_buf: std.bytes.Bytes
+    pub body_buf: std.bytes.Bytes
+    pub label_buf: std.bytes.Bytes
+    pub meta_pool: std.bytes.Bytes
+    pub expr_tmp: std.bytes.Bytes
+    pub expr_lhs: std.bytes.Bytes
+    pub tokens: Vec<Token>
+    pub def_hashes: Vec<u64>
+    pub def_vals: Vec<i64>
+    pub inc_hashes: Vec<u64>
+    pub uniforms: Vec<UniformRec>
+    pub samplers: Vec<SamplerRec>
+    pub inputs: Vec<VaryingRec>
+    pub outputs: Vec<VaryingRec>
+    pub combos: Vec<ComboRec>
+    pub sym_hashes: Vec<u64>
+    pub sym_types: Vec<u8>
+    pub sym_roles: Vec<u8>
+    pub fn_hashes: Vec<u64>
+    pub fn_ret_types: Vec<u8>
+    pub fn_param_types: Vec<u8>
+    pub fn_param_start: Vec<u32>
+    pub fn_param_count: Vec<u32>
+    pub fn_spans: Vec<Span>
+    pub const_spans: Vec<Span>
+    pub cbuffer_size: u32 = 0u32
+    pub combo_mask: u64 = 0u64
+    pub uses_skinning: bool = false
+    pub uses_audio: bool = false
+    pub uses_ssao: bool = false
+}
+
+/// Creates a scratch bundle with generous pre-reserved capacity for zero-alloc repeat transpilations.
+pub fn TranspileScratch.with_capacity(src_hint: u64) -> TranspileScratch {
+    let buf_cap = if src_hint < 4096u64 { 4096u64 } else { src_hint * 3u64 }
+    let tok_cap = if src_hint < 512u64 { 512u64 } else { src_hint / 2u64 }
+    TranspileScratch {
+        preproc: std.bytes.Bytes.with_capacity(buf_cap),
+        out: std.bytes.Bytes.with_capacity(buf_cap),
+        decl_buf: std.bytes.Bytes.with_capacity(buf_cap / 2u64),
+        body_buf: std.bytes.Bytes.with_capacity(buf_cap),
+        label_buf: std.bytes.Bytes.with_capacity(256u64),
+        meta_pool: std.bytes.Bytes.with_capacity(2048u64),
+        expr_tmp: std.bytes.Bytes.with_capacity(512u64),
+        expr_lhs: std.bytes.Bytes.with_capacity(512u64),
+        tokens: Vec.with_capacity<Token>(tok_cap),
+        def_hashes: Vec.with_capacity<u64>(64u64),
+        def_vals: Vec.with_capacity<i64>(64u64),
+        inc_hashes: Vec.with_capacity<u64>(32u64),
+        uniforms: Vec.with_capacity<UniformRec>(32u64),
+        samplers: Vec.with_capacity<SamplerRec>(16u64),
+        inputs: Vec.with_capacity<VaryingRec>(16u64),
+        outputs: Vec.with_capacity<VaryingRec>(16u64),
+        combos: Vec.with_capacity<ComboRec>(16u64),
+        sym_hashes: Vec.with_capacity<u64>(128u64),
+        sym_types: Vec.with_capacity<u8>(128u64),
+        sym_roles: Vec.with_capacity<u8>(128u64),
+        fn_hashes: Vec.with_capacity<u64>(32u64),
+        fn_ret_types: Vec.with_capacity<u8>(32u64),
+        fn_param_types: Vec.with_capacity<u8>(128u64),
+        fn_param_start: Vec.with_capacity<u32>(32u64),
+        fn_param_count: Vec.with_capacity<u32>(32u64),
+        fn_spans: Vec.with_capacity<Span>(32u64),
+        const_spans: Vec.with_capacity<Span>(32u64),
+        cbuffer_size: 0u32,
+        combo_mask: 0u64,
+        uses_skinning: false,
+        uses_audio: false,
+        uses_ssao: false,
+    }
+}
+
+/// Creates a default pre-sized scratch bundle (16 KiB source hint).
+pub fn TranspileScratch.new() -> TranspileScratch {
+    TranspileScratch.with_capacity(16384u64)
+}
+
+/// Clears all scratch buffers and tables while retaining allocated capacity.
+pub fn TranspileScratch.reset(mut s: TranspileScratch) {
+    s.preproc.clear()
+    s.out.clear()
+    s.decl_buf.clear()
+    s.body_buf.clear()
+    s.label_buf.clear()
+    s.meta_pool.clear()
+    s.expr_tmp.clear()
+    s.expr_lhs.clear()
+    s.tokens.clear()
+    s.def_hashes.clear()
+    s.def_vals.clear()
+    s.inc_hashes.clear()
+    s.uniforms.clear()
+    s.samplers.clear()
+    s.inputs.clear()
+    s.outputs.clear()
+    s.combos.clear()
+    s.sym_hashes.clear()
+    s.sym_types.clear()
+    s.sym_roles.clear()
+    s.fn_hashes.clear()
+    s.fn_ret_types.clear()
+    s.fn_param_types.clear()
+    s.fn_param_start.clear()
+    s.fn_param_count.clear()
+    s.fn_spans.clear()
+    s.const_spans.clear()
+    s.cbuffer_size = 0u32
+    s.combo_mask = 0u64
+    s.uses_skinning = false
+    s.uses_audio = false
+    s.uses_ssao = false
+}
+
+/// Returns the HLSL type spelling for a `UniformKind`.
+pub fn uniform_kind_hlsl(k: UniformKind) -> str {
+    match k {
+        .Float => "float"
+        .Float2 => "float2"
+        .Float3 => "float3"
+        .Float4 => "float4"
+        .Int => "int"
+        .Int2 => "int2"
+        .Int3 => "int3"
+        .Int4 => "int4"
+        .Uint => "uint"
+        .Bool => "bool"
+        .Mat2 => "float2x2"
+        .Mat3 => "float3x3"
+        .Mat4 => "float4x4"
+        .Mat4x3 => "float4x3"
+        .Mat3x4 => "float3x4"
+    }
+}
+
+/// Returns the base byte size of one scalar/vector/matrix uniform element in HLSL `cbuffer`.
+pub fn uniform_kind_bytes(k: UniformKind) -> u32 {
+    match k {
+        .Float => 4u32
+        .Float2 => 8u32
+        .Float3 => 12u32
+        .Float4 => 16u32
+        .Int => 4u32
+        .Int2 => 8u32
+        .Int3 => 12u32
+        .Int4 => 16u32
+        .Uint => 4u32
+        .Bool => 4u32
+        .Mat2 => 32u32
+        .Mat3 => 48u32
+        .Mat4 => 64u32
+        .Mat4x3 => 48u32
+        .Mat3x4 => 48u32
+    }
+}
+
+/// Returns `true` for matrix uniform kinds (which start on 16-byte register boundaries in HLSL `cbuffer`).
+pub fn uniform_kind_is_matrix(k: UniformKind) -> bool {
+    match k {
+        .Mat2 => true
+        .Mat3 => true
+        .Mat4 => true
+        .Mat4x3 => true
+        .Mat3x4 => true
+        _ => false
+    }
+}
+
+/// Returns the HLSL `cbuffer` element byte size matching DXC/FXC 16-byte register rules.
+pub fn uniform_kind_cbuffer_array_stride(k: UniformKind) -> u32 {
+    match k {
+        .Mat2 => 32u32
+        .Mat3 => 48u32
+        .Mat4 => 64u32
+        .Mat4x3 => 48u32
+        .Mat3x4 => 48u32
+        _ => 16u32
+    }
+}
+
+/// Rounds `v` up to the next multiple of 16 bytes.
+@inline
+pub fn round_up_16(v: u32) -> u32 {
+    (v + 15u32) & 0xFFFF_FFF0u32
+}
+
+/// Packs one uniform into a running HLSL `cbuffer` byte cursor and returns `(offset, size, next_cursor)`.
+pub fn pack_cbuffer_member(cur: u32, kind: UniformKind, array_len: u32) -> (u32, u32, u32) {
+    let n = if array_len == 0u32 { 1u32 } else { array_len }
+    if n > 1u32 || uniform_kind_is_matrix(kind) {
+        let start = round_up_16(cur)
+        let stride = uniform_kind_cbuffer_array_stride(kind)
+        let elem = uniform_kind_bytes(kind)
+        let size = (n - 1u32) * stride + elem
+        // Arrays and matrices always end the register for subsequent variables in HLSL cbuffers.
+        let next = round_up_16(start + size)
+        (start, size, next)
+    } else {
+        let elem = uniform_kind_bytes(kind)
+        let rem = cur & 15u32
+        let start = if rem + elem > 16u32 { round_up_16(cur) } else { cur }
+        (start, elem, start + elem)
+    }
+}
+
+/// Writes an ASCII-safe shader module label into `out`, escaping non-ASCII Unicode/CJK bytes as `\u{XXXX}` (#81).
+pub fn escape_module_label_into(prefix: str, name: str, mut out: std.bytes.Bytes) {
+    out.push_str(prefix)
+    out.push_byte('-')
+    let raw: [u8] = name
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw[i]
+        if b < 0x80u8 {
+            out.push_byte(b)
+            i += 1u64
+        } else {
+            // Decode UTF-8 scalar cleanly into hex escape `\u{...}` for DXC filename compatibility.
+            let decoded = try {
+                std.bytes.decode_utf8_at(raw, i)?
+            } catch {
+                std.Malformed { .. } => std.text.Decoded { c: std.text.Char(b.to_u32()), len: 1u64 }
+            }
+            let cp: u64 = decoded.c.to_u64()
+            out.push_str("\\u{")
+            out.push_hex(cp, 1u64, .Lower)
+            out.push_byte('}')
+            i += if decoded.len > 0u64 { decoded.len } else { 1u64 }
+        }
+    }
+}
+
+/// Formats an ASCII-safe module label (`"<prefix>-<name>"`), escaping non-ASCII Unicode/CJK chars (#81).
+pub fn shader_module_label(prefix: str, name: str) -> str {
+    let raw: [u8] = name
+    if std.bytes.is_ascii(raw) {
+        return "$prefix-$name"
+    }
+    let buf = std.bytes.Bytes.with_capacity(prefix.len() + name.len() + 16u64)
+    escape_module_label_into(prefix, name, mut buf)
+    buf.to_str() ?? "$prefix-escaped"
+}
+
+/// Computes the deterministic 128-bit FNV1a cache key over cache version, stage, source, includes, and combos.
+@overflow(wrap)
+pub fn compute_cache_key(stage: Stage, source: [u8], includes: [IncludeEntry], combos: [ComboValue]) -> core.Hash128 {
+    let h = core.Hash128 { lo: core.FNV128_OFFSET_LO, hi: core.FNV128_OFFSET_HI }
+    let ver: [u8] = SHADER_CACHE_VERSION
+    h = core.fnv1a_128_update(h, ver)
+    let tag: [u8] = match stage {
+        .Vertex => [1u8, 0u8]
+        .Fragment => [2u8, 0u8]
+    }
+    h = core.fnv1a_128_update(h, tag)
+    h = core.fnv1a_128_update(h, source)
+    let sep: [u8] = [0xFFu8]
+    for inc in includes {
+        h = core.fnv1a_128_update(h, sep)
+        let pb: [u8] = inc.path
+        let sb: [u8] = inc.source
+        h = core.fnv1a_128_update(h, pb)
+        h = core.fnv1a_128_update(h, sep)
+        h = core.fnv1a_128_update(h, sb)
+    }
+    let csep: [u8] = [0xFEu8]
+    for c in combos {
+        h = core.fnv1a_128_update(h, csep)
+        let nb: [u8] = c.name
+        h = core.fnv1a_128_update(h, nb)
+        let v = c.value.to_u64()
+        let vbytes: [u8] = [
+            (v & 0xFFu64).to_u8(),
+            ((v >> 8) & 0xFFu64).to_u8(),
+            ((v >> 16) & 0xFFu64).to_u8(),
+            ((v >> 24) & 0xFFu64).to_u8(),
+            ((v >> 32) & 0xFFu64).to_u8(),
+            ((v >> 40) & 0xFFu64).to_u8(),
+            ((v >> 48) & 0xFFu64).to_u8(),
+            ((v >> 56) & 0xFFu64).to_u8(),
+        ]
+        h = core.fnv1a_128_update(h, vbytes)
+    }
+    h
+}
+
+/// Helper: pushes a copy of `bytes` into `pool` and returns its `Span`.
+priv fn pool_push(mut pool: std.bytes.Bytes, bytes: [u8]) -> Span {
+    let off = pool.len().to_u32()
+    pool.push_bytes(bytes)
+    Span { off, len: bytes.len().to_u32() }
+}
+
+/// Helper: reads a borrowed `[u8]` slice from `pool` for `sp`.
+priv fn pool_slice(pool: std.bytes.Bytes, sp: Span) -> [u8] {
+    let start = sp.off.to_u64()
+    pool.view_of()[start..start + sp.len.to_u64()]
+}
+
+/// Helper: ASCII byte equality check (case-sensitive).
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    let n = a.len()
+    if n != b.len() { return false }
+    for i in 0u64..n {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Helper: ASCII byte equality against a string literal.
+priv fn bytes_eq_str(a: [u8], s: str) -> bool {
+    let b: [u8] = s
+    bytes_eq(a, b)
+}
+
+/// Helper: ASCII prefix check on byte slice.
+priv fn bytes_starts_with(a: [u8], s: str) -> bool {
+    let b: [u8] = s
+    let bn = b.len()
+    if a.len() < bn { return false }
+    for i in 0u64..bn {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Helper: parses a trailing decimal integer inside a byte slice (e.g. `g_Texture12` -> `12`).
+priv fn parse_trailing_u32(a: [u8], start: u64) -> Option<u32> {
+    if start >= a.len() { return .None }
+    let acc: u32 = 0u32
+    let i: u64 = start
+    while i < a.len() {
+        let ch = a[i]
+        if ch < '0' || ch > '9' {
+            return .None
+        }
+        acc = acc * 10u32 + (ch - '0').to_u32()
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+/// Helper: semantic ID mapping constants for `VaryingRec.sem_id`.
+pub const SEM_POSITION: u8 = 0u8
+pub const SEM_NORMAL: u8 = 1u8
+pub const SEM_TANGENT: u8 = 2u8
+pub const SEM_COLOR: u8 = 3u8
+pub const SEM_BLENDINDICES: u8 = 4u8
+pub const SEM_BLENDWEIGHT: u8 = 5u8
+pub const SEM_TEXCOORD: u8 = 6u8
+pub const SEM_SV_POSITION: u8 = 7u8
+pub const SEM_SV_TARGET: u8 = 8u8
+
+/// Returns the HLSL semantic name for `sem_id`.
+pub fn semantic_name(sem_id: u8) -> str {
+    match sem_id {
+        0u8 => "POSITION"
+        1u8 => "NORMAL"
+        2u8 => "TANGENT"
+        3u8 => "COLOR"
+        4u8 => "BLENDINDICES"
+        5u8 => "BLENDWEIGHT"
+        6u8 => "TEXCOORD"
+        7u8 => "SV_Position"
+        8u8 => "SV_Target"
+        _ => "TEXCOORD"
+    }
+}
+
+/// Internal type code constants shared across parser, type tracker, and emitter.
+pub const TY_UNKNOWN: u8 = 0u8
+pub const TY_VOID: u8 = 1u8
+pub const TY_FLOAT: u8 = 2u8
+pub const TY_VEC2: u8 = 3u8
+pub const TY_VEC3: u8 = 4u8
+pub const TY_VEC4: u8 = 5u8
+pub const TY_INT: u8 = 6u8
+pub const TY_IVEC2: u8 = 7u8
+pub const TY_IVEC3: u8 = 8u8
+pub const TY_IVEC4: u8 = 9u8
+pub const TY_UINT: u8 = 10u8
+pub const TY_UVEC2: u8 = 11u8
+pub const TY_UVEC3: u8 = 12u8
+pub const TY_UVEC4: u8 = 13u8
+pub const TY_BOOL: u8 = 14u8
+pub const TY_BVEC2: u8 = 15u8
+pub const TY_BVEC3: u8 = 16u8
+pub const TY_BVEC4: u8 = 17u8
+pub const TY_MAT2: u8 = 18u8
+pub const TY_MAT3: u8 = 19u8
+pub const TY_MAT4: u8 = 20u8
+pub const TY_MAT4X3: u8 = 21u8
+pub const TY_MAT3X4: u8 = 22u8
+pub const TY_SAMPLER2D: u8 = 23u8
+pub const TY_SAMPLERCUBE: u8 = 24u8
