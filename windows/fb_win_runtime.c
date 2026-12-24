@@ -288,3 +288,12 @@ FB_WIN_API const void *fb_win_runtime_find_shim(const char *name) {
 #endif
     return NULL;
 }
+
+#if defined(FB_ROLE_WORKER) || defined(FB_ROLE_UI)
+extern int main(int argc, char **argv, char **envp);
+
+int fb_win_call_blood_main(int argc, char **argv, char **envp) {
+    return main(argc, argv, envp);
+}
+#endif
+

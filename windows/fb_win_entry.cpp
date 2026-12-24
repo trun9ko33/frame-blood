@@ -7,7 +7,7 @@
 #include "fb_ui_shared.hpp"
 #include <shellapi.h>
 
-extern "C" int main(int argc, char **argv, char **envp);
+extern "C" int fb_win_call_blood_main(int argc, char **argv, char **envp);
 
 static int call_blood_main(int argc, wchar_t **argv_w) {
     char **argv_u8 = (char **)calloc((size_t)(argc + 1), sizeof(char *));
@@ -21,7 +21,7 @@ static int call_blood_main(int argc, wchar_t **argv_w) {
         }
     }
     char *envp_empty[1] = { nullptr };
-    int rc = main(argc, argv_u8, envp_empty);
+    int rc = fb_win_call_blood_main(argc, argv_u8, envp_empty);
     for (int i = 0; i < argc; ++i) free(argv_u8[i]);
     free(argv_u8);
     return rc;
