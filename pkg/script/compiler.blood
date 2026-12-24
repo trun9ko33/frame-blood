@@ -84,7 +84,7 @@ priv fn intern_str(mut prog: Program, raw: [u8]) -> u32 {
     }
     let off = prog.str_pool.len().to_u32()
     prog.str_pool.push_bytes(raw)
-    prog.str_spans.push(StrSpan { off, len: raw.len().to_u32(), hash: h })
+    prog.str_spans.push(StrSpan { off, len: raw.len().to_u32(), hash: h, known_id: lookup_known_id(raw) })
     n.to_u32()
 }
 
@@ -523,11 +523,24 @@ priv fn compile_primary(src: [u8], mut c: Compiler, dst: u8) fails { Error } {
 }
 
 priv fn compile_postfix(src: [u8], mut c: Compiler, dst: u8) fails { Error } {
-    // Track simple local/global target before postfix `++`/`--`
+    // Track simple local/global target before postfix `++`/`--` and unshadowed builtins
     let saved_pos = c.pos
     let first = c_peek(c)
     let is_simple_ident = first.kind == TK_IDENT && !is_arrow_ahead(c)
-    let ident_hash: u64 = if is_simple_ident { core.fnv1a_64(tok_bytes(src, first)) } else { 0u64 }
+    let first_bytes = if is_simple_ident { tok_bytes(src, first) } else { [] }
+    let ident_hash: u64 = if is_simple_ident { core.fnv1a_64(first_bytes) } else { 0u64 }
+    let unshadowed = if is_simple_ident {
+        match local_find(c, ident_hash) {
+            .Some(_) => false
+            .None => match global_find(c, ident_hash) {
+                .Some(_) => false
+                .None => true
+            }
+        }
+    } else { false }
+    let is_bi_math = unshadowed && bytes_eq_str(first_bytes, "Math")
+    let is_bi_engine = unshadowed && bytes_eq_str(first_bytes, "engine")
+    let is_bi_cursor = false
     let _ = saved_pos
 
     compile_primary(src, mut c, dst)?
@@ -537,12 +550,21 @@ priv fn compile_postfix(src: [u8], mut c: Compiler, dst: u8) fails { Error } {
             c.pos += 1u64
             let ft = c_expect(mut c, TK_IDENT, 50u32)?
             let fi = intern_str(mut c.prog, tok_bytes(src, ft))
+            let kid = c.prog.str_spans[fi.to_u64()].known_id
             if c_eat(mut c, TK_LPAREN) {
                 let saved_nr = c.next_reg
                 let obj_r = dst
-                // Save obj_r if dst overlaps arg_base (always keep obj_r below arg_base)
                 let arg_base = c.next_reg
                 let argc: u32 = 0u32
+                let can_opt_math = is_bi_math && (
+                    kid == KS_SIN || kid == KS_COS || kid == KS_FLOOR || kid == KS_ABS ||
+                    kid == KS_SQRT || kid == KS_MIN || kid == KS_MAX
+                )
+                let saved_bi_word: u32 = 0u32
+                if can_opt_math && c.prog.code.len() > 0u64 {
+                    saved_bi_word = c.prog.code[c.prog.code.len() - 1u64]
+                    c.prog.code.truncate(c.prog.code.len() - 1u64)
+                }
                 while c_peek(c).kind != TK_RPAREN && c_peek(c).kind != TK_EOF {
                     let ar = alloc_reg(mut c)?
                     compile_assign(src, mut c, ar)?
@@ -550,11 +572,43 @@ priv fn compile_postfix(src: [u8], mut c: Compiler, dst: u8) fails { Error } {
                     if !c_eat(mut c, TK_COMMA) { break }
                 }
                 let _ = c_expect(mut c, TK_RPAREN, 51u32)?
-                let packed = (argc << 24) | (fi & 0x00FF_FFFFu32)
-                let _ = emit_imm(mut c, OP_CALL_METHOD, dst, obj_r, arg_base, packed)
+                if can_opt_math && argc == 1u32 && (kid == KS_SIN || kid == KS_COS || kid == KS_FLOOR || kid == KS_ABS || kid == KS_SQRT) {
+                    let mu = if kid == KS_SIN { MU_SIN } else if kid == KS_COS { MU_COS } else if kid == KS_FLOOR { MU_FLOOR } else if kid == KS_ABS { MU_ABS } else { MU_SQRT }
+                    let _ = emit(mut c, OP_MATH_UNARY, dst, arg_base, mu)
+                } else if can_opt_math && argc == 2u32 && (kid == KS_MIN || kid == KS_MAX) {
+                    let mop = if kid == KS_MIN { OP_MATH_MIN } else { OP_MATH_MAX }
+                    let _ = emit(mut c, mop, dst, arg_base, arg_base + 1u8)
+                } else {
+                    if can_opt_math {
+                        c.prog.code.push(saved_bi_word)
+                    }
+                    let packed = (argc << 24) | (fi & 0x00FF_FFFFu32)
+                    let _ = emit_imm(mut c, OP_CALL_METHOD, dst, obj_r, arg_base, packed)
+                }
                 c.next_reg = saved_nr
+                is_bi_math = false
+                is_bi_engine = false
+                is_bi_cursor = false
+            } else if is_bi_engine && (kid == KS_RUNTIME || kid == KS_FRAMETIME) && c.prog.code.len() > 0u64 {
+                c.prog.code.truncate(c.prog.code.len() - 1u64)
+                let eg = if kid == KS_RUNTIME { EG_RUNTIME } else { EG_FRAMETIME }
+                let _ = emit(mut c, OP_ENGINE_GET, dst, eg, 0u8)
+                is_bi_math = false
+                is_bi_engine = false
+                is_bi_cursor = false
+            } else if is_bi_cursor && (kid == KS_X || kid == KS_Y) && c.prog.code.len() >= 3u64 {
+                c.prog.code.truncate(c.prog.code.len() - 3u64)
+                let eg = if kid == KS_X { EG_CURSOR_X } else { EG_CURSOR_Y }
+                let _ = emit(mut c, OP_ENGINE_GET, dst, eg, 0u8)
+                is_bi_math = false
+                is_bi_engine = false
+                is_bi_cursor = false
             } else {
+                let next_cursor = is_bi_engine && kid == KS_CURSOR_POS
                 let _ = emit_imm(mut c, OP_GET_PROP, dst, dst, 0u8, fi)
+                is_bi_math = false
+                is_bi_engine = false
+                is_bi_cursor = next_cursor
             }
             is_simple_ident = false
         } else if k == TK_LBRACK {

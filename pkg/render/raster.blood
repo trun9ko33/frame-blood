@@ -72,26 +72,35 @@ pub fn Framebuffer.new(w: u32, h: u32) -> Framebuffer {
     Framebuffer { w, h, pixels: Vec.filled<u8>(bytes, 0u8) }
 }
 
-/// Clears the framebuffer using `u8x16` SIMD stores (4 RGBA pixels per instruction).
+/// Clears the framebuffer using `u8x32` SIMD stores (8 RGBA pixels per instruction).
 pub fn Framebuffer.clear(mut fb: Framebuffer, color: core.ColorU8) {
     let total = fb.pixels.len()
     let dst = fb.pixels.items.slice_mut(0u64, total)
-    let pat = std.simd.u8x16.from_array([
-        color.r, color.g, color.b, color.a,
-        color.r, color.g, color.b, color.a,
-        color.r, color.g, color.b, color.a,
-        color.r, color.g, color.b, color.a,
+    let r = color.r
+    let g = color.g
+    let b = color.b
+    let a = color.a
+    let pat32 = std.simd.u8x32.from_array([
+        r, g, b, a, r, g, b, a, r, g, b, a, r, g, b, a,
+        r, g, b, a, r, g, b, a, r, g, b, a, r, g, b, a,
     ])
     let i: u64 = 0u64
-    while i + 16u64 <= total {
-        pat.store_slice(mut dst, i)
+    while i + 32u64 <= total {
+        pat32.store_slice(mut dst, i)
+        i += 32u64
+    }
+    if i + 16u64 <= total {
+        let pat16 = std.simd.u8x16.from_array([
+            r, g, b, a, r, g, b, a, r, g, b, a, r, g, b, a,
+        ])
+        pat16.store_slice(mut dst, i)
         i += 16u64
     }
     while i + 3u64 < total {
-        dst[i] = color.r
-        dst[i + 1u64] = color.g
-        dst[i + 2u64] = color.b
-        dst[i + 3u64] = color.a
+        dst[i] = r
+        dst[i + 1u64] = g
+        dst[i + 2u64] = b
+        dst[i + 3u64] = a
         i += 4u64
     }
 }
@@ -286,6 +295,35 @@ pub fn Framebuffer.draw_mesh(
     }
 }
 
+@inline
+priv fn div255_u32(x: u32) -> u32 {
+    let t = x + 128u32
+    (t + (t >> 8u32)) >> 8u32
+}
+
+@inline
+priv fn blend_normal_u8(mut dst: [u8], off: u64, sr: u32, sg: u32, sb: u32, sa: u32) {
+    if sa == 0u32 { return }
+    if sa == 255u32 {
+        let da = dst[off + 3u64].to_u32()
+        dst[off] = sr.to_u8()
+        dst[off + 1u64] = sg.to_u8()
+        dst[off + 2u64] = sb.to_u8()
+        let _ = da
+        dst[off + 3u64] = 255u8
+        return
+    }
+    let inv = 255u32 - sa
+    let dr = dst[off].to_u32()
+    let dg = dst[off + 1u64].to_u32()
+    let db = dst[off + 2u64].to_u32()
+    let da = dst[off + 3u64].to_u32()
+    dst[off] = div255_u32(sr * sa + dr * inv).to_u8()
+    dst[off + 1u64] = div255_u32(sg * sa + dg * inv).to_u8()
+    dst[off + 2u64] = div255_u32(sb * sa + db * inv).to_u8()
+    dst[off + 3u64] = (sa + div255_u32(da * inv)).to_u8()
+}
+
 /// Rasterizes particle sprite/trail/rope instances using rotated/tapered quad corners.
 pub fn Framebuffer.draw_particles(
     mut fb: Framebuffer,
@@ -293,13 +331,169 @@ pub fn Framebuffer.draw_particles(
     tex: TextureRgba,
     blend: BlendMode,
 ) {
+    if fb.w == 0u32 || fb.h == 0u32 { return }
+    let use_fast_normal = blend == .Normal
+    let tw = tex.w
+    let th = tex.h
+    let has_tex = tw > 0u32 && th > 0u32
+    let tw_m1_f = if has_tex { (tw - 1u32).to_f32() } else { 0.0 }
+    let th_m1_f = if has_tex { (th - 1u32).to_f32() } else { 0.0 }
+    let tw_u64 = tw.to_u64()
+    let fb_w_i = fb.w.to_i32()
+    let fb_h_i = fb.h.to_i32()
+    let fb_w_f = fb.w.to_f32()
+    let fb_h_f = fb.h.to_f32()
+    let fb_w_u64 = fb.w.to_u64()
+    let tpix = tex.pixels.view_of()
+    let tlen = tpix.len()
+
+    if use_fast_normal {
+        let any_rope = false
+        let dst = fb.pixels.items.slice_mut(0u64, fb.pixels.len())
+        for i in 0u64..insts.len() {
+            let it = insts[i]
+            if it.kind_taper >= 1.5 {
+                any_rope = true
+                continue
+            }
+            let up_x = it.dir_x
+            let up_y = it.dir_y
+            let rt_x = up_y
+            let rt_y = -up_x
+            let ca = clamp01(it.a)
+            let tint_a = (ca * 255.0 + 0.5).to_u32()
+            if tint_a == 0u32 { continue }
+            let w_f = it.width
+            let h_f = it.height
+            if w_f <= 0.0 || h_f <= 0.0 { continue }
+            let tint_r = (clamp01(it.r) * 255.0 + 0.5).to_u32()
+            let tint_g = (clamp01(it.g) * 255.0 + 0.5).to_u32()
+            let tint_b = (clamp01(it.b) * 255.0 + 0.5).to_u32()
+            let hw = w_f * 0.5
+            let hh = h_f * 0.5
+            let du = (it.u1 - it.u0) / w_f
+            let dv = (it.v1 - it.v0) / h_f
+            let axis_aligned = core.abs_f32(up_x) < 1e-4 && up_y > 0.9999
+            if axis_aligned {
+                let x0 = core.max_f32(0.0, core.floor_f32(it.pos_x - hw)).to_i32()
+                let y0 = core.max_f32(0.0, core.floor_f32(it.pos_y - hh)).to_i32()
+                let x1 = core.min_f32(fb_w_f, core.ceil_f32(it.pos_x + hw)).to_i32()
+                let y1 = core.min_f32(fb_h_f, core.ceil_f32(it.pos_y + hh)).to_i32()
+                if x1 <= x0 || y1 <= y0 { continue }
+                let du_fp = (du * tw_m1_f * 65536.0).to_i64()
+                let dv_fp = (-dv * th_m1_f * 65536.0).to_i64()
+                let u_start_f = (it.u0 + (x0.to_f32() + 0.5 - (it.pos_x - hw)) * du) * tw_m1_f
+                let v_start_f = (it.v0 + ((it.pos_y + hh) - (y0.to_f32() + 0.5)) * dv) * th_m1_f
+                let v_fp = (v_start_f * 65536.0).to_i64()
+                let u0_fp = (u_start_f * 65536.0).to_i64()
+                let max_tx = if has_tex { (tw - 1u32).to_u64() } else { 0u64 }
+                let max_ty = if has_tex { (th - 1u32).to_u64() } else { 0u64 }
+                let py = y0
+                while py < y1 {
+                    let row_off = py.to_u64() * fb_w_u64
+                    let ty_i = (v_fp + 32768i64) >> 16i64
+                    let ty_u = if !has_tex { 0u64 } else if ty_i < 0i64 { 0u64 } else if ty_i.to_u64() > max_ty { max_ty } else { ty_i.to_u64() }
+                    let trow_off = ty_u * tw_u64
+                    let u_fp = u0_fp
+                    let px = x0
+                    while px < x1 {
+                        let off = (row_off + px.to_u64()) * 4u64
+                        if has_tex {
+                            let tx_i = (u_fp + 32768i64) >> 16i64
+                            let tx_u = if tx_i < 0i64 { 0u64 } else if tx_i.to_u64() > max_tx { max_tx } else { tx_i.to_u64() }
+                            let toff = (trow_off + tx_u) * 4u64
+                            if toff + 3u64 < tlen {
+                                let sr = div255_u32(tpix[toff].to_u32() * tint_r)
+                                let sg = div255_u32(tpix[toff + 1u64].to_u32() * tint_g)
+                                let sb = div255_u32(tpix[toff + 2u64].to_u32() * tint_b)
+                                let sa = div255_u32(tpix[toff + 3u64].to_u32() * tint_a)
+                                blend_normal_u8(mut dst, off, sr, sg, sb, sa)
+                            } else {
+                                blend_normal_u8(mut dst, off, tint_r, tint_g, tint_b, tint_a)
+                            }
+                        } else {
+                            blend_normal_u8(mut dst, off, tint_r, tint_g, tint_b, tint_a)
+                        }
+                        u_fp += du_fp
+                        px += 1i32
+                    }
+                    v_fp += dv_fp
+                    py += 1i32
+                }
+                continue
+            }
+            // Rotated sprite fast path: step local quad coords (lx, ly) directly with fixed-point UVs.
+            let ext_x = core.abs_f32(rt_x) * hw + core.abs_f32(up_x) * hh
+            let ext_y = core.abs_f32(rt_y) * hw + core.abs_f32(up_y) * hh
+            let min_x = core.max_f32(0.0, core.floor_f32(it.pos_x - ext_x)).to_i32()
+            let min_y = core.max_f32(0.0, core.floor_f32(it.pos_y - ext_y)).to_i32()
+            let max_x = core.min_f32(fb_w_f, core.ceil_f32(it.pos_x + ext_x)).to_i32()
+            let max_y = core.min_f32(fb_h_f, core.ceil_f32(it.pos_y + ext_y)).to_i32()
+            if max_x <= min_x || max_y <= min_y || min_x >= fb_w_i || min_y >= fb_h_i { continue }
+            let hw_fp = (hw * 65536.0).to_i64()
+            let hh_fp = (hh * 65536.0).to_i64()
+            let rt_x_fp = (rt_x * 65536.0).to_i64()
+            let rt_y_fp = (rt_y * 65536.0).to_i64()
+            let up_x_fp = (up_x * 65536.0).to_i64()
+            let up_y_fp = (up_y * 65536.0).to_i64()
+            let start_dx = min_x.to_f32() + 0.5 - it.pos_x
+            let start_dy = min_y.to_f32() + 0.5 - it.pos_y
+            let lx_row = ((start_dx * rt_x + start_dy * rt_y) * 65536.0).to_i64()
+            let ly_row = ((start_dx * up_x + start_dy * up_y) * 65536.0).to_i64()
+            let inv_w_tw = if has_tex { ((it.u1 - it.u0) / w_f) * tw_m1_f } else { 0.0 }
+            let inv_h_th = if has_tex { ((it.v1 - it.v0) / h_f) * th_m1_f } else { 0.0 }
+            let max_tx = if has_tex { (tw - 1u32).to_u64() } else { 0u64 }
+            let max_ty = if has_tex { (th - 1u32).to_u64() } else { 0u64 }
+            let py = min_y
+            while py < max_y {
+                let row_off = py.to_u64() * fb_w_u64
+                let lx = lx_row
+                let ly = ly_row
+                let px = min_x
+                while px < max_x {
+                    if lx >= -hw_fp && lx <= hw_fp && ly >= -hh_fp && ly <= hh_fp {
+                        let off = (row_off + px.to_u64()) * 4u64
+                        if has_tex {
+                            let u_f = it.u0 * tw_m1_f + ((lx + hw_fp).to_f32() * (1.0 / 65536.0)) * inv_w_tw
+                            let v_f = it.v0 * th_m1_f + ((hh_fp - ly).to_f32() * (1.0 / 65536.0)) * inv_h_th
+                            let tx_i = (u_f + 0.5).to_i64()
+                            let ty_i = (v_f + 0.5).to_i64()
+                            let tx_u = if tx_i < 0i64 { 0u64 } else if tx_i.to_u64() > max_tx { max_tx } else { tx_i.to_u64() }
+                            let ty_u = if ty_i < 0i64 { 0u64 } else if ty_i.to_u64() > max_ty { max_ty } else { ty_i.to_u64() }
+                            let toff = (ty_u * tw_u64 + tx_u) * 4u64
+                            if toff + 3u64 < tlen {
+                                let sr = div255_u32(tpix[toff].to_u32() * tint_r)
+                                let sg = div255_u32(tpix[toff + 1u64].to_u32() * tint_g)
+                                let sb = div255_u32(tpix[toff + 2u64].to_u32() * tint_b)
+                                let sa = div255_u32(tpix[toff + 3u64].to_u32() * tint_a)
+                                blend_normal_u8(mut dst, off, sr, sg, sb, sa)
+                            } else {
+                                blend_normal_u8(mut dst, off, tint_r, tint_g, tint_b, tint_a)
+                            }
+                        } else {
+                            blend_normal_u8(mut dst, off, tint_r, tint_g, tint_b, tint_a)
+                        }
+                    }
+                    lx += rt_x_fp
+                    ly += up_x_fp
+                    px += 1i32
+                }
+                lx_row += rt_y_fp
+                ly_row += up_y_fp
+                py += 1i32
+            }
+        }
+        if !any_rope { return }
+    }
+
     for i in 0u64..insts.len() {
         let it = insts[i]
+        let is_rope = it.kind_taper >= 1.5
+        if use_fast_normal && !is_rope { continue }
         let up_x = it.dir_x
         let up_y = it.dir_y
         let rt_x = up_y
         let rt_y = -up_x
-        let is_rope = it.kind_taper >= 1.5
         let taper = if is_rope { core.max_f32(0.0, it.kind_taper - 2.0) } else { 1.0 }
         let hw0 = it.width * 0.5
         let hw1 = hw0 * taper

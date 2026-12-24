@@ -126,8 +126,7 @@ priv fn tex_step(blobs: [Vec<u8>], mut unp_buf: [u8], mut dst_buf: [u8]) -> u64 
     for i in 0u64..blobs.len() {
         let raw = blobs[i].view_of()
         let len = try {
-            let tf = pkg.TexFile.parse(raw)?
-            pkg.TexFile.decode_mipmap_rgba_into(tf, raw, 0u32, 0u32, mut unp_buf, mut dst_buf)?.bytes_written
+            pkg.decode_first_mipmap_rgba_into(raw, mut unp_buf, mut dst_buf)?.bytes_written
         } catch { _ => 0u64 }
         sum = sum + len
         let k: u64 = 0u64
@@ -148,11 +147,13 @@ priv fn bench_pkg_tex(fx: str, iters: u64, warmup: u64) -> str needs { std.sys.F
         let nm = TEX_NAMES[i]
         let b = try { std.sys.Fs.read("$fx/tex/$nm")? } catch { _ => return "{}" }
         let (u_l, d_l) = try {
-            let tf = pkg.TexFile.parse(b.view_of())?
-            match tf.mipmap_meta(0u32, 0u32) {
-                .Some(m) => ((if m.decompressed_bytes > 0u64 { m.decompressed_bytes } else { m.data_len }), m.width.to_u64() * m.height.to_u64() * 4u64),
-                .None => (0u64, 0u64)
-            }
+            let info = pkg.parse_tex_mip0_meta(b.view_of())?
+            let m = info.mip
+            let needs_scratch = m.was_lz4_compressed && (info.format != .Rgba8888 || info.free_image_format >= 0i32)
+            let scratch_len = if needs_scratch {
+                if m.decompressed_bytes > 0u64 { m.decompressed_bytes } else { m.data_len }
+            } else { 0u64 }
+            (scratch_len, m.width.to_u64() * m.height.to_u64() * 4u64)
         } catch { _ => (0u64, 0u64) }
         if u_l > max_unp { max_unp = u_l }
         if d_l > max_dst { max_dst = d_l }
@@ -172,7 +173,7 @@ priv fn bench_pkg_tex(fx: str, iters: u64, warmup: u64) -> str needs { std.sys.F
         r.samples.push(std.perf.now_ns() - t0)
     }
     r.stop()
-    rec_to_json("pkg-tex", iters, warmup, total_out, r, "pkg.TexFile.parse + decode_mipmap_rgba_into (SIMD LZ4+DXT1/3/5, reused scratch buffers) across 10 .tex fixtures")
+    rec_to_json("pkg-tex", iters, warmup, total_out, r, "pkg.decode_first_mipmap_rgba_into (SIMD LZ4+DXT1/3/5 direct RGBA bypass, minimal scratch buffers) across 10 .tex fixtures")
 }
 
 // --- 3. pkg-mdl ---
@@ -369,6 +370,7 @@ priv fn make_11_particle_pools() -> Vec<render.ParticlePool> {
         op.size_start_mult = 0.8
         op.size_end_mult = 1.4
         op.osc_alpha_enabled = true
+        op.osc_alpha_amp = 0.25
         if !is_rope {
             op.color_change_enabled = true
             op.color_end = core.Vec3.new(0.2, 0.6, 1.0)
@@ -431,7 +433,7 @@ priv fn bench_puppet(fx: str, iters: u64, warmup: u64) -> str needs { std.sys.Fs
         })
     }
     let rig = make_bench_puppet_rig()
-    let out_v: Vec<render.SkinnedVertexOut> = Vec.filled<render.SkinnedVertexOut>(vcnt, render.SkinnedVertexOut {})
+    let mesh = render.SkinnedMeshSoA.from_verts(in_v.view_of())
     let std140: Vec<u8> = Vec.filled<u8>(21u64 * 64u64, 0u8)
     let bw: Vec<f32> = Vec.filled<f32>(4u64, 0.0)
     let ovr: [f32; 1] = [1.0]
@@ -444,8 +446,8 @@ priv fn bench_puppet(fx: str, iters: u64, warmup: u64) -> str needs { std.sys.Fs
             rig.evaluate_pose(t, ovr[0..1])
             let _ = rig.evaluate_blend_weights(t, ovr[0..1], mut bw.items.slice_mut(0u64, 4u64))
             let _ = try { rig.pack_skin_std140(mut std140.items.slice_mut(0u64, 21u64 * 64u64))? } catch { _ => 0u64 }
-            let _ = rig.skin_vertices_simd(in_v.view_of(), mut out_v.items.slice_mut(0u64, vcnt))
-            sum = sum + out_v[0u64].pos.x + out_v[vcnt - 1u64].pos.y
+            let _ = rig.skin_mesh_soa(mut mesh)
+            sum = sum + mesh.out_px[0u64] + mesh.out_py[vcnt - 1u64]
             t = t + 1.0 / 60.0
         }
         r.last_ck = black_box_u64(core.abs_f32(sum).to_bits().to_u64())
@@ -459,15 +461,15 @@ priv fn bench_puppet(fx: str, iters: u64, warmup: u64) -> str needs { std.sys.Fs
             rig.evaluate_pose(t, ovr[0..1])
             let _ = rig.evaluate_blend_weights(t, ovr[0..1], mut bw.items.slice_mut(0u64, 4u64))
             let _ = try { rig.pack_skin_std140(mut std140.items.slice_mut(0u64, 21u64 * 64u64))? } catch { _ => 0u64 }
-            let _ = rig.skin_vertices_simd(in_v.view_of(), mut out_v.items.slice_mut(0u64, vcnt))
-            sum = sum + out_v[0u64].pos.x + out_v[vcnt - 1u64].pos.y
+            let _ = rig.skin_mesh_soa(mut mesh)
+            sum = sum + mesh.out_px[0u64] + mesh.out_py[vcnt - 1u64]
             t = t + 1.0 / 60.0
         }
         r.last_ck = black_box_u64(core.abs_f32(sum).to_bits().to_u64())
         r.samples.push(std.perf.now_ns() - t0)
     }
     r.stop()
-    rec_to_json("render-puppet", iters, warmup, vcnt * frames * 12u64, r, "render.PuppetRig 21-bone pose+blend+std140 + skin_vertices_simd 4096v x 1000 frames (0 alloc)")
+    rec_to_json("render-puppet", iters, warmup, vcnt * frames * 12u64, r, "render.PuppetRig 21-bone topo+blend+std140 + AVX2 SoA skin_mesh_soa 4096v x 1000 frames (0 alloc)")
 }
 
 // --- 8. render-live2d ---
@@ -672,13 +674,21 @@ priv fn audio_step(mut sa: audio.SpectrumAnalyzer, pcm: [f32], steps: u64) -> u6
     sum.to_bits()
 }
 
-priv fn bench_audio(fx: str, iters: u64, warmup: u64) -> str needs { std.sys.Fs } {
-    let raw = try { std.sys.Fs.read("$fx/audio/sine_peaks_48k_stereo_10s.f32")? } catch { _ => return "{}" }
-    let n_f32 = raw.len() / 4u64
+priv fn load_audio_pcm(fx: str) -> (Vec<f32>, u64) needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read("$fx/audio/sine_peaks_48k_stereo_10s.f32")? } catch { _ => return ([], 0u64) }
+    let raw_len = raw.len()
+    let n_f32 = raw_len / 4u64
     let pcm: Vec<f32> = Vec.with_capacity<f32>(n_f32)
     for i in 0u64..n_f32 {
         pcm.push(std.f32.from_bits(std.bytes.load_u32_le(raw.view_of(), i * 4u64)))
     }
+    (pcm, raw_len)
+}
+
+priv fn bench_audio(fx: str, iters: u64, warmup: u64) -> str needs { std.sys.Fs } {
+    let (pcm, raw_len) = load_audio_pcm(fx)
+    if raw_len == 0u64 { return "{}" }
+    let n_f32 = pcm.len()
     let steps = n_f32 / 4096u64
     let sa = audio.SpectrumAnalyzer.new(48000u32)
     let r = BenchRec.new(iters)
@@ -690,7 +700,7 @@ priv fn bench_audio(fx: str, iters: u64, warmup: u64) -> str needs { std.sys.Fs 
         r.samples.push(std.perf.now_ns() - t0)
     }
     r.stop()
-    rec_to_json("audio", iters, warmup, raw.len(), r, "audio.SpectrumAnalyzer 2048-pt f32x4 SIMD FFT + 64-band log spectrum over 10s 48kHz stereo PCM (steady-state, 0 alloc)")
+    rec_to_json("audio", iters, warmup, raw_len, r, "audio.SpectrumAnalyzer two-for-one 2048-pt AVX2 f32x8 FFT + 64-band log spectrum over 10s 48kHz stereo PCM (0 alloc)")
 }
 
 // --- 12. desktop-ui-web-video ---
@@ -740,8 +750,8 @@ priv fn bench_duwv(fx: str, iters: u64, warmup: u64) -> str needs { std.sys.Fs }
         let diff = desktop.compute_topology_diff(topo_a.view_of(), topo_b.view_of())
         acc = acc + (if diff.is_empty() { 0u64 } else { 1u64 })
         acc = acc + (try {
-            let lib = ui.parse_library_json(lib_raw.view_of())?
-            lib.apply_filter(filter)
+            let lib = ui.parse_library_index(lib_raw.view_of())?
+            lib.apply_filter(lib_raw.view_of(), filter)
             let _ = lib.select_item_o1(0u64)
             lib.visible_indices.len()
         } catch { _ => 0u64 })
@@ -771,8 +781,8 @@ priv fn bench_duwv(fx: str, iters: u64, warmup: u64) -> str needs { std.sys.Fs }
         let diff = desktop.compute_topology_diff(topo_a.view_of(), topo_b.view_of())
         acc = acc + (if diff.is_empty() { 0u64 } else { 1u64 })
         acc = acc + (try {
-            let lib = ui.parse_library_json(lib_raw.view_of())?
-            lib.apply_filter(filter)
+            let lib = ui.parse_library_index(lib_raw.view_of())?
+            lib.apply_filter(lib_raw.view_of(), filter)
             let _ = lib.select_item_o1(0u64)
             lib.visible_indices.len()
         } catch { _ => 0u64 })

@@ -545,16 +545,51 @@ pub struct HitArea {
     pub area_id: u32 = 0u32
 }
 
+/// Compact 2D affine transform (`[a b tx; d e ty]`) eliminating 4x4 matrix multiplies in Live2D update.
+@derive(Copy)
+priv struct Affine2D {
+    a: f32 = 1.0
+    b: f32 = 0.0
+    tx: f32 = 0.0
+    d: f32 = 0.0
+    e: f32 = 1.0
+    ty: f32 = 0.0
+}
+
+@inline
+priv fn affine2d_mul(p: Affine2D, l: Affine2D) -> Affine2D {
+    Affine2D {
+        a: p.a * l.a + p.b * l.d,
+        b: p.a * l.b + p.b * l.e,
+        tx: p.a * l.tx + p.b * l.ty + p.tx,
+        d: p.d * l.a + p.e * l.d,
+        e: p.d * l.b + p.e * l.e,
+        ty: p.d * l.tx + p.e * l.ty + p.ty,
+    }
+}
+
 /// Pre-allocated Live2D runtime with zero-alloc steady-state `update(dt)`.
 pub struct Live2DRuntime {
     pub model: Moc3Model
     pub time: f32 = 0.0
     pub param_values: Vec<f32>
     pub param_targets: Vec<f32>
+    priv param_min: Vec<f32>
+    priv param_max: Vec<f32>
     pub part_opacities: Vec<f32>
     pub deformer_mats: Vec<core.Mat4>
+    priv deformer_2d: Vec<Affine2D>
     pub mesh_draw_orders: Vec<f32>
     pub sorted_mesh_indices: Vec<u32>
+    priv mesh_parent_def: Vec<i32>
+    priv mesh_vert_counts: Vec<u64>
+    priv def_is_rot: Vec<u8>
+    priv def_parent: Vec<i32>
+    priv def_origin_x: Vec<f32>
+    priv def_origin_y: Vec<f32>
+    priv def_base_angle: Vec<f32>
+    priv def_angle: Vec<f32>
+    priv def_scale: Vec<f32>
     pub base_verts_x: Vec<f32>
     pub base_verts_y: Vec<f32>
     pub out_verts_x: Vec<f32>
@@ -599,22 +634,49 @@ pub fn Live2DRuntime.new(move model: Moc3Model) -> Live2DRuntime {
 
     let pvals: Vec<f32> = Vec.with_capacity<f32>(np)
     let ptgts: Vec<f32> = Vec.with_capacity<f32>(np)
+    let pmin: Vec<f32> = Vec.with_capacity<f32>(np)
+    let pmax: Vec<f32> = Vec.with_capacity<f32>(np)
     for i in 0u64..np {
-        let d = model.parameters[i].default_val
-        pvals.push(d)
-        ptgts.push(d)
+        let pm = model.parameters[i]
+        pvals.push(pm.default_val)
+        ptgts.push(pm.default_val)
+        pmin.push(pm.min_val)
+        pmax.push(pm.max_val)
     }
     let part_ops: Vec<f32> = Vec.filled<f32>(npart, 1.0)
     let def_mats: Vec<core.Mat4> = Vec.filled<core.Mat4>(ndef, core.Mat4.IDENTITY)
+    let def_2d: Vec<Affine2D> = Vec.filled<Affine2D>(ndef, Affine2D {})
+    let def_is_rot: Vec<u8> = Vec.with_capacity<u8>(ndef)
+    let def_parent: Vec<i32> = Vec.with_capacity<i32>(ndef)
+    let def_ox: Vec<f32> = Vec.with_capacity<f32>(ndef)
+    let def_oy: Vec<f32> = Vec.with_capacity<f32>(ndef)
+    let def_ba: Vec<f32> = Vec.with_capacity<f32>(ndef)
+    let def_a: Vec<f32> = Vec.with_capacity<f32>(ndef)
+    let def_sc: Vec<f32> = Vec.with_capacity<f32>(ndef)
+    for di in 0u64..ndef {
+        let d = model.deformers[di]
+        def_is_rot.push(if d.kind == .Rotation { 1u8 } else { 0u8 })
+        def_parent.push(d.parent_deformer)
+        def_ox.push(d.origin_x)
+        def_oy.push(d.origin_y)
+        def_ba.push(d.base_angle_deg)
+        def_a.push(d.angle_deg)
+        def_sc.push(d.scale)
+    }
     let m_do: Vec<f32> = Vec.with_capacity<f32>(nmesh)
     let sorted: Vec<u32> = Vec.with_capacity<u32>(nmesh)
     let starts: Vec<u64> = Vec.with_capacity<u64>(nmesh)
+    let mpdef: Vec<i32> = Vec.with_capacity<i32>(nmesh)
+    let mvcounts: Vec<u64> = Vec.with_capacity<u64>(nmesh)
     let total_v: u64 = 0u64
     for i in 0u64..nmesh {
-        m_do.push(model.meshes[i].base_draw_order)
+        let mm = model.meshes[i]
+        m_do.push(mm.base_draw_order)
         sorted.push(i.to_u32())
         starts.push(total_v)
-        total_v += model.meshes[i].vertex_count.to_u64()
+        mpdef.push(mm.parent_deformer)
+        mvcounts.push(mm.vertex_count.to_u64())
+        total_v += mm.vertex_count.to_u64()
     }
     let sv = pad_simd4(total_v)
     let bvx: Vec<f32> = Vec.filled<f32>(sv, 0.0)
@@ -659,10 +721,22 @@ pub fn Live2DRuntime.new(move model: Moc3Model) -> Live2DRuntime {
         time: 0.0,
         param_values: pvals,
         param_targets: ptgts,
+        param_min: pmin,
+        param_max: pmax,
         part_opacities: part_ops,
         deformer_mats: def_mats,
+        deformer_2d: def_2d,
         mesh_draw_orders: m_do,
         sorted_mesh_indices: sorted,
+        mesh_parent_def: mpdef,
+        mesh_vert_counts: mvcounts,
+        def_is_rot,
+        def_parent,
+        def_origin_x: def_ox,
+        def_origin_y: def_oy,
+        def_base_angle: def_ba,
+        def_angle: def_a,
+        def_scale: def_sc,
         base_verts_x: bvx,
         base_verts_y: bvy,
         out_verts_x: ovx,
@@ -718,15 +792,13 @@ pub fn Live2DRuntime.set_cursor(mut rt: Live2DRuntime, nx: f32, ny: f32) {
 /// Sets a parameter value directly (clamped to `[min_val, max_val]`).
 pub fn Live2DRuntime.set_param(mut rt: Live2DRuntime, idx: u64, value: f32) {
     if idx >= rt.param_values.len() { return }
-    let p = rt.model.parameters.get_view(idx)
-    let .Some(pm) = p else { return }
-    let clamped = core.clamp_f32(value, pm.min_val, pm.max_val)
+    let clamped = core.clamp_f32(value, rt.param_min[idx], rt.param_max[idx])
     let pv = rt.param_values.items.slice_mut(0u64, rt.param_values.len())
     pv[idx] = clamped
 }
 
-/// Advances eye blink, breath, idle curves, cursor tracking, spring physics, deformers,
-/// SIMD `f32x4` vertex transforms, and draw-order sorting with zero heap allocations.
+/// Advances eye blink, breath, idle curves, cursor tracking, spring physics, compact 2D affine
+/// deformers, SIMD `f32x4` vertex transforms, and draw-order sorting with zero heap allocations.
 pub fn Live2DRuntime.update(mut rt: Live2DRuntime, dt_in: f32) {
     let dt = core.clamp_f32(dt_in, 0.0, 0.1)
     if dt <= 0.0 { return }
@@ -734,6 +806,8 @@ pub fn Live2DRuntime.update(mut rt: Live2DRuntime, dt_in: f32) {
 
     let np = rt.param_values.len()
     let pv = rt.param_values.items.slice_mut(0u64, np)
+    let pmin = rt.param_min.view_of()
+    let pmax = rt.param_max.view_of()
 
     // 1. Auto eye blinking.
     if rt.eye_blink.param_left >= 0i32 || rt.eye_blink.param_right >= 0i32 {
@@ -794,10 +868,9 @@ pub fn Live2DRuntime.update(mut rt: Live2DRuntime, dt_in: f32) {
         }
     }
 
-    // Clamp all parameters to their declared bounds.
+    // Clamp all parameters using flat min/max tables.
     for pi in 0u64..np {
-        let .Some(pm) = rt.model.parameters.get_view(pi) else { continue }
-        pv[pi] = core.clamp_f32(pv[pi], pm.min_val, pm.max_val)
+        pv[pi] = core.clamp_f32(pv[pi], pmin[pi], pmax[pi])
     }
 
     // 5. Pendulum spring physics (`physics3`).
@@ -808,6 +881,9 @@ pub fn Live2DRuntime.update(mut rt: Live2DRuntime, dt_in: f32) {
         let in_y = if cfg.input_param_y >= 0i32 && cfg.input_param_y.to_u64() < np { pv[cfg.input_param_y.to_u64()] * cfg.input_scale } else { 0.0 }
         let steps = if cfg.substeps == 0u32 { 1u32 } else { cfg.substeps }
         let sub_dt = dt / steps.to_f32()
+        let inv_sub_dt = 1.0 / core.max_f32(1e-4, sub_dt)
+        let ax = cfg.gravity_x + cfg.wind_x
+        let ay = cfg.gravity_y + cfg.wind_y
         let nodes = rt.physics_nodes.items.slice_mut(0u64, phys_n)
         for _s in 0u32..steps {
             nodes[0u64].x = in_x
@@ -815,27 +891,24 @@ pub fn Live2DRuntime.update(mut rt: Live2DRuntime, dt_in: f32) {
             for ni in 1u64..phys_n {
                 let prev = nodes[ni - 1u64]
                 let cur = nodes[ni]
-                let ax = cfg.gravity_x + cfg.wind_x
-                let ay = cfg.gravity_y + cfg.wind_y
                 let damp = core.clamp_f32(cur.delay, 0.1, 0.995)
                 let vx = (cur.vel_x + ax * cur.acceleration * sub_dt) * damp
                 let vy = (cur.vel_y + ay * cur.acceleration * sub_dt) * damp
                 let nx = cur.x + vx * sub_dt * cur.mobility
                 let ny = cur.y + vy * sub_dt * cur.mobility
-                // Constrain segment length to `cur.radius`.
                 let dx = nx - prev.x
                 let dy = ny - prev.y
-                let d = core.sqrt_f32(dx * dx + dy * dy)
-                if d > core.EPSILON {
-                    let inv = cur.radius / d
+                let d2 = dx * dx + dy * dy
+                if d2 > core.EPSILON * core.EPSILON {
+                    let inv = cur.radius * core.inv_sqrt_f32(d2)
                     nx = prev.x + dx * inv
                     ny = prev.y + dy * inv
                 } else {
                     nx = prev.x
                     ny = prev.y - cur.radius
                 }
-                cur.vel_x = (nx - cur.x) / core.max_f32(1e-4, sub_dt)
-                cur.vel_y = (ny - cur.y) / core.max_f32(1e-4, sub_dt)
+                cur.vel_x = (nx - cur.x) * inv_sub_dt
+                cur.vel_y = (ny - cur.y) * inv_sub_dt
                 cur.last_x = cur.x
                 cur.last_y = cur.y
                 cur.x = nx
@@ -853,59 +926,75 @@ pub fn Live2DRuntime.update(mut rt: Live2DRuntime, dt_in: f32) {
         }
     }
 
-    // 6. Evaluate deformer hierarchy (Warp sway + Rotation head-turn angle).
-    let ndef = rt.deformer_mats.len()
-    let dm = rt.deformer_mats.items.slice_mut(0u64, ndef)
+    // 6. Evaluate compact 2D affine deformer hierarchy (1 sin_cos + 4 muls vs 3 full Mat4 muls).
+    let ndef = rt.deformer_2d.len()
+    let d2 = rt.deformer_2d.items.slice_mut(0u64, ndef)
+    let is_rot = rt.def_is_rot.view_of()
+    let dpar = rt.def_parent.view_of()
+    let dox = rt.def_origin_x.view_of()
+    let doy = rt.def_origin_y.view_of()
+    let dba = rt.def_base_angle.view_of()
+    let da = rt.def_angle.view_of()
+    let dsc = rt.def_scale.view_of()
     let angle_x = if rt.look_param_x >= 0i32 && rt.look_param_x.to_u64() < np { pv[rt.look_param_x.to_u64()] } else { 0.0 }
     let angle_y = if rt.look_param_y >= 0i32 && rt.look_param_y.to_u64() < np { pv[rt.look_param_y.to_u64()] } else { 0.0 }
     let angle_z = if rt.look_param_z >= 0i32 && rt.look_param_z.to_u64() < np { pv[rt.look_param_z.to_u64()] } else { 0.0 }
     let breath_v = if rt.breath_param >= 0i32 && rt.breath_param.to_u64() < np { pv[rt.breath_param.to_u64()] } else { 0.0 }
+    let bs = 1.0 + breath_v * 0.015
 
     for di in 0u64..ndef {
-        let .Some(def) = rt.model.deformers.get_view(di) else { continue }
-        let local = if def.kind == .Rotation {
-            let rad = (def.base_angle_deg + def.angle_deg + angle_z * 0.35) * core.DEG_TO_RAD
-            let t_in = core.Mat4.translation(-def.origin_x, -def.origin_y, 0.0)
-            let rz = core.Mat4.rotation_z(rad)
-            let sc = core.Mat4.scale(def.scale, def.scale, 1.0)
-            let t_out = core.Mat4.translation(def.origin_x + angle_x * 0.002, def.origin_y + angle_y * 0.002, 0.0)
-            core.mul_mat4_mat4(t_out, core.mul_mat4_mat4(rz, core.mul_mat4_mat4(sc, t_in)))
+        let local = if is_rot[di] != 0u8 {
+            let ox = dox[di]
+            let oy = doy[di]
+            let s0 = dsc[di]
+            let rad = (dba[di] + da[di] + angle_z * 0.35) * core.DEG_TO_RAD
+            let (sn, cs) = core.sin_cos_f32(rad)
+            let a = cs * s0
+            let b = -sn * s0
+            let d = sn * s0
+            let e = cs * s0
+            Affine2D {
+                a, b,
+                tx: ox + angle_x * 0.002 - (a * ox + b * oy),
+                d, e,
+                ty: oy + angle_y * 0.002 - (d * ox + e * oy),
+            }
         } else {
-            // Warp deformer root parallax + breathing scale.
-            let bs = 1.0 + breath_v * 0.015
-            let t_m = core.Mat4.translation(angle_x * 0.001, angle_y * 0.001, 0.0)
-            core.mul_mat4_mat4(t_m, core.Mat4.scale(1.0, bs, 1.0))
+            Affine2D {
+                a: 1.0, b: 0.0, tx: angle_x * 0.001,
+                d: 0.0, e: bs, ty: angle_y * 0.001,
+            }
         }
-        if def.parent_deformer >= 0i32 && def.parent_deformer.to_u64() < di {
-            dm[di] = core.mul_mat4_mat4(dm[def.parent_deformer.to_u64()], local)
+        let par = dpar[di]
+        if par >= 0i32 && par.to_u64() < di {
+            d2[di] = affine2d_mul(d2[par.to_u64()], local)
         } else {
-            dm[di] = local
+            d2[di] = local
         }
     }
 
-    // 7. Transform ArtMesh vertices in 4-wide SIMD `f32x4` lanes.
-    let nmesh = rt.model.meshes.len()
+    // 7. Transform ArtMesh vertices in 4-wide SIMD `f32x4` lanes using flat mesh tables.
+    let nmesh = rt.mesh_vert_counts.len()
     let sv = rt.simd_verts
     let bvx = rt.base_verts_x.view_of()
     let bvy = rt.base_verts_y.view_of()
     let ovx = rt.out_verts_x.items.slice_mut(0u64, sv)
     let ovy = rt.out_verts_y.items.slice_mut(0u64, sv)
+    let mpdef = rt.mesh_parent_def.view_of()
+    let mvcounts = rt.mesh_vert_counts.view_of()
+    let mstarts = rt.mesh_vert_starts.view_of()
 
     for mi in 0u64..nmesh {
-        let .Some(m) = rt.model.meshes.get_view(mi) else { continue }
-        let vs = rt.mesh_vert_starts[mi]
-        let vc = m.vertex_count.to_u64()
-        let mat = if m.parent_deformer >= 0i32 && m.parent_deformer.to_u64() < ndef {
-            dm[m.parent_deformer.to_u64()]
-        } else {
-            core.Mat4.IDENTITY
-        }
-        let vm00 = std.simd.f32x4.splat(mat.c0.x)
-        let vm01 = std.simd.f32x4.splat(mat.c1.x)
-        let vm03 = std.simd.f32x4.splat(mat.c3.x)
-        let vm10 = std.simd.f32x4.splat(mat.c0.y)
-        let vm11 = std.simd.f32x4.splat(mat.c1.y)
-        let vm13 = std.simd.f32x4.splat(mat.c3.y)
+        let vs = mstarts[mi]
+        let vc = mvcounts[mi]
+        let pd = mpdef[mi]
+        let aff = if pd >= 0i32 && pd.to_u64() < ndef { d2[pd.to_u64()] } else { Affine2D {} }
+        let vm00 = std.simd.f32x4.splat(aff.a)
+        let vm01 = std.simd.f32x4.splat(aff.b)
+        let vm03 = std.simd.f32x4.splat(aff.tx)
+        let vm10 = std.simd.f32x4.splat(aff.d)
+        let vm11 = std.simd.f32x4.splat(aff.e)
+        let vm13 = std.simd.f32x4.splat(aff.ty)
 
         let k: u64 = 0u64
         while k + 4u64 <= vc {
@@ -922,26 +1011,33 @@ pub fn Live2DRuntime.update(mut rt: Live2DRuntime, dt_in: f32) {
             let off = vs + k
             let vx = bvx[off]
             let vy = bvy[off]
-            ovx[off] = mat.c0.x * vx + mat.c1.x * vy + mat.c3.x
-            ovy[off] = mat.c0.y * vx + mat.c1.y * vy + mat.c3.y
+            ovx[off] = aff.a * vx + aff.b * vy + aff.tx
+            ovy[off] = aff.d * vx + aff.e * vy + aff.ty
             k += 1u64
         }
     }
 
-    // 8. Insertion sort `sorted_mesh_indices` by `mesh_draw_orders` (O(N) steady state, 0 alloc).
-    let ord = rt.sorted_mesh_indices.items.slice_mut(0u64, nmesh)
-    let mdo = rt.mesh_draw_orders.view_of()
-    let si: u64 = 1u64
-    while si < nmesh {
-        let key_idx = ord[si]
-        let key_do = mdo[key_idx.to_u64()]
-        let j = si
-        while j > 0u64 && mdo[ord[j - 1u64].to_u64()] > key_do {
-            ord[j] = ord[j - 1u64]
-            j -= 1u64
+    // 8. Draw-order insertion sort (skip swap work when already sorted).
+    if nmesh > 1u64 {
+        let ord = rt.sorted_mesh_indices.items.slice_mut(0u64, nmesh)
+        let mdo = rt.mesh_draw_orders.view_of()
+        let prev_do = mdo[ord[0u64].to_u64()]
+        let si: u64 = 1u64
+        while si < nmesh {
+            let key_idx = ord[si]
+            let key_do = mdo[key_idx.to_u64()]
+            if key_do < prev_do {
+                let j = si
+                while j > 0u64 && mdo[ord[j - 1u64].to_u64()] > key_do {
+                    ord[j] = ord[j - 1u64]
+                    j -= 1u64
+                }
+                ord[j] = key_idx
+            } else {
+                prev_do = key_do
+            }
+            si += 1u64
         }
-        ord[j] = key_idx
-        si += 1u64
     }
 }
 

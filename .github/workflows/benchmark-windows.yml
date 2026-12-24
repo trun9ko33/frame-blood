@@ -1,0 +1,107 @@
+name: Windows x64 CPU/RAM/GPU Benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration_sec:
+        description: "Sampling duration per runtime worker (seconds)"
+        required: false
+        default: "5"
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.21"
+  FRAME_RUST_VERSION: "v3.0.0"
+
+jobs:
+  benchmark-windows-x64:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install LLVM (clang + lld-link)
+        run: |
+          if (-not (Test-Path 'C:\Program Files\LLVM\bin\clang.exe')) {
+            choco install llvm --no-progress -y
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value 'C:\Program Files\LLVM\bin'
+          & 'C:\Program Files\LLVM\bin\clang.exe' --version
+          & 'C:\Program Files\LLVM\bin\lld-link.exe' --version
+
+      - name: Install Blood toolchain
+        run: |
+          $BloodRoot = Join-Path $env:USERPROFILE '.blood'
+          if (Test-Path -LiteralPath $BloodRoot) { Remove-Item -LiteralPath $BloodRoot -Recurse -Force }
+          New-Item -ItemType Directory -Path $BloodRoot -Force | Out-Null
+          $ArchiveName = "blood-$env:BLOOD_VERSION-windows-x86_64.zip"
+          $BaseUrl = "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION"
+          $ZipPath = Join-Path $env:TEMP $ArchiveName
+          $SumsPath = Join-Path $env:TEMP 'blood-SHA256SUMS.txt'
+          $ExtractDir = Join-Path $env:TEMP 'blood-windows-extract'
+          if (Test-Path -LiteralPath $ExtractDir) { Remove-Item -LiteralPath $ExtractDir -Recurse -Force }
+          Invoke-WebRequest -Uri "$BaseUrl/$ArchiveName" -OutFile $ZipPath
+          Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumsPath
+          $ExpectedLine = Get-Content -LiteralPath $SumsPath | Where-Object { $_ -match ("\s+" + [regex]::Escape($ArchiveName) + "$") } | Select-Object -First 1
+          if (-not $ExpectedLine) { throw "Missing checksum entry for $ArchiveName in SHA256SUMS.txt" }
+          $ExpectedHash = ($ExpectedLine -split '\s+')[0].ToLowerInvariant()
+          $ActualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $ZipPath).Hash.ToLowerInvariant()
+          if ($ActualHash -ne $ExpectedHash) {
+            throw "SHA-256 mismatch for ${ArchiveName}: expected $ExpectedHash got $ActualHash"
+          }
+          Expand-Archive -Path $ZipPath -DestinationPath $ExtractDir -Force
+          Copy-Item -Path (Join-Path $ExtractDir '*') -Destination $BloodRoot -Recurse -Force
+          $BloodExe = Get-ChildItem -LiteralPath $BloodRoot -Filter 'blood.exe' -Recurse | Select-Object -First 1
+          if (-not $BloodExe) { throw "blood.exe not found inside downloaded archive" }
+          $Sysroot = Get-ChildItem -LiteralPath $BloodRoot -Filter 'sysroot.k2' -Recurse | Select-Object -First 1
+          if (-not $Sysroot) { throw "std-store/sysroot.k2 not found inside downloaded archive" }
+          Add-Content -Path $env:GITHUB_PATH -Value $BloodExe.DirectoryName
+          Add-Content -Path $env:GITHUB_ENV -Value "BLOOD_STD_STORE=$($Sysroot.DirectoryName)"
+          $env:BLOOD_STD_STORE = $Sysroot.DirectoryName
+          & $BloodExe.FullName --version
+
+      - name: Generate benchmark fixtures
+        run: |
+          python bench\fixtures\generate_fixtures.py
+
+      - name: Build frame-blood Windows x64 binaries
+        run: |
+          .\windows\build-windows.ps1 -SkipTests -OutDir dist\windows-x64
+
+      - name: Download official frame-rust portable release
+        run: |
+          $Url = "https://github.com/aliumutidiz/frame-rust/releases/download/$env:FRAME_RUST_VERSION/frame-rust-$env:FRAME_RUST_VERSION-win64-portable.zip"
+          $Zip = Join-Path $env:TEMP 'frame-rust-portable.zip'
+          $Extract = Join-Path $env:TEMP 'frame-rust-extract'
+          if (Test-Path -LiteralPath $Extract) { Remove-Item -LiteralPath $Extract -Recurse -Force }
+          Invoke-WebRequest -Uri $Url -OutFile $Zip
+          Expand-Archive -Path $Zip -DestinationPath $Extract -Force
+          $FrExe = Get-ChildItem -LiteralPath $Extract -Filter 'frame-rust.exe' -Recurse | Select-Object -First 1
+          if (-not $FrExe) { throw "frame-rust.exe not found inside downloaded archive" }
+          Write-Host "frame-rust dir: $($FrExe.DirectoryName)"
+          Add-Content -Path $env:GITHUB_ENV -Value "FRAME_RUST_DIR=$($FrExe.DirectoryName)"
+
+      - name: Run side-by-side Windows CPU / RAM / GPU benchmark
+        run: |
+          $Dur = [int]"${{ github.event.inputs.duration_sec || '5' }}"
+          if ($Dur -lt 2) { $Dur = 5 }
+          .\windows\bench-windows.ps1 `
+            -BloodDir dist\windows-x64 `
+            -RustDir $env:FRAME_RUST_DIR `
+            -DurationSec $Dur `
+            -TargetFps @(30, 60) `
+            -OutJson bench-windows-results.json
+          Get-Content -LiteralPath bench-windows-results.json
+
+      - name: Upload Windows benchmark JSON artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-windows-results
+          path: bench-windows-results.json
+          if-no-files-found: error

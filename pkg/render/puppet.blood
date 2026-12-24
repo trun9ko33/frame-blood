@@ -181,47 +181,93 @@ priv fn sample_scalar_track(track: ScalarTrack, frame: f32) -> Option<f32> {
     .Some(core.lerp_f32(track.values[idx0], track.values[idx1], frac))
 }
 
-priv fn compute_world_pose(
-    parents: [i32],
-    locals: [core.Mat4],
-    mut world_out: [core.Mat4],
-    mut visit: [u8],
-) {
-    let n = parents.len()
-    for i in 0u64..n {
-        visit[i] = 0u8
+/// Compact 4x3 column-major affine skinning matrix (48 bytes, zero wasted 4th row).
+@repr(C)
+@derive(Copy)
+pub struct BoneMat3x4 {
+    pub c0x: f32 = 1.0
+    pub c0y: f32 = 0.0
+    pub c0z: f32 = 0.0
+    pub c1x: f32 = 0.0
+    pub c1y: f32 = 1.0
+    pub c1z: f32 = 0.0
+    pub c2x: f32 = 0.0
+    pub c2y: f32 = 0.0
+    pub c2z: f32 = 1.0
+    pub c3x: f32 = 0.0
+    pub c3y: f32 = 0.0
+    pub c3z: f32 = 0.0
+}
+
+@inline
+pub fn BoneMat3x4.identity() -> BoneMat3x4 {
+    BoneMat3x4 {
+        c0x: 1.0, c0y: 0.0, c0z: 0.0,
+        c1x: 0.0, c1y: 1.0, c1z: 0.0,
+        c2x: 0.0, c2y: 0.0, c2z: 1.0,
+        c3x: 0.0, c3y: 0.0, c3z: 0.0,
     }
-    // Iterative topological passes handle arbitrary parent ordering with zero recursion/alloc.
+}
+
+@inline
+priv fn mat4_to_3x4(m: core.Mat4) -> BoneMat3x4 {
+    BoneMat3x4 {
+        c0x: m.c0.x, c0y: m.c0.y, c0z: m.c0.z,
+        c1x: m.c1.x, c1y: m.c1.y, c1z: m.c1.z,
+        c2x: m.c2.x, c2y: m.c2.y, c2z: m.c2.z,
+        c3x: m.c3.x, c3y: m.c3.y, c3z: m.c3.z,
+    }
+}
+
+priv fn build_topo_order(parents: [i32]) -> Vec<u64> {
+    let n = parents.len()
+    let visit: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
     let pass: u64 = 0u64
-    while pass < n {
+    while pass < n && order.len() < n {
         let resolved_any = false
         for i in 0u64..n {
             if visit[i] != 0u8 { continue }
             let par = parents[i]
-            if par < 0i32 || par.to_u64() >= n {
-                world_out[i] = locals[i]
-                visit[i] = 2u8
-                resolved_any = true
+            let ready = if par < 0i32 || par.to_u64() >= n {
+                true
             } else {
                 let p_idx = par.to_u64()
-                if p_idx == i {
-                    world_out[i] = locals[i]
-                    visit[i] = 2u8
-                    resolved_any = true
-                } else if visit[p_idx] == 2u8 {
-                    world_out[i] = core.mul_mat4_mat4(world_out[p_idx], locals[i])
-                    visit[i] = 2u8
-                    resolved_any = true
-                }
+                p_idx == i || visit[p_idx] == 2u8
+            }
+            if ready {
+                visit[i] = 2u8
+                order.push(i)
+                resolved_any = true
             }
         }
         if !resolved_any { break }
         pass += 1u64
     }
-    // Fallback for any malformed cyclic parent link.
     for i in 0u64..n {
         if visit[i] == 0u8 {
+            order.push(i)
+        }
+    }
+    order
+}
+
+@inline
+priv fn compute_world_pose_topo(
+    parents: [i32],
+    topo_order: [u64],
+    locals: [core.Mat4],
+    mut world_out: [core.Mat4],
+) {
+    let n = parents.len()
+    for ti in 0u64..topo_order.len() {
+        let i = topo_order[ti]
+        let par = parents[i]
+        if par < 0i32 || par.to_u64() >= n || par.to_u64() == i {
             world_out[i] = locals[i]
+        } else {
+            let p_idx = par.to_u64()
+            world_out[i] = core.mul_mat4_mat4(world_out[p_idx], locals[i])
         }
     }
 }
@@ -229,6 +275,7 @@ priv fn compute_world_pose(
 /// Pre-allocated runtime evaluator for a skinned `.mdl` puppet rig.
 pub struct PuppetRig {
     pub parents: Vec<i32>
+    pub topo_order: Vec<u64>
     pub inv_bind_world: Vec<core.Mat4>
     pub default_local_trs: Vec<BoneTrs>
     pub attachments: Vec<AttachmentDef>
@@ -241,6 +288,7 @@ pub struct PuppetRig {
     pub local_mats: Vec<core.Mat4>
     pub world_pose: Vec<core.Mat4>
     pub skin_mats: Vec<core.Mat4>
+    pub skin_3x4: Vec<BoneMat3x4>
     pub visit_state: Vec<u8>
 }
 
@@ -261,13 +309,13 @@ pub fn PuppetRig.new(
         default_trs.push(decompose_mat4_trs(base_m))
     }
 
+    let topo_order = build_topo_order(parents.view_of())
     let bind_world: Vec<core.Mat4> = Vec.filled<core.Mat4>(n, core.Mat4.IDENTITY)
-    let visit: Vec<u8> = Vec.filled<u8>(n, 0u8)
-    compute_world_pose(
+    compute_world_pose_topo(
         parents.view_of(),
+        topo_order.view_of(),
         bind_locals.view_of(),
         mut bind_world.items.slice_mut(0u64, n),
-        mut visit.items.slice_mut(0u64, n),
     )
 
     let inv_bind: Vec<core.Mat4> = Vec.with_capacity<core.Mat4>(n)
@@ -284,6 +332,7 @@ pub fn PuppetRig.new(
 
     PuppetRig {
         parents,
+        topo_order,
         inv_bind_world: inv_bind,
         default_local_trs: default_trs,
         attachments,
@@ -294,6 +343,7 @@ pub fn PuppetRig.new(
         local_mats: Vec.filled<core.Mat4>(n, core.Mat4.IDENTITY),
         world_pose: Vec.filled<core.Mat4>(n, core.Mat4.IDENTITY),
         skin_mats: Vec.filled<core.Mat4>(n, core.Mat4.IDENTITY),
+        skin_3x4: Vec.filled<BoneMat3x4>(n, BoneMat3x4.identity()),
         visit_state: Vec.filled<u8>(n, 0u8),
     }
 }
@@ -356,12 +406,14 @@ pub fn PuppetRig.evaluate_pose(mut rig: PuppetRig, time_sec: f32, blend_override
     }
 
     let wp = rig.world_pose.items.slice_mut(0u64, n)
-    let vs = rig.visit_state.items.slice_mut(0u64, n)
-    compute_world_pose(rig.parents.view_of(), lm, mut wp, mut vs)
+    compute_world_pose_topo(rig.parents.view_of(), rig.topo_order.view_of(), lm, mut wp)
 
     let sm = rig.skin_mats.items.slice_mut(0u64, n)
+    let s34 = rig.skin_3x4.items.slice_mut(0u64, n)
     for i in 0u64..n {
-        sm[i] = core.mul_mat4_mat4(wp[i], rig.inv_bind_world[i])
+        let m = core.mul_mat4_mat4(wp[i], rig.inv_bind_world[i])
+        sm[i] = m
+        s34[i] = mat4_to_3x4(m)
     }
 }
 
@@ -456,99 +508,368 @@ pub fn PuppetRig.evaluate_bone_alphas(
     }
 }
 
-priv fn write_f32_le(mut dst: [u8], off: u64, v: f32) {
-    let bits = std.f32.to_bits(v)
-    dst[off] = (bits & 0xFFu32).to_u8()
-    dst[off + 1u64] = ((bits >> 8) & 0xFFu32).to_u8()
-    dst[off + 2u64] = ((bits >> 16) & 0xFFu32).to_u8()
-    dst[off + 3u64] = ((bits >> 24) & 0xFFu32).to_u8()
-}
-
-/// Packs evaluated `skin_mats` into GLSL `std140` `mat4x3[BONECOUNT]` (64 bytes/bone, zero alloc).
+/// Packs evaluated `skin_3x4` into GLSL `std140` `mat4x3[BONECOUNT]` (64 bytes/bone, zero alloc).
 pub fn PuppetRig.pack_skin_std140(rig: PuppetRig, mut dst: [u8]) -> u64 fails { Error } {
-    let n = rig.skin_mats.len()
+    let n = rig.skin_3x4.len()
     let needed = n * 64u64
     if dst.len() < needed {
         fail .BufferTooSmall { needed, available: dst.len() }
     }
+    let s34 = rig.skin_3x4.view_of()
     for i in 0u64..n {
-        let m = rig.skin_mats[i]
+        let m = s34[i]
         let b = i * 64u64
-        write_f32_le(mut dst, b + 0u64, m.c0.x)
-        write_f32_le(mut dst, b + 4u64, m.c0.y)
-        write_f32_le(mut dst, b + 8u64, m.c0.z)
-        write_f32_le(mut dst, b + 12u64, 0.0)
-        write_f32_le(mut dst, b + 16u64, m.c1.x)
-        write_f32_le(mut dst, b + 20u64, m.c1.y)
-        write_f32_le(mut dst, b + 24u64, m.c1.z)
-        write_f32_le(mut dst, b + 28u64, 0.0)
-        write_f32_le(mut dst, b + 32u64, m.c2.x)
-        write_f32_le(mut dst, b + 36u64, m.c2.y)
-        write_f32_le(mut dst, b + 40u64, m.c2.z)
-        write_f32_le(mut dst, b + 44u64, 0.0)
-        write_f32_le(mut dst, b + 48u64, m.c3.x)
-        write_f32_le(mut dst, b + 52u64, m.c3.y)
-        write_f32_le(mut dst, b + 56u64, m.c3.z)
-        write_f32_le(mut dst, b + 60u64, 0.0)
+        std.simd.f32x4.from_array([m.c0x, m.c0y, m.c0z, 0.0]).store(mut dst, b + 0u64)
+        std.simd.f32x4.from_array([m.c1x, m.c1y, m.c1z, 0.0]).store(mut dst, b + 16u64)
+        std.simd.f32x4.from_array([m.c2x, m.c2y, m.c2z, 0.0]).store(mut dst, b + 32u64)
+        std.simd.f32x4.from_array([m.c3x, m.c3y, m.c3z, 0.0]).store(mut dst, b + 48u64)
     }
     needed
 }
 
-/// Linear Blend Skinning (LBS) 4-bone SIMD `f32x4` vertex + normal skinning (zero heap alloc).
+/// Padded Structure-of-Arrays (SoA) skinned mesh layout for 8-wide AVX2 vertex skinning.
+pub struct SkinnedMeshSoA {
+    pub vert_count: u64 = 0u64
+    pub simd_cap: u64 = 0u64
+    pub pos_x: Vec<f32>
+    pub pos_y: Vec<f32>
+    pub pos_z: Vec<f32>
+    pub norm_x: Vec<f32>
+    pub norm_y: Vec<f32>
+    pub norm_z: Vec<f32>
+    pub uv_u: Vec<f32>
+    pub uv_v: Vec<f32>
+    pub i0: Vec<u32>
+    pub i1: Vec<u32>
+    pub i2: Vec<u32>
+    pub i3: Vec<u32>
+    pub w0: Vec<f32>
+    pub w1: Vec<f32>
+    pub w2: Vec<f32>
+    pub w3: Vec<f32>
+    pub out_px: Vec<f32>
+    pub out_py: Vec<f32>
+    pub out_pz: Vec<f32>
+    pub out_nx: Vec<f32>
+    pub out_ny: Vec<f32>
+    pub out_nz: Vec<f32>
+    /// Per 8-vertex chunk uniform bone pair (`>= 0` => all 8 verts use `(b0, b1)` with `w2=w3=0`).
+    pub chunk_b0: Vec<i32>
+    pub chunk_b1: Vec<i32>
+}
+
+pub fn SkinnedMeshSoA.from_verts(in_verts: [SkinnedVertexIn]) -> SkinnedMeshSoA {
+    let vn = in_verts.len()
+    let sc = pad_simd8(vn)
+    let chunks = sc >> 3u64
+    let pos_x = Vec.filled<f32>(sc, 0.0)
+    let pos_y = Vec.filled<f32>(sc, 0.0)
+    let pos_z = Vec.filled<f32>(sc, 0.0)
+    let norm_x = Vec.filled<f32>(sc, 0.0)
+    let norm_y = Vec.filled<f32>(sc, 0.0)
+    let norm_z = Vec.filled<f32>(sc, 1.0)
+    let uv_u = Vec.filled<f32>(sc, 0.0)
+    let uv_v = Vec.filled<f32>(sc, 0.0)
+    let i0 = Vec.filled<u32>(sc, 0u32)
+    let i1 = Vec.filled<u32>(sc, 0u32)
+    let i2 = Vec.filled<u32>(sc, 0u32)
+    let i3 = Vec.filled<u32>(sc, 0u32)
+    let w0 = Vec.filled<f32>(sc, 0.0)
+    let w1 = Vec.filled<f32>(sc, 0.0)
+    let w2 = Vec.filled<f32>(sc, 0.0)
+    let w3 = Vec.filled<f32>(sc, 0.0)
+    for i in 0u64..vn {
+        let v = in_verts[i]
+        pos_x[i] = v.pos.x
+        pos_y[i] = v.pos.y
+        pos_z[i] = v.pos.z
+        norm_x[i] = v.normal.x
+        norm_y[i] = v.normal.y
+        norm_z[i] = v.normal.z
+        uv_u[i] = v.uv.x
+        uv_v[i] = v.uv.y
+        i0[i] = v.i0
+        i1[i] = v.i1
+        i2[i] = v.i2
+        i3[i] = v.i3
+        w0[i] = v.w0
+        w1[i] = v.w1
+        w2[i] = v.w2
+        w3[i] = v.w3
+    }
+    let chunk_b0 = Vec.filled<i32>(chunks, -1i32)
+    let chunk_b1 = Vec.filled<i32>(chunks, -1i32)
+    for c in 0u64..chunks {
+        let base = c << 3u64
+        let ref_b0 = i0[base]
+        let ref_b1 = i1[base]
+        let ok = true
+        for lane in 0u64..8u64 {
+            let vi = base + lane
+            if w2[vi] != 0.0 || w3[vi] != 0.0 { ok = false; break }
+            if w0[vi] > 0.0 && i0[vi] != ref_b0 { ok = false; break }
+            if w1[vi] > 0.0 && i1[vi] != ref_b1 { ok = false; break }
+        }
+        if ok {
+            chunk_b0[c] = ref_b0.to_i32()
+            chunk_b1[c] = ref_b1.to_i32()
+        }
+    }
+    SkinnedMeshSoA {
+        vert_count: vn,
+        simd_cap: sc,
+        pos_x, pos_y, pos_z,
+        norm_x, norm_y, norm_z,
+        uv_u, uv_v,
+        i0, i1, i2, i3,
+        w0, w1, w2, w3,
+        out_px: Vec.filled<f32>(sc, 0.0),
+        out_py: Vec.filled<f32>(sc, 0.0),
+        out_pz: Vec.filled<f32>(sc, 0.0),
+        out_nx: Vec.filled<f32>(sc, 0.0),
+        out_ny: Vec.filled<f32>(sc, 0.0),
+        out_nz: Vec.filled<f32>(sc, 1.0),
+        chunk_b0,
+        chunk_b1,
+    }
+}
+
+/// Linear Blend Skinning (LBS) over `SkinnedMeshSoA` using 8-wide AVX2 `f32x8` for uniform 2-bone chunks
+/// and compact `BoneMat3x4` fallback for mixed/3-4 bone chunks (zero heap alloc).
+pub fn PuppetRig.skin_mesh_soa(rig: PuppetRig, mut mesh: SkinnedMeshSoA) -> u64 {
+    let bone_n = rig.skin_3x4.len()
+    let vn = mesh.vert_count
+    if bone_n == 0u64 || vn == 0u64 { return 0u64 }
+    let sc = mesh.simd_cap
+    let chunks = sc >> 3u64
+    let s34 = rig.skin_3x4.view_of()
+
+    let px_s = mesh.pos_x.view_of()
+    let py_s = mesh.pos_y.view_of()
+    let pz_s = mesh.pos_z.view_of()
+    let nx_s = mesh.norm_x.view_of()
+    let ny_s = mesh.norm_y.view_of()
+    let nz_s = mesh.norm_z.view_of()
+    let i0_s = mesh.i0.view_of()
+    let i1_s = mesh.i1.view_of()
+    let i2_s = mesh.i2.view_of()
+    let i3_s = mesh.i3.view_of()
+    let w0_s = mesh.w0.view_of()
+    let w1_s = mesh.w1.view_of()
+    let w2_s = mesh.w2.view_of()
+    let w3_s = mesh.w3.view_of()
+    let cb0 = mesh.chunk_b0.view_of()
+    let cb1 = mesh.chunk_b1.view_of()
+
+    let opx = mesh.out_px.items.slice_mut(0u64, sc)
+    let opy = mesh.out_py.items.slice_mut(0u64, sc)
+    let opz = mesh.out_pz.items.slice_mut(0u64, sc)
+    let onx = mesh.out_nx.items.slice_mut(0u64, sc)
+    let ony = mesh.out_ny.items.slice_mut(0u64, sc)
+    let onz = mesh.out_nz.items.slice_mut(0u64, sc)
+
+    let v_zero = std.simd.f32x8.splat(0.0)
+    let v_one = std.simd.f32x8.splat(1.0)
+    let v_eps2 = std.simd.f32x8.splat(core.EPSILON * core.EPSILON)
+
+    for c in 0u64..chunks {
+        let base = c << 3u64
+        let raw_b0 = cb0[c]
+        if raw_b0 >= 0i32 {
+            let b0 = if raw_b0.to_u64() < bone_n { raw_b0.to_u64() } else { 0u64 }
+            let raw_b1 = cb1[c]
+            let b1 = if raw_b1 >= 0i32 && raw_b1.to_u64() < bone_n { raw_b1.to_u64() } else { 0u64 }
+            let m0 = s34[b0]
+            let m1 = s34[b1]
+
+            let vx = std.simd.f32x8.load_slice(px_s, base)
+            let vy = std.simd.f32x8.load_slice(py_s, base)
+            let vz = std.simd.f32x8.load_slice(pz_s, base)
+            let vnx = std.simd.f32x8.load_slice(nx_s, base)
+            let vny = std.simd.f32x8.load_slice(ny_s, base)
+            let vnz = std.simd.f32x8.load_slice(nz_s, base)
+            let vw0 = std.simd.f32x8.load_slice(w0_s, base)
+            let vw1 = std.simd.f32x8.load_slice(w1_s, base)
+
+            let p0x = std.simd.f32x8.fma(vz, std.simd.f32x8.splat(m0.c2x), std.simd.f32x8.fma(vy, std.simd.f32x8.splat(m0.c1x), std.simd.f32x8.fma(vx, std.simd.f32x8.splat(m0.c0x), std.simd.f32x8.splat(m0.c3x))))
+            let p0y = std.simd.f32x8.fma(vz, std.simd.f32x8.splat(m0.c2y), std.simd.f32x8.fma(vy, std.simd.f32x8.splat(m0.c1y), std.simd.f32x8.fma(vx, std.simd.f32x8.splat(m0.c0y), std.simd.f32x8.splat(m0.c3y))))
+            let p0z = std.simd.f32x8.fma(vz, std.simd.f32x8.splat(m0.c2z), std.simd.f32x8.fma(vy, std.simd.f32x8.splat(m0.c1z), std.simd.f32x8.fma(vx, std.simd.f32x8.splat(m0.c0z), std.simd.f32x8.splat(m0.c3z))))
+            let n0x = std.simd.f32x8.fma(vnz, std.simd.f32x8.splat(m0.c2x), std.simd.f32x8.fma(vny, std.simd.f32x8.splat(m0.c1x), vnx * std.simd.f32x8.splat(m0.c0x)))
+            let n0y = std.simd.f32x8.fma(vnz, std.simd.f32x8.splat(m0.c2y), std.simd.f32x8.fma(vny, std.simd.f32x8.splat(m0.c1y), vnx * std.simd.f32x8.splat(m0.c0y)))
+            let n0z = std.simd.f32x8.fma(vnz, std.simd.f32x8.splat(m0.c2z), std.simd.f32x8.fma(vny, std.simd.f32x8.splat(m0.c1z), vnx * std.simd.f32x8.splat(m0.c0z)))
+
+            let p1x = std.simd.f32x8.fma(vz, std.simd.f32x8.splat(m1.c2x), std.simd.f32x8.fma(vy, std.simd.f32x8.splat(m1.c1x), std.simd.f32x8.fma(vx, std.simd.f32x8.splat(m1.c0x), std.simd.f32x8.splat(m1.c3x))))
+            let p1y = std.simd.f32x8.fma(vz, std.simd.f32x8.splat(m1.c2y), std.simd.f32x8.fma(vy, std.simd.f32x8.splat(m1.c1y), std.simd.f32x8.fma(vx, std.simd.f32x8.splat(m1.c0y), std.simd.f32x8.splat(m1.c3y))))
+            let p1z = std.simd.f32x8.fma(vz, std.simd.f32x8.splat(m1.c2z), std.simd.f32x8.fma(vy, std.simd.f32x8.splat(m1.c1z), std.simd.f32x8.fma(vx, std.simd.f32x8.splat(m1.c0z), std.simd.f32x8.splat(m1.c3z))))
+            let n1x = std.simd.f32x8.fma(vnz, std.simd.f32x8.splat(m1.c2x), std.simd.f32x8.fma(vny, std.simd.f32x8.splat(m1.c1x), vnx * std.simd.f32x8.splat(m1.c0x)))
+            let n1y = std.simd.f32x8.fma(vnz, std.simd.f32x8.splat(m1.c2y), std.simd.f32x8.fma(vny, std.simd.f32x8.splat(m1.c1y), vnx * std.simd.f32x8.splat(m1.c0y)))
+            let n1z = std.simd.f32x8.fma(vnz, std.simd.f32x8.splat(m1.c2z), std.simd.f32x8.fma(vny, std.simd.f32x8.splat(m1.c1z), vnx * std.simd.f32x8.splat(m1.c0z)))
+
+            std.simd.f32x8.fma(p1x, vw1, p0x * vw0).store_slice(mut opx, base)
+            std.simd.f32x8.fma(p1y, vw1, p0y * vw0).store_slice(mut opy, base)
+            std.simd.f32x8.fma(p1z, vw1, p0z * vw0).store_slice(mut opz, base)
+
+            let rx = std.simd.f32x8.fma(n1x, vw1, n0x * vw0)
+            let ry = std.simd.f32x8.fma(n1y, vw1, n0y * vw0)
+            let rz = std.simd.f32x8.fma(n1z, vw1, n0z * vw0)
+            let nl2 = std.simd.f32x8.fma(rz, rz, std.simd.f32x8.fma(ry, ry, rx * rx))
+            let valid = nl2 > v_eps2
+            let inv = core.inv_sqrt_f32x8(std.simd.f32x8.select(valid, nl2, v_one))
+            let ns = std.simd.f32x8.select(valid, inv, v_zero)
+            (rx * ns).store_slice(mut onx, base)
+            (ry * ns).store_slice(mut ony, base)
+            (rz * ns).store_slice(mut onz, base)
+        } else {
+            let end = if base + 8u64 < vn { base + 8u64 } else { vn }
+            for vi in base..end {
+                let x = px_s[vi]
+                let y = py_s[vi]
+                let z = pz_s[vi]
+                let nx = nx_s[vi]
+                let ny = ny_s[vi]
+                let nz = nz_s[vi]
+                let ax: f32 = 0.0
+                let ay: f32 = 0.0
+                let az: f32 = 0.0
+                let anx: f32 = 0.0
+                let any: f32 = 0.0
+                let anz: f32 = 0.0
+                let wv0 = w0_s[vi]
+                if wv0 > 0.0 {
+                    let b = if i0_s[vi].to_u64() < bone_n { i0_s[vi].to_u64() } else { 0u64 }
+                    let m = s34[b]
+                    ax += (m.c0x * x + m.c1x * y + m.c2x * z + m.c3x) * wv0
+                    ay += (m.c0y * x + m.c1y * y + m.c2y * z + m.c3y) * wv0
+                    az += (m.c0z * x + m.c1z * y + m.c2z * z + m.c3z) * wv0
+                    anx += (m.c0x * nx + m.c1x * ny + m.c2x * nz) * wv0
+                    any += (m.c0y * nx + m.c1y * ny + m.c2y * nz) * wv0
+                    anz += (m.c0z * nx + m.c1z * ny + m.c2z * nz) * wv0
+                }
+                let wv1 = w1_s[vi]
+                if wv1 > 0.0 {
+                    let b = if i1_s[vi].to_u64() < bone_n { i1_s[vi].to_u64() } else { 0u64 }
+                    let m = s34[b]
+                    ax += (m.c0x * x + m.c1x * y + m.c2x * z + m.c3x) * wv1
+                    ay += (m.c0y * x + m.c1y * y + m.c2y * z + m.c3y) * wv1
+                    az += (m.c0z * x + m.c1z * y + m.c2z * z + m.c3z) * wv1
+                    anx += (m.c0x * nx + m.c1x * ny + m.c2x * nz) * wv1
+                    any += (m.c0y * nx + m.c1y * ny + m.c2y * nz) * wv1
+                    anz += (m.c0z * nx + m.c1z * ny + m.c2z * nz) * wv1
+                }
+                let wv2 = w2_s[vi]
+                if wv2 > 0.0 {
+                    let b = if i2_s[vi].to_u64() < bone_n { i2_s[vi].to_u64() } else { 0u64 }
+                    let m = s34[b]
+                    ax += (m.c0x * x + m.c1x * y + m.c2x * z + m.c3x) * wv2
+                    ay += (m.c0y * x + m.c1y * y + m.c2y * z + m.c3y) * wv2
+                    az += (m.c0z * x + m.c1z * y + m.c2z * z + m.c3z) * wv2
+                    anx += (m.c0x * nx + m.c1x * ny + m.c2x * nz) * wv2
+                    any += (m.c0y * nx + m.c1y * ny + m.c2y * nz) * wv2
+                    anz += (m.c0z * nx + m.c1z * ny + m.c2z * nz) * wv2
+                }
+                let wv3 = w3_s[vi]
+                if wv3 > 0.0 {
+                    let b = if i3_s[vi].to_u64() < bone_n { i3_s[vi].to_u64() } else { 0u64 }
+                    let m = s34[b]
+                    ax += (m.c0x * x + m.c1x * y + m.c2x * z + m.c3x) * wv3
+                    ay += (m.c0y * x + m.c1y * y + m.c2y * z + m.c3y) * wv3
+                    az += (m.c0z * x + m.c1z * y + m.c2z * z + m.c3z) * wv3
+                    anx += (m.c0x * nx + m.c1x * ny + m.c2x * nz) * wv3
+                    any += (m.c0y * nx + m.c1y * ny + m.c2y * nz) * wv3
+                    anz += (m.c0z * nx + m.c1z * ny + m.c2z * nz) * wv3
+                }
+                opx[vi] = ax
+                opy[vi] = ay
+                opz[vi] = az
+                let l2 = anx * anx + any * any + anz * anz
+                let inv = if l2 > core.EPSILON * core.EPSILON { core.inv_sqrt_f32(l2) } else { 0.0 }
+                onx[vi] = anx * inv
+                ony[vi] = any * inv
+                onz[vi] = anz * inv
+            }
+        }
+    }
+    vn
+}
+
+/// Linear Blend Skinning (LBS) 4-bone AoS vertex + normal skinning using compact `BoneMat3x4` (zero heap alloc).
 pub fn PuppetRig.skin_vertices_simd(
     rig: PuppetRig,
     in_verts: [SkinnedVertexIn],
     mut out_verts: [SkinnedVertexOut],
 ) -> u64 {
-    let bone_n = rig.skin_mats.len()
+    let bone_n = rig.skin_3x4.len()
     let vn = in_verts.len()
     let lim = if vn < out_verts.len() { vn } else { out_verts.len() }
     if bone_n == 0u64 { return 0u64 }
-    let sm = rig.skin_mats.view_of()
+    let s34 = rig.skin_3x4.view_of()
 
     for vi in 0u64..lim {
         let v = in_verts[vi]
-        let pv = core.Vec4.new(v.pos.x, v.pos.y, v.pos.z, 1.0)
-        let nv = core.Vec4.new(v.normal.x, v.normal.y, v.normal.z, 0.0)
+        let x = v.pos.x
+        let y = v.pos.y
+        let z = v.pos.z
+        let nx = v.normal.x
+        let ny = v.normal.y
+        let nz = v.normal.z
 
-        let acc_p = std.simd.f32x4.splat(0.0)
-        let acc_n = std.simd.f32x4.splat(0.0)
+        let ax: f32 = 0.0
+        let ay: f32 = 0.0
+        let az: f32 = 0.0
+        let anx: f32 = 0.0
+        let any: f32 = 0.0
+        let anz: f32 = 0.0
 
         if v.w0 > 0.0 {
             let b0 = if v.i0.to_u64() < bone_n { v.i0.to_u64() } else { 0u64 }
-            let m0 = sm[b0]
-            let sw0 = std.simd.f32x4.splat(v.w0)
-            acc_p = std.simd.f32x4.fma(core.mul_mat4_vec4(m0, pv).to_simd(), sw0, acc_p)
-            acc_n = std.simd.f32x4.fma(core.mul_mat4_vec4(m0, nv).to_simd(), sw0, acc_n)
+            let m = s34[b0]
+            let w = v.w0
+            ax += (m.c0x * x + m.c1x * y + m.c2x * z + m.c3x) * w
+            ay += (m.c0y * x + m.c1y * y + m.c2y * z + m.c3y) * w
+            az += (m.c0z * x + m.c1z * y + m.c2z * z + m.c3z) * w
+            anx += (m.c0x * nx + m.c1x * ny + m.c2x * nz) * w
+            any += (m.c0y * nx + m.c1y * ny + m.c2y * nz) * w
+            anz += (m.c0z * nx + m.c1z * ny + m.c2z * nz) * w
         }
         if v.w1 > 0.0 {
             let b1 = if v.i1.to_u64() < bone_n { v.i1.to_u64() } else { 0u64 }
-            let m1 = sm[b1]
-            let sw1 = std.simd.f32x4.splat(v.w1)
-            acc_p = std.simd.f32x4.fma(core.mul_mat4_vec4(m1, pv).to_simd(), sw1, acc_p)
-            acc_n = std.simd.f32x4.fma(core.mul_mat4_vec4(m1, nv).to_simd(), sw1, acc_n)
+            let m = s34[b1]
+            let w = v.w1
+            ax += (m.c0x * x + m.c1x * y + m.c2x * z + m.c3x) * w
+            ay += (m.c0y * x + m.c1y * y + m.c2y * z + m.c3y) * w
+            az += (m.c0z * x + m.c1z * y + m.c2z * z + m.c3z) * w
+            anx += (m.c0x * nx + m.c1x * ny + m.c2x * nz) * w
+            any += (m.c0y * nx + m.c1y * ny + m.c2y * nz) * w
+            anz += (m.c0z * nx + m.c1z * ny + m.c2z * nz) * w
         }
         if v.w2 > 0.0 {
             let b2 = if v.i2.to_u64() < bone_n { v.i2.to_u64() } else { 0u64 }
-            let m2 = sm[b2]
-            let sw2 = std.simd.f32x4.splat(v.w2)
-            acc_p = std.simd.f32x4.fma(core.mul_mat4_vec4(m2, pv).to_simd(), sw2, acc_p)
-            acc_n = std.simd.f32x4.fma(core.mul_mat4_vec4(m2, nv).to_simd(), sw2, acc_n)
+            let m = s34[b2]
+            let w = v.w2
+            ax += (m.c0x * x + m.c1x * y + m.c2x * z + m.c3x) * w
+            ay += (m.c0y * x + m.c1y * y + m.c2y * z + m.c3y) * w
+            az += (m.c0z * x + m.c1z * y + m.c2z * z + m.c3z) * w
+            anx += (m.c0x * nx + m.c1x * ny + m.c2x * nz) * w
+            any += (m.c0y * nx + m.c1y * ny + m.c2y * nz) * w
+            anz += (m.c0z * nx + m.c1z * ny + m.c2z * nz) * w
         }
         if v.w3 > 0.0 {
             let b3 = if v.i3.to_u64() < bone_n { v.i3.to_u64() } else { 0u64 }
-            let m3 = sm[b3]
-            let sw3 = std.simd.f32x4.splat(v.w3)
-            acc_p = std.simd.f32x4.fma(core.mul_mat4_vec4(m3, pv).to_simd(), sw3, acc_p)
-            acc_n = std.simd.f32x4.fma(core.mul_mat4_vec4(m3, nv).to_simd(), sw3, acc_n)
+            let m = s34[b3]
+            let w = v.w3
+            ax += (m.c0x * x + m.c1x * y + m.c2x * z + m.c3x) * w
+            ay += (m.c0y * x + m.c1y * y + m.c2y * z + m.c3y) * w
+            az += (m.c0z * x + m.c1z * y + m.c2z * z + m.c3z) * w
+            anx += (m.c0x * nx + m.c1x * ny + m.c2x * nz) * w
+            any += (m.c0y * nx + m.c1y * ny + m.c2y * nz) * w
+            anz += (m.c0z * nx + m.c1z * ny + m.c2z * nz) * w
         }
 
-        let op = core.Vec4.from_simd(acc_p)
-        let on = core.Vec4.from_simd(acc_n)
-        let n3 = core.Vec3.new(on.x, on.y, on.z).normalize()
+        let l2 = anx * anx + any * any + anz * anz
+        let inv = if l2 > core.EPSILON * core.EPSILON { core.inv_sqrt_f32(l2) } else { 0.0 }
         out_verts[vi] = SkinnedVertexOut {
-            pos: core.Vec3.new(op.x, op.y, op.z),
-            normal: n3,
+            pos: core.Vec3.new(ax, ay, az),
+            normal: core.Vec3.new(anx * inv, any * inv, anz * inv),
             uv: v.uv,
         }
     }

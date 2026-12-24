@@ -55,92 +55,92 @@ th:hover { color:var(--ink); }
 <header>
   <div>
     <h1>frame-blood vs frame-rust v3.0.0</h1>
-    <div class="sub">blood 0.0.20 (#46d1449e, store vintage #c0ae8ad1) · rustc 1.100.0 (0ef1bc386 2026-11-09) · PGO: reused existing blood-harness-pgo-use · 5 interleaved paired rounds · 2026-12-24T01:33:48Z</div>
+    <div class="sub">blood 0.0.20 (#46d1449e, store vintage #c0ae8ad1) · rustc 1.100.0 (0ef1bc386 2026-11-09) · PGO: ok (9 profraw merged via llvm-profdata-18) · 5 interleaved paired rounds · 2026-12-24T04:34:23Z</div>
   </div>
   <button class="toggle" id="themeBtn">Toggle Dark / Light</button>
 </header>
 <main>
   <section class="kpis">
-    <div class="card"><div class="kpi-label">Geomean Speedup (vs Rust v3)</div><div class="kpi-val win">11.41x</div><div class="kpi-sub">vs stock: 11.70x</div></div>
-    <div class="card"><div class="kpi-label">Total Heap Allocs / Suite Op</div><div class="kpi-val win">2763</div><div class="kpi-sub">vs Rust v3: 428572 (155.1x reduction)</div></div>
+    <div class="card"><div class="kpi-label">Geomean Speedup (vs Rust v3)</div><div class="kpi-val win">18.16x</div><div class="kpi-sub">vs stock: 18.31x</div></div>
+    <div class="card"><div class="kpi-label">Total Heap Allocs / Suite Op</div><div class="kpi-val win">756</div><div class="kpi-sub">vs Rust v3: 428572 (566.9x reduction)</div></div>
     <div class="card"><div class="kpi-label">Mandatory Perf Gate</div><div class="kpi-val">13 / 13</div><div class="kpi-sub">failed: none</div></div>
     <div class="card"><div class="kpi-label">Host Environment</div><div class="kpi-val">4 vCPU</div><div class="kpi-sub">Linux-6.18.65-x86_64-with-glibc2.39</div></div>
   </section>
 
   <section class="card"><svg viewBox="0 0 980 520" width="100%" class="chart-svg" role="img" aria-label="Speedup ratios vs Rust stock and v3">
 <text x="188" y="22" class="svg-title">Blood Speedup Ratio (log scale, &gt; 1.0x = Blood faster)</text>
-<line x1="246.3" y1="38" x2="246.3" y2="490" stroke="#ef4444" stroke-dasharray="4 3" stroke-width="1.5"/>
-<text x="246.3" y="34" text-anchor="middle" class="svg-note">1.0x parity</text>
+<line x1="245.9" y1="38" x2="245.9" y2="490" stroke="#ef4444" stroke-dasharray="4 3" stroke-width="1.5"/>
+<text x="245.9" y="34" text-anchor="middle" class="svg-note">1.0x parity</text>
 <line x1="187.8" y1="44" x2="187.8" y2="486" class="grid-line"/>
 <text x="187.8" y="508" text-anchor="middle" class="svg-axis">0.5x</text>
-<line x1="246.3" y1="44" x2="246.3" y2="486" class="grid-line"/>
-<text x="246.3" y="508" text-anchor="middle" class="svg-axis">1x</text>
-<line x1="304.7" y1="44" x2="304.7" y2="486" class="grid-line"/>
-<text x="304.7" y="508" text-anchor="middle" class="svg-axis">2x</text>
-<line x1="382.0" y1="44" x2="382.0" y2="486" class="grid-line"/>
-<text x="382.0" y="508" text-anchor="middle" class="svg-axis">5x</text>
-<line x1="440.4" y1="44" x2="440.4" y2="486" class="grid-line"/>
-<text x="440.4" y="508" text-anchor="middle" class="svg-axis">10x</text>
-<line x1="576.2" y1="44" x2="576.2" y2="486" class="grid-line"/>
-<text x="576.2" y="508" text-anchor="middle" class="svg-axis">50x</text>
-<line x1="634.6" y1="44" x2="634.6" y2="486" class="grid-line"/>
-<text x="634.6" y="508" text-anchor="middle" class="svg-axis">100x</text>
-<line x1="770.3" y1="44" x2="770.3" y2="486" class="grid-line"/>
-<text x="770.3" y="508" text-anchor="middle" class="svg-axis">500x</text>
-<line x1="828.8" y1="44" x2="828.8" y2="486" class="grid-line"/>
-<text x="828.8" y="508" text-anchor="middle" class="svg-axis">1000x</text>
+<line x1="245.9" y1="44" x2="245.9" y2="486" class="grid-line"/>
+<text x="245.9" y="508" text-anchor="middle" class="svg-axis">1x</text>
+<line x1="304.0" y1="44" x2="304.0" y2="486" class="grid-line"/>
+<text x="304.0" y="508" text-anchor="middle" class="svg-axis">2x</text>
+<line x1="380.8" y1="44" x2="380.8" y2="486" class="grid-line"/>
+<text x="380.8" y="508" text-anchor="middle" class="svg-axis">5x</text>
+<line x1="438.9" y1="44" x2="438.9" y2="486" class="grid-line"/>
+<text x="438.9" y="508" text-anchor="middle" class="svg-axis">10x</text>
+<line x1="573.9" y1="44" x2="573.9" y2="486" class="grid-line"/>
+<text x="573.9" y="508" text-anchor="middle" class="svg-axis">50x</text>
+<line x1="632.0" y1="44" x2="632.0" y2="486" class="grid-line"/>
+<text x="632.0" y="508" text-anchor="middle" class="svg-axis">100x</text>
+<line x1="766.9" y1="44" x2="766.9" y2="486" class="grid-line"/>
+<text x="766.9" y="508" text-anchor="middle" class="svg-axis">500x</text>
+<line x1="825.0" y1="44" x2="825.0" y2="486" class="grid-line"/>
+<text x="825.0" y="508" text-anchor="middle" class="svg-axis">1000x</text>
 <text x="178" y="63" text-anchor="end" class="svg-label">pkg</text>
-<rect x="246.3" y="48" width="353.2" height="10" rx="2" fill="#f97316" opacity="0.88"><title>pkg vs Rust stock: 65.92x</title></rect>
-<rect x="246.3" y="60" width="352.8" height="10" rx="2" fill="#10b981"><title>pkg vs Rust v3: 65.60x</title></rect>
-<text x="605.5" y="67" class="svg-val">65.60x vs v3</text>
+<rect x="245.9" y="48" width="345.4" height="10" rx="2" fill="#f97316" opacity="0.88"><title>pkg vs Rust stock: 61.57x</title></rect>
+<rect x="245.9" y="60" width="346.7" height="10" rx="2" fill="#10b981"><title>pkg vs Rust v3: 62.54x</title></rect>
+<text x="598.6" y="67" class="svg-val">62.54x vs v3</text>
 <text x="178" y="97" text-anchor="end" class="svg-label">pkg-tex</text>
-<rect x="246.3" y="82" width="82.5" height="10" rx="2" fill="#f97316" opacity="0.88"><title>pkg-tex vs Rust stock: 2.66x</title></rect>
-<rect x="246.3" y="94" width="85.4" height="10" rx="2" fill="#10b981"><title>pkg-tex vs Rust v3: 2.75x</title></rect>
-<text x="337.6" y="101" class="svg-val">2.75x vs v3</text>
+<rect x="245.9" y="82" width="104.4" height="10" rx="2" fill="#f97316" opacity="0.88"><title>pkg-tex vs Rust stock: 3.47x</title></rect>
+<rect x="245.9" y="94" width="106.5" height="10" rx="2" fill="#10b981"><title>pkg-tex vs Rust v3: 3.56x</title></rect>
+<text x="358.4" y="101" class="svg-val">3.56x vs v3</text>
 <text x="178" y="131" text-anchor="end" class="svg-label">pkg-mdl</text>
-<rect x="246.3" y="116" width="487.1" height="10" rx="2" fill="#f97316" opacity="0.88"><title>pkg-mdl vs Rust stock: 322.68x</title></rect>
-<rect x="246.3" y="128" width="487.3" height="10" rx="2" fill="#10b981"><title>pkg-mdl vs Rust v3: 323.45x</title></rect>
-<text x="739.6" y="135" class="svg-val">323.45x vs v3</text>
+<rect x="245.9" y="116" width="486.7" height="10" rx="2" fill="#f97316" opacity="0.88"><title>pkg-mdl vs Rust stock: 332.33x</title></rect>
+<rect x="245.9" y="128" width="487.5" height="10" rx="2" fill="#10b981"><title>pkg-mdl vs Rust v3: 335.40x</title></rect>
+<text x="739.4" y="135" class="svg-val">335.40x vs v3</text>
 <text x="178" y="165" text-anchor="end" class="svg-label">scene</text>
-<rect x="246.3" y="150" width="135.2" height="10" rx="2" fill="#f97316" opacity="0.88"><title>scene vs Rust stock: 4.97x</title></rect>
-<rect x="246.3" y="162" width="130.2" height="10" rx="2" fill="#10b981"><title>scene vs Rust v3: 4.68x</title></rect>
-<text x="387.4" y="169" class="svg-val">4.68x vs v3</text>
+<rect x="245.9" y="150" width="155.4" height="10" rx="2" fill="#f97316" opacity="0.88"><title>scene vs Rust stock: 6.38x</title></rect>
+<rect x="245.9" y="162" width="151.0" height="10" rx="2" fill="#10b981"><title>scene vs Rust v3: 6.06x</title></rect>
+<text x="407.3" y="169" class="svg-val">6.06x vs v3</text>
 <text x="178" y="199" text-anchor="end" class="svg-label">shader-cold</text>
-<rect x="246.3" y="184" width="376.2" height="10" rx="2" fill="#f97316" opacity="0.88"><title>shader-cold vs Rust stock: 86.59x</title></rect>
-<rect x="246.3" y="196" width="374.2" height="10" rx="2" fill="#10b981"><title>shader-cold vs Rust v3: 84.58x</title></rect>
-<text x="628.5" y="203" class="svg-val">84.58x vs v3</text>
+<rect x="245.9" y="184" width="386.9" height="10" rx="2" fill="#f97316" opacity="0.88"><title>shader-cold vs Rust stock: 101.02x</title></rect>
+<rect x="245.9" y="196" width="387.3" height="10" rx="2" fill="#10b981"><title>shader-cold vs Rust v3: 101.46x</title></rect>
+<text x="639.2" y="203" class="svg-val">101.46x vs v3</text>
 <text x="178" y="233" text-anchor="end" class="svg-label">shader-cache</text>
-<rect x="246.3" y="218" width="613.7" height="10" rx="2" fill="#f97316" opacity="0.88"><title>shader-cache vs Rust stock: 1447.96x</title></rect>
-<rect x="246.3" y="230" width="613.3" height="10" rx="2" fill="#10b981"><title>shader-cache vs Rust v3: 1441.00x</title></rect>
-<text x="866.0" y="237" class="svg-val">1441.00x vs v3</text>
+<rect x="245.9" y="218" width="614.1" height="10" rx="2" fill="#f97316" opacity="0.88"><title>shader-cache vs Rust stock: 1518.25x</title></rect>
+<rect x="245.9" y="230" width="613.2" height="10" rx="2" fill="#10b981"><title>shader-cache vs Rust v3: 1502.09x</title></rect>
+<text x="866.0" y="237" class="svg-val">1502.09x vs v3</text>
 <text x="178" y="267" text-anchor="end" class="svg-label">render-particles</text>
-<rect x="246.3" y="252" width="59.8" height="10" rx="2" fill="#f97316" opacity="0.88"><title>render-particles vs Rust stock: 2.03x</title></rect>
-<rect x="246.3" y="264" width="50.6" height="10" rx="2" fill="#10b981"><title>render-particles vs Rust v3: 1.82x</title></rect>
-<text x="312.1" y="271" class="svg-val">1.82x vs v3</text>
+<rect x="245.9" y="252" width="189.9" height="10" rx="2" fill="#f97316" opacity="0.88"><title>render-particles vs Rust stock: 9.63x</title></rect>
+<rect x="245.9" y="264" width="183.1" height="10" rx="2" fill="#10b981"><title>render-particles vs Rust v3: 8.88x</title></rect>
+<text x="441.8" y="271" class="svg-val">8.88x vs v3</text>
 <text x="178" y="301" text-anchor="end" class="svg-label">render-puppet</text>
-<rect x="246.3" y="286" width="52.6" height="10" rx="2" fill="#f97316" opacity="0.88"><title>render-puppet vs Rust stock: 1.87x</title></rect>
-<rect x="246.3" y="298" width="43.7" height="10" rx="2" fill="#10b981"><title>render-puppet vs Rust v3: 1.68x</title></rect>
-<text x="304.9" y="305" class="svg-val">1.68x vs v3</text>
+<rect x="245.9" y="286" width="160.7" height="10" rx="2" fill="#f97316" opacity="0.88"><title>render-puppet vs Rust stock: 6.80x</title></rect>
+<rect x="245.9" y="298" width="160.0" height="10" rx="2" fill="#10b981"><title>render-puppet vs Rust v3: 6.75x</title></rect>
+<text x="412.6" y="305" class="svg-val">6.75x vs v3</text>
 <text x="178" y="335" text-anchor="end" class="svg-label">render-live2d</text>
-<rect x="246.3" y="320" width="71.6" height="10" rx="2" fill="#f97316" opacity="0.88"><title>render-live2d vs Rust stock: 2.34x</title></rect>
-<rect x="246.3" y="332" width="73.9" height="10" rx="2" fill="#10b981"><title>render-live2d vs Rust v3: 2.40x</title></rect>
-<text x="326.2" y="339" class="svg-val">2.40x vs v3</text>
+<rect x="245.9" y="320" width="85.3" height="10" rx="2" fill="#f97316" opacity="0.88"><title>render-live2d vs Rust stock: 2.77x</title></rect>
+<rect x="245.9" y="332" width="85.7" height="10" rx="2" fill="#10b981"><title>render-live2d vs Rust v3: 2.78x</title></rect>
+<text x="337.7" y="339" class="svg-val">2.78x vs v3</text>
 <text x="178" y="369" text-anchor="end" class="svg-label">render-frame</text>
-<rect x="246.3" y="354" width="139.8" height="10" rx="2" fill="#f97316" opacity="0.88"><title>render-frame vs Rust stock: 5.24x</title></rect>
-<rect x="246.3" y="366" width="138.3" height="10" rx="2" fill="#10b981"><title>render-frame vs Rust v3: 5.15x</title></rect>
-<text x="392.0" y="373" class="svg-val">5.15x vs v3</text>
+<rect x="245.9" y="354" width="148.3" height="10" rx="2" fill="#f97316" opacity="0.88"><title>render-frame vs Rust stock: 5.86x</title></rect>
+<rect x="245.9" y="366" width="152.8" height="10" rx="2" fill="#10b981"><title>render-frame vs Rust v3: 6.19x</title></rect>
+<text x="404.7" y="373" class="svg-val">6.19x vs v3</text>
 <text x="178" y="403" text-anchor="end" class="svg-label">script</text>
-<rect x="246.3" y="388" width="115.6" height="10" rx="2" fill="#f97316" opacity="0.88"><title>script vs Rust stock: 3.94x</title></rect>
-<rect x="246.3" y="400" width="115.3" height="10" rx="2" fill="#10b981"><title>script vs Rust v3: 3.92x</title></rect>
-<text x="367.8" y="407" class="svg-val">3.92x vs v3</text>
+<rect x="245.9" y="388" width="136.2" height="10" rx="2" fill="#f97316" opacity="0.88"><title>script vs Rust stock: 5.08x</title></rect>
+<rect x="245.9" y="400" width="132.3" height="10" rx="2" fill="#10b981"><title>script vs Rust v3: 4.85x</title></rect>
+<text x="388.1" y="407" class="svg-val">4.85x vs v3</text>
 <text x="178" y="437" text-anchor="end" class="svg-label">audio</text>
-<rect x="246.3" y="422" width="88.5" height="10" rx="2" fill="#f97316" opacity="0.88"><title>audio vs Rust stock: 2.86x</title></rect>
-<rect x="246.3" y="434" width="80.4" height="10" rx="2" fill="#10b981"><title>audio vs Rust v3: 2.59x</title></rect>
-<text x="340.8" y="441" class="svg-val">2.59x vs v3</text>
+<rect x="245.9" y="422" width="161.2" height="10" rx="2" fill="#f97316" opacity="0.88"><title>audio vs Rust stock: 6.84x</title></rect>
+<rect x="245.9" y="434" width="159.0" height="10" rx="2" fill="#10b981"><title>audio vs Rust v3: 6.66x</title></rect>
+<text x="413.1" y="441" class="svg-val">6.66x vs v3</text>
 <text x="178" y="471" text-anchor="end" class="svg-label">desktop-ui-web-video</text>
-<rect x="246.3" y="456" width="120.9" height="10" rx="2" fill="#f97316" opacity="0.88"><title>desktop-ui-web-video vs Rust stock: 4.20x</title></rect>
-<rect x="246.3" y="468" width="123.2" height="10" rx="2" fill="#10b981"><title>desktop-ui-web-video vs Rust v3: 4.31x</title></rect>
-<text x="375.5" y="475" class="svg-val">4.31x vs v3</text>
+<rect x="245.9" y="456" width="194.3" height="10" rx="2" fill="#f97316" opacity="0.88"><title>desktop-ui-web-video vs Rust stock: 10.15x</title></rect>
+<rect x="245.9" y="468" width="194.6" height="10" rx="2" fill="#10b981"><title>desktop-ui-web-video vs Rust v3: 10.19x</title></rect>
+<text x="446.5" y="475" class="svg-val">10.19x vs v3</text>
 <rect x="640" y="10" width="11" height="11" rx="2" fill="#f97316"/>
 <text x="656" y="20" class="svg-axis">vs Rust stock</text>
 <rect x="748" y="10" width="11" height="11" rx="2" fill="#10b981"/>
@@ -156,7 +156,7 @@ th:hover { color:var(--ink); }
           <th>vs stock</th><th>vs v3</th><th>Rust v3 allocs</th><th>Blood allocs</th>
           <th>Rust v3 RSS</th><th>Blood RSS</th><th>Gate / Equiv</th>
         </tr></thead>
-        <tbody><tr><td><strong>pkg</strong></td><td data-sort='587522.0'>587.5 µs</td><td data-sort='584639.0'>584.6 µs</td><td data-sort='8912.0'><strong>8.9 µs</strong></td><td data-sort='65.9248'>65.92x</td><td data-sort='65.6013' class='win'><strong>65.60x</strong></td><td data-sort='419.0'>419</td><td data-sort='2.0'><strong>2</strong></td><td data-sort='20328448.0'>19.39 MiB</td><td data-sort='7708672.0'>7.35 MiB</td><td><span class='badge badge-pass'>PASS</span> <span class='eq'>OK</span></td></tr><tr><td><strong>pkg-tex</strong></td><td data-sort='62528683.0'>62.53 ms</td><td data-sort='64674311.0'>64.67 ms</td><td data-sort='23502706.0'><strong>23.50 ms</strong></td><td data-sort='2.6605'>2.66x</td><td data-sort='2.7518' class='win'><strong>2.75x</strong></td><td data-sort='79.0'>79</td><td data-sort='26.0'><strong>26</strong></td><td data-sort='46788608.0'>44.62 MiB</td><td data-sort='40919040.0'>39.02 MiB</td><td><span class='badge badge-pass'>PASS</span> <span class='eq'>OK</span></td></tr><tr><td><strong>pkg-mdl</strong></td><td data-sort='659562.0'>659.6 µs</td><td data-sort='661139.0'>661.1 µs</td><td data-sort='2044.0'><strong>2.0 µs</strong></td><td data-sort='322.682'>322.68x</td><td data-sort='323.4535' class='win'><strong>323.45x</strong></td><td data-sort='116.0'>116</td><td data-sort='8.0'><strong>8</strong></td><td data-sort='5042176.0'>4.81 MiB</td><td data-sort='2949120.0'>2.81 MiB</td><td><span class='badge badge-pass'>PASS</span> <span class='eq'>OK</span></td></tr><tr><td><strong>scene</strong></td><td data-sort='713959.0'>714.0 µs</td><td data-sort='673181.0'>673.2 µs</td><td data-sort='143711.0'><strong>143.7 µs</strong></td><td data-sort='4.968'>4.97x</td><td data-sort='4.6843' class='win'><strong>4.68x</strong></td><td data-sort='2201.0'>2201</td><td data-sort='149.0'><strong>149</strong></td><td data-sort='4706304.0'>4.49 MiB</td><td data-sort='2781184.0'>2.65 MiB</td><td><span class='badge badge-pass'>PASS</span> <span class='eq'>OK</span></td></tr><tr><td><strong>shader-cold</strong></td><td data-sort='105547717.0'>105.55 ms</td><td data-sort='103088774.0'>103.09 ms</td><td data-sort='1218893.0'><strong>1.22 ms</strong></td><td data-sort='86.5931'>86.59x</td><td data-sort='84.5757' class='win'><strong>84.58x</strong></td><td data-sort='381213.0'>381213</td><td data-sort='0.0'><strong>0</strong></td><td data-sort='6369280.0'>6.07 MiB</td><td data-sort='2727936.0'>2.60 MiB</td><td><span class='badge badge-pass'>PASS</span> <span class='eq'>OK</span></td></tr><tr><td><strong>shader-cache</strong></td><td data-sort='2182080.0'>2.18 ms</td><td data-sort='2171587.0'>2.17 ms</td><td data-sort='1507.0'><strong>1.5 µs</strong></td><td data-sort='1447.9628'>1447.96x</td><td data-sort='1441.0' class='win'><strong>1441.00x</strong></td><td data-sort='3166.0'>3166</td><td data-sort='0.0'><strong>0</strong></td><td data-sort='4808704.0'>4.59 MiB</td><td data-sort='2772992.0'>2.64 MiB</td><td><span class='badge badge-pass'>PASS</span> <span class='eq'>OK</span></td></tr><tr><td><strong>render-particles</strong></td><td data-sort='86713686.0'>86.71 ms</td><td data-sort='77697263.0'>77.70 ms</td><td data-sort='42654508.0'><strong>42.65 ms</strong></td><td data-sort='2.0329'>2.03x</td><td data-sort='1.8215' class='win'><strong>1.82x</strong></td><td data-sort='0.0'>0</td><td data-sort='0.0'><strong>0</strong></td><td data-sort='4390912.0'>4.19 MiB</td><td data-sort='2514944.0'>2.40 MiB</td><td><span class='badge badge-pass'>PASS</span> <span class='eq'>OK</span></td></tr><tr><td><strong>render-puppet</strong></td><td data-sort='135040595.0'>135.04 ms</td><td data-sort='121568285.0'>121.57 ms</td><td data-sort='72360529.0'><strong>72.36 ms</strong></td><td data-sort='1.8662'>1.87x</td><td data-sort='1.68' class='win'><strong>1.68x</strong></td><td data-sort='0.0'>0</td><td data-sort='0.0'><strong>0</strong></td><td data-sort='5832704.0'>5.56 MiB</td><td data-sort='3354624.0'>3.20 MiB</td><td><span class='badge badge-pass'>PASS</span> <span class='eq'>OK</span></td></tr><tr><td><strong>render-live2d</strong></td><td data-sort='515016.0'>515.0 µs</td><td data-sort='529565.0'>529.6 µs</td><td data-sort='220441.0'><strong>220.4 µs</strong></td><td data-sort='2.3363'>2.34x</td><td data-sort='2.4023' class='win'><strong>2.40x</strong></td><td data-sort='2752.0'>2752</td><td data-sort='19.0'><strong>19</strong></td><td data-sort='4980736.0'>4.75 MiB</td><td data-sort='2445312.0'>2.33 MiB</td><td><span class='badge badge-pass'>PASS</span> <span class='eq'>WARN</span></td></tr><tr><td><strong>render-frame</strong></td><td data-sort='12773959.0'>12.77 ms</td><td data-sort='12551014.0'>12.55 ms</td><td data-sort='2435674.0'><strong>2.44 ms</strong></td><td data-sort='5.2445'>5.24x</td><td data-sort='5.153' class='win'><strong>5.15x</strong></td><td data-sort='5983.0'>5983</td><td data-sort='549.0'><strong>549</strong></td><td data-sort='23498752.0'>22.41 MiB</td><td data-sort='12328960.0'>11.76 MiB</td><td><span class='badge badge-pass'>PASS</span> <span class='eq'>OK</span></td></tr><tr><td><strong>script</strong></td><td data-sort='166281268.0'>166.28 ms</td><td data-sort='165658119.0'>165.66 ms</td><td data-sort='42231812.0'><strong>42.23 ms</strong></td><td data-sort='3.9373'>3.94x</td><td data-sort='3.9226' class='win'><strong>3.92x</strong></td><td data-sort='8000.0'>8000</td><td data-sort='0.0'><strong>0</strong></td><td data-sort='6336512.0'>6.04 MiB</td><td data-sort='2875392.0'>2.74 MiB</td><td><span class='badge badge-pass'>PASS</span> <span class='eq'>OK</span></td></tr><tr><td><strong>audio</strong></td><td data-sort='34678020.0'>34.68 ms</td><td data-sort='31477429.0'>31.48 ms</td><td data-sort='12135724.0'><strong>12.14 ms</strong></td><td data-sort='2.8575'>2.86x</td><td data-sort='2.5938' class='win'><strong>2.59x</strong></td><td data-sort='0.0'>0</td><td data-sort='0.0'><strong>0</strong></td><td data-sort='11710464.0'>11.17 MiB</td><td data-sort='10289152.0'>9.81 MiB</td><td><span class='badge badge-pass'>PASS</span> <span class='eq'>OK</span></td></tr><tr><td><strong>desktop-ui-web-video</strong></td><td data-sort='4084878.0'>4.08 ms</td><td data-sort='4197454.0'>4.20 ms</td><td data-sort='973618.0'><strong>973.6 µs</strong></td><td data-sort='4.1956'>4.20x</td><td data-sort='4.3112' class='win'><strong>4.31x</strong></td><td data-sort='24643.0'>24643</td><td data-sort='2010.0'><strong>2010</strong></td><td data-sort='8343552.0'>7.96 MiB</td><td data-sort='3248128.0'>3.10 MiB</td><td><span class='badge badge-pass'>PASS</span> <span class='eq'>OK</span></td></tr></tbody>
+        <tbody><tr><td><strong>pkg</strong></td><td data-sort='550822.0'>550.8 µs</td><td data-sort='559474.0'>559.5 µs</td><td data-sort='8946.0'><strong>8.9 µs</strong></td><td data-sort='61.5719'>61.57x</td><td data-sort='62.539' class='win'><strong>62.54x</strong></td><td data-sort='419.0'>419</td><td data-sort='2.0'><strong>2</strong></td><td data-sort='20213760.0'>19.28 MiB</td><td data-sort='7606272.0'>7.25 MiB</td><td><span class='badge badge-pass'>PASS</span> <span class='eq'>OK</span></td></tr><tr><td><strong>pkg-tex</strong></td><td data-sort='64564719.0'>64.56 ms</td><td data-sort='66227784.0'>66.23 ms</td><td data-sort='18582343.0'><strong>18.58 ms</strong></td><td data-sort='3.4745'>3.47x</td><td data-sort='3.564' class='win'><strong>3.56x</strong></td><td data-sort='79.0'>79</td><td data-sort='0.0'><strong>0</strong></td><td data-sort='46870528.0'>44.70 MiB</td><td data-sort='28262400.0'>26.95 MiB</td><td><span class='badge badge-pass'>PASS</span> <span class='eq'>OK</span></td></tr><tr><td><strong>pkg-mdl</strong></td><td data-sort='655690.0'>655.7 µs</td><td data-sort='661738.0'>661.7 µs</td><td data-sort='1973.0'><strong>2.0 µs</strong></td><td data-sort='332.3315'>332.33x</td><td data-sort='335.3969' class='win'><strong>335.40x</strong></td><td data-sort='116.0'>116</td><td data-sort='8.0'><strong>8</strong></td><td data-sort='5054464.0'>4.82 MiB</td><td data-sort='2887680.0'>2.75 MiB</td><td><span class='badge badge-pass'>PASS</span> <span class='eq'>OK</span></td></tr><tr><td><strong>scene</strong></td><td data-sort='714391.0'>714.4 µs</td><td data-sort='678081.0'>678.1 µs</td><td data-sort='111974.0'><strong>112.0 µs</strong></td><td data-sort='6.38'>6.38x</td><td data-sort='6.0557' class='win'><strong>6.06x</strong></td><td data-sort='2201.0'>2201</td><td data-sort='146.0'><strong>146</strong></td><td data-sort='4804608.0'>4.58 MiB</td><td data-sort='2723840.0'>2.60 MiB</td><td><span class='badge badge-pass'>PASS</span> <span class='eq'>OK</span></td></tr><tr><td><strong>shader-cold</strong></td><td data-sort='104286048.0'>104.29 ms</td><td data-sort='104738543.0'>104.74 ms</td><td data-sort='1032341.0'><strong>1.03 ms</strong></td><td data-sort='101.019'>101.02x</td><td data-sort='101.4573' class='win'><strong>101.46x</strong></td><td data-sort='381213.0'>381213</td><td data-sort='0.0'><strong>0</strong></td><td data-sort='6201344.0'>5.91 MiB</td><td data-sort='2629632.0'>2.51 MiB</td><td><span class='badge badge-pass'>PASS</span> <span class='eq'>OK</span></td></tr><tr><td><strong>shader-cache</strong></td><td data-sort='2272817.0'>2.27 ms</td><td data-sort='2248636.0'>2.25 ms</td><td data-sort='1497.0'><strong>1.5 µs</strong></td><td data-sort='1518.2478'>1518.25x</td><td data-sort='1502.0949' class='win'><strong>1502.09x</strong></td><td data-sort='3166.0'>3166</td><td data-sort='0.0'><strong>0</strong></td><td data-sort='4890624.0'>4.66 MiB</td><td data-sort='2719744.0'>2.59 MiB</td><td><span class='badge badge-pass'>PASS</span> <span class='eq'>OK</span></td></tr><tr><td><strong>render-particles</strong></td><td data-sort='87411744.0'>87.41 ms</td><td data-sort='80584987.0'>80.58 ms</td><td data-sort='9075843.0'><strong>9.08 ms</strong></td><td data-sort='9.6313'>9.63x</td><td data-sort='8.8791' class='win'><strong>8.88x</strong></td><td data-sort='0.0'>0</td><td data-sort='0.0'><strong>0</strong></td><td data-sort='4354048.0'>4.15 MiB</td><td data-sort='2461696.0'>2.35 MiB</td><td><span class='badge badge-pass'>PASS</span> <span class='eq'>OK</span></td></tr><tr><td><strong>render-puppet</strong></td><td data-sort='143692473.0'>143.69 ms</td><td data-sort='142651834.0'>142.65 ms</td><td data-sort='21143017.0'><strong>21.14 ms</strong></td><td data-sort='6.7962'>6.80x</td><td data-sort='6.747' class='win'><strong>6.75x</strong></td><td data-sort='0.0'>0</td><td data-sort='0.0'><strong>0</strong></td><td data-sort='5865472.0'>5.59 MiB</td><td data-sort='3162112.0'>3.02 MiB</td><td><span class='badge badge-pass'>PASS</span> <span class='eq'>OK</span></td></tr><tr><td><strong>render-live2d</strong></td><td data-sort='535232.0'>535.2 µs</td><td data-sort='538064.0'>538.1 µs</td><td data-sort='193468.0'><strong>193.5 µs</strong></td><td data-sort='2.7665'>2.77x</td><td data-sort='2.7812' class='win'><strong>2.78x</strong></td><td data-sort='2752.0'>2752</td><td data-sort='31.0'><strong>31</strong></td><td data-sort='5029888.0'>4.80 MiB</td><td data-sort='2338816.0'>2.23 MiB</td><td><span class='badge badge-pass'>PASS</span> <span class='eq'>WARN</span></td></tr><tr><td><strong>render-frame</strong></td><td data-sort='12156032.0'>12.16 ms</td><td data-sort='12826459.0'>12.83 ms</td><td data-sort='2073314.0'><strong>2.07 ms</strong></td><td data-sort='5.8631'>5.86x</td><td data-sort='6.1865' class='win'><strong>6.19x</strong></td><td data-sort='5983.0'>5983</td><td data-sort='559.0'><strong>559</strong></td><td data-sort='23212032.0'>22.14 MiB</td><td data-sort='12308480.0'>11.74 MiB</td><td><span class='badge badge-pass'>PASS</span> <span class='eq'>OK</span></td></tr><tr><td><strong>script</strong></td><td data-sort='182252848.0'>182.25 ms</td><td data-sort='174065893.0'>174.07 ms</td><td data-sort='35911966.0'><strong>35.91 ms</strong></td><td data-sort='5.075'>5.08x</td><td data-sort='4.847' class='win'><strong>4.85x</strong></td><td data-sort='8000.0'>8000</td><td data-sort='0.0'><strong>0</strong></td><td data-sort='6307840.0'>6.02 MiB</td><td data-sort='2850816.0'>2.72 MiB</td><td><span class='badge badge-pass'>PASS</span> <span class='eq'>OK</span></td></tr><tr><td><strong>audio</strong></td><td data-sort='37106329.0'>37.11 ms</td><td data-sort='36141338.0'>36.14 ms</td><td data-sort='5424224.0'><strong>5.42 ms</strong></td><td data-sort='6.8409'>6.84x</td><td data-sort='6.663' class='win'><strong>6.66x</strong></td><td data-sort='0.0'>0</td><td data-sort='0.0'><strong>0</strong></td><td data-sort='11616256.0'>11.08 MiB</td><td data-sort='10100736.0'>9.63 MiB</td><td><span class='badge badge-pass'>PASS</span> <span class='eq'>OK</span></td></tr><tr><td><strong>desktop-ui-web-video</strong></td><td data-sort='4136586.0'>4.14 ms</td><td data-sort='4151290.0'>4.15 ms</td><td data-sort='407494.0'><strong>407.5 µs</strong></td><td data-sort='10.1513'>10.15x</td><td data-sort='10.1874' class='win'><strong>10.19x</strong></td><td data-sort='24643.0'>24643</td><td data-sort='10.0'><strong>10</strong></td><td data-sort='8306688.0'>7.92 MiB</td><td data-sort='2732032.0'>2.61 MiB</td><td><span class='badge badge-pass'>PASS</span> <span class='eq'>OK</span></td></tr></tbody>
       </table>
     </div>
   </section>
@@ -169,71 +169,71 @@ th:hover { color:var(--ink); }
 <line x1="76" y1="236.0" x2="854" y2="236.0" class="grid-line"/>
 <text x="68" y="240.0" text-anchor="end" class="svg-axis">0 ns</text>
 <line x1="76" y1="188.0" x2="854" y2="188.0" class="grid-line"/>
-<text x="68" y="192.0" text-anchor="end" class="svg-axis">622.0 µs</text>
+<text x="68" y="192.0" text-anchor="end" class="svg-axis">266.9 µs</text>
 <line x1="76" y1="140.0" x2="854" y2="140.0" class="grid-line"/>
-<text x="68" y="144.0" text-anchor="end" class="svg-axis">1.24 ms</text>
+<text x="68" y="144.0" text-anchor="end" class="svg-axis">533.8 µs</text>
 <line x1="76" y1="92.0" x2="854" y2="92.0" class="grid-line"/>
-<text x="68" y="96.0" text-anchor="end" class="svg-axis">1.87 ms</text>
+<text x="68" y="96.0" text-anchor="end" class="svg-axis">800.7 µs</text>
 <line x1="76" y1="44.0" x2="854" y2="44.0" class="grid-line"/>
-<text x="68" y="48.0" text-anchor="end" class="svg-axis">2.49 ms</text>
-<rect x="103.2" y="69.0" width="75.2" height="167.0" rx="4" fill="#ef4444"><title>V0_Scalar_AoS_Alloc: 2.16 ms (1.00x vs V0), 52 allocs/op</title></rect>
-<text x="140.8" y="63.0" text-anchor="middle" class="svg-val">2.16 ms</text>
+<text x="68" y="48.0" text-anchor="end" class="svg-axis">1.07 ms</text>
+<rect x="103.2" y="69.0" width="75.2" height="167.0" rx="4" fill="#ef4444"><title>V0_Scalar_AoS_Alloc: 928.3 µs (1.00x vs V0), 52 allocs/op</title></rect>
+<text x="140.8" y="63.0" text-anchor="middle" class="svg-val">928.3 µs</text>
 <text x="140.8" y="252" text-anchor="middle" class="svg-axis">V0 Scalar+Alloc</text>
 <text x="140.8" y="266" text-anchor="middle" class="svg-note">1.0x | 52a</text>
-<rect x="232.9" y="89.8" width="75.2" height="146.2" rx="4" fill="#f97316"><title>V1_SoA_Layout: 1.89 ms (1.14x vs V0), 0 allocs/op</title></rect>
-<text x="270.5" y="83.8" text-anchor="middle" class="svg-val">1.89 ms</text>
+<rect x="232.9" y="99.6" width="75.2" height="136.4" rx="4" fill="#f97316"><title>V1_SoA_Layout: 758.3 µs (1.22x vs V0), 0 allocs/op</title></rect>
+<text x="270.5" y="93.6" text-anchor="middle" class="svg-val">758.3 µs</text>
 <text x="270.5" y="252" text-anchor="middle" class="svg-axis">V1 Layout</text>
-<text x="270.5" y="266" text-anchor="middle" class="svg-note">1.1x | 0a</text>
-<rect x="362.6" y="81.5" width="75.2" height="154.5" rx="4" fill="#eab308"><title>V2_SIMD_AVX2: 2.00 ms (1.08x vs V0), 20 allocs/op</title></rect>
-<text x="400.2" y="75.5" text-anchor="middle" class="svg-val">2.00 ms</text>
+<text x="270.5" y="266" text-anchor="middle" class="svg-note">1.2x | 0a</text>
+<rect x="362.6" y="100.8" width="75.2" height="135.2" rx="4" fill="#eab308"><title>V2_SIMD_AVX2: 751.6 µs (1.24x vs V0), 20 allocs/op</title></rect>
+<text x="400.2" y="94.8" text-anchor="middle" class="svg-val">751.6 µs</text>
 <text x="400.2" y="252" text-anchor="middle" class="svg-axis">V2 SIMD</text>
-<text x="400.2" y="266" text-anchor="middle" class="svg-note">1.1x | 20a</text>
-<rect x="492.2" y="90.5" width="75.2" height="145.5" rx="4" fill="#3b82f6"><title>V3_ZeroAlloc_Arena: 1.89 ms (1.15x vs V0), 0 allocs/op</title></rect>
-<text x="529.8" y="84.5" text-anchor="middle" class="svg-val">1.89 ms</text>
+<text x="400.2" y="266" text-anchor="middle" class="svg-note">1.2x | 20a</text>
+<rect x="492.2" y="95.8" width="75.2" height="140.2" rx="4" fill="#3b82f6"><title>V3_ZeroAlloc_Arena: 779.4 µs (1.19x vs V0), 0 allocs/op</title></rect>
+<text x="529.8" y="89.8" text-anchor="middle" class="svg-val">779.4 µs</text>
 <text x="529.8" y="252" text-anchor="middle" class="svg-axis">V3 Zero-Alloc</text>
-<text x="529.8" y="266" text-anchor="middle" class="svg-note">1.1x | 0a</text>
-<rect x="621.9" y="94.6" width="75.2" height="141.4" rx="4" fill="#14b8a6"><title>V4_ZeroCopy_Slice: 1.83 ms (1.18x vs V0), 0 allocs/op</title></rect>
-<text x="659.5" y="88.6" text-anchor="middle" class="svg-val">1.83 ms</text>
+<text x="529.8" y="266" text-anchor="middle" class="svg-note">1.2x | 0a</text>
+<rect x="621.9" y="107.6" width="75.2" height="128.4" rx="4" fill="#14b8a6"><title>V4_ZeroCopy_Slice: 713.8 µs (1.30x vs V0), 0 allocs/op</title></rect>
+<text x="659.5" y="101.6" text-anchor="middle" class="svg-val">713.8 µs</text>
 <text x="659.5" y="252" text-anchor="middle" class="svg-axis">V4 Zero-Copy</text>
-<text x="659.5" y="266" text-anchor="middle" class="svg-note">1.2x | 0a</text>
-<rect x="751.6" y="115.6" width="75.2" height="120.4" rx="4" fill="#10b981"><title>V5_LTO_PGO: 1.56 ms (1.39x vs V0), 0 allocs/op</title></rect>
-<text x="789.2" y="109.6" text-anchor="middle" class="svg-val">1.56 ms</text>
+<text x="659.5" y="266" text-anchor="middle" class="svg-note">1.3x | 0a</text>
+<rect x="751.6" y="98.1" width="75.2" height="137.9" rx="4" fill="#10b981"><title>V5_LTO_PGO: 766.8 µs (1.21x vs V0), 0 allocs/op</title></rect>
+<text x="789.2" y="92.1" text-anchor="middle" class="svg-val">766.8 µs</text>
 <text x="789.2" y="252" text-anchor="middle" class="svg-axis">V5 LTO+PGO</text>
-<text x="789.2" y="266" text-anchor="middle" class="svg-note">1.4x | 0a</text>
+<text x="789.2" y="266" text-anchor="middle" class="svg-note">1.2x | 0a</text>
 </svg></div><div class='tab-panel' id='ab-jsonc'><svg viewBox="0 0 880 290" width="100%" class="chart-svg">
 <text x="76" y="22" class="svg-title">jsonc — V0..V5 Optimization Waterfall (p50 latency, lower is better)</text>
 <line x1="76" y1="236.0" x2="854" y2="236.0" class="grid-line"/>
 <text x="68" y="240.0" text-anchor="end" class="svg-axis">0 ns</text>
 <line x1="76" y1="188.0" x2="854" y2="188.0" class="grid-line"/>
-<text x="68" y="192.0" text-anchor="end" class="svg-axis">50.7 µs</text>
+<text x="68" y="192.0" text-anchor="end" class="svg-axis">43.6 µs</text>
 <line x1="76" y1="140.0" x2="854" y2="140.0" class="grid-line"/>
-<text x="68" y="144.0" text-anchor="end" class="svg-axis">101.5 µs</text>
+<text x="68" y="144.0" text-anchor="end" class="svg-axis">87.3 µs</text>
 <line x1="76" y1="92.0" x2="854" y2="92.0" class="grid-line"/>
-<text x="68" y="96.0" text-anchor="end" class="svg-axis">152.2 µs</text>
+<text x="68" y="96.0" text-anchor="end" class="svg-axis">130.9 µs</text>
 <line x1="76" y1="44.0" x2="854" y2="44.0" class="grid-line"/>
-<text x="68" y="48.0" text-anchor="end" class="svg-axis">202.9 µs</text>
-<rect x="103.2" y="69.0" width="75.2" height="167.0" rx="4" fill="#ef4444"><title>V0_Scalar_AoS_Alloc: 176.4 µs (1.00x vs V0), 1 allocs/op</title></rect>
-<text x="140.8" y="63.0" text-anchor="middle" class="svg-val">176.4 µs</text>
+<text x="68" y="48.0" text-anchor="end" class="svg-axis">174.6 µs</text>
+<rect x="103.2" y="69.0" width="75.2" height="167.0" rx="4" fill="#ef4444"><title>V0_Scalar_AoS_Alloc: 151.8 µs (1.00x vs V0), 1 allocs/op</title></rect>
+<text x="140.8" y="63.0" text-anchor="middle" class="svg-val">151.8 µs</text>
 <text x="140.8" y="252" text-anchor="middle" class="svg-axis">V0 Scalar+Alloc</text>
 <text x="140.8" y="266" text-anchor="middle" class="svg-note">1.0x | 1a</text>
-<rect x="232.9" y="77.7" width="75.2" height="158.3" rx="4" fill="#f97316"><title>V1_SoA_Layout: 167.3 µs (1.05x vs V0), 0 allocs/op</title></rect>
-<text x="270.5" y="71.7" text-anchor="middle" class="svg-val">167.3 µs</text>
+<rect x="232.9" y="69.3" width="75.2" height="166.7" rx="4" fill="#f97316"><title>V1_SoA_Layout: 151.6 µs (1.00x vs V0), 0 allocs/op</title></rect>
+<text x="270.5" y="63.3" text-anchor="middle" class="svg-val">151.6 µs</text>
 <text x="270.5" y="252" text-anchor="middle" class="svg-axis">V1 Layout</text>
-<text x="270.5" y="266" text-anchor="middle" class="svg-note">1.1x | 0a</text>
-<rect x="362.6" y="164.0" width="75.2" height="72.0" rx="4" fill="#eab308"><title>V2_SIMD_AVX2: 76.0 µs (2.32x vs V0), 0 allocs/op</title></rect>
-<text x="400.2" y="158.0" text-anchor="middle" class="svg-val">76.0 µs</text>
+<text x="270.5" y="266" text-anchor="middle" class="svg-note">1.0x | 0a</text>
+<rect x="362.6" y="173.9" width="75.2" height="62.1" rx="4" fill="#eab308"><title>V2_SIMD_AVX2: 56.5 µs (2.69x vs V0), 0 allocs/op</title></rect>
+<text x="400.2" y="167.9" text-anchor="middle" class="svg-val">56.5 µs</text>
 <text x="400.2" y="252" text-anchor="middle" class="svg-axis">V2 SIMD</text>
-<text x="400.2" y="266" text-anchor="middle" class="svg-note">2.3x | 0a</text>
-<rect x="492.2" y="157.9" width="75.2" height="78.1" rx="4" fill="#3b82f6"><title>V3_ZeroAlloc_Arena: 82.5 µs (2.14x vs V0), 0 allocs/op</title></rect>
-<text x="529.8" y="151.9" text-anchor="middle" class="svg-val">82.5 µs</text>
+<text x="400.2" y="266" text-anchor="middle" class="svg-note">2.7x | 0a</text>
+<rect x="492.2" y="160.3" width="75.2" height="75.7" rx="4" fill="#3b82f6"><title>V3_ZeroAlloc_Arena: 68.8 µs (2.21x vs V0), 0 allocs/op</title></rect>
+<text x="529.8" y="154.3" text-anchor="middle" class="svg-val">68.8 µs</text>
 <text x="529.8" y="252" text-anchor="middle" class="svg-axis">V3 Zero-Alloc</text>
-<text x="529.8" y="266" text-anchor="middle" class="svg-note">2.1x | 0a</text>
-<rect x="621.9" y="158.4" width="75.2" height="77.6" rx="4" fill="#14b8a6"><title>V4_ZeroCopy_Slice: 82.0 µs (2.15x vs V0), 0 allocs/op</title></rect>
-<text x="659.5" y="152.4" text-anchor="middle" class="svg-val">82.0 µs</text>
+<text x="529.8" y="266" text-anchor="middle" class="svg-note">2.2x | 0a</text>
+<rect x="621.9" y="161.3" width="75.2" height="74.7" rx="4" fill="#14b8a6"><title>V4_ZeroCopy_Slice: 67.9 µs (2.24x vs V0), 0 allocs/op</title></rect>
+<text x="659.5" y="155.3" text-anchor="middle" class="svg-val">67.9 µs</text>
 <text x="659.5" y="252" text-anchor="middle" class="svg-axis">V4 Zero-Copy</text>
 <text x="659.5" y="266" text-anchor="middle" class="svg-note">2.2x | 0a</text>
-<rect x="751.6" y="164.9" width="75.2" height="71.1" rx="4" fill="#10b981"><title>V5_LTO_PGO: 75.1 µs (2.35x vs V0), 0 allocs/op</title></rect>
-<text x="789.2" y="158.9" text-anchor="middle" class="svg-val">75.1 µs</text>
+<rect x="751.6" y="164.2" width="75.2" height="71.8" rx="4" fill="#10b981"><title>V5_LTO_PGO: 65.3 µs (2.33x vs V0), 0 allocs/op</title></rect>
+<text x="789.2" y="158.2" text-anchor="middle" class="svg-val">65.3 µs</text>
 <text x="789.2" y="252" text-anchor="middle" class="svg-axis">V5 LTO+PGO</text>
 <text x="789.2" y="266" text-anchor="middle" class="svg-note">2.3x | 0a</text>
 </svg></div><div class='tab-panel' id='ab-particles'><svg viewBox="0 0 880 290" width="100%" class="chart-svg">
@@ -241,145 +241,145 @@ th:hover { color:var(--ink); }
 <line x1="76" y1="236.0" x2="854" y2="236.0" class="grid-line"/>
 <text x="68" y="240.0" text-anchor="end" class="svg-axis">0 ns</text>
 <line x1="76" y1="188.0" x2="854" y2="188.0" class="grid-line"/>
-<text x="68" y="192.0" text-anchor="end" class="svg-axis">5.08 ms</text>
+<text x="68" y="192.0" text-anchor="end" class="svg-axis">2.96 ms</text>
 <line x1="76" y1="140.0" x2="854" y2="140.0" class="grid-line"/>
-<text x="68" y="144.0" text-anchor="end" class="svg-axis">10.16 ms</text>
+<text x="68" y="144.0" text-anchor="end" class="svg-axis">5.93 ms</text>
 <line x1="76" y1="92.0" x2="854" y2="92.0" class="grid-line"/>
-<text x="68" y="96.0" text-anchor="end" class="svg-axis">15.24 ms</text>
+<text x="68" y="96.0" text-anchor="end" class="svg-axis">8.89 ms</text>
 <line x1="76" y1="44.0" x2="854" y2="44.0" class="grid-line"/>
-<text x="68" y="48.0" text-anchor="end" class="svg-axis">20.33 ms</text>
-<rect x="103.2" y="180.2" width="75.2" height="55.8" rx="4" fill="#ef4444"><title>V0_Scalar_AoS_Alloc: 5.90 ms (1.00x vs V0), 201 allocs/op</title></rect>
-<text x="140.8" y="174.2" text-anchor="middle" class="svg-val">5.90 ms</text>
+<text x="68" y="48.0" text-anchor="end" class="svg-axis">11.86 ms</text>
+<rect x="103.2" y="128.2" width="75.2" height="107.8" rx="4" fill="#ef4444"><title>V0_Scalar_AoS_Alloc: 6.65 ms (1.00x vs V0), 201 allocs/op</title></rect>
+<text x="140.8" y="122.2" text-anchor="middle" class="svg-val">6.65 ms</text>
 <text x="140.8" y="252" text-anchor="middle" class="svg-axis">V0 Scalar+Alloc</text>
 <text x="140.8" y="266" text-anchor="middle" class="svg-note">1.0x | 201a</text>
-<rect x="232.9" y="185.7" width="75.2" height="50.3" rx="4" fill="#f97316"><title>V1_SoA_Layout: 5.33 ms (1.11x vs V0), 200 allocs/op</title></rect>
-<text x="270.5" y="179.7" text-anchor="middle" class="svg-val">5.33 ms</text>
+<rect x="232.9" y="149.8" width="75.2" height="86.2" rx="4" fill="#f97316"><title>V1_SoA_Layout: 5.32 ms (1.25x vs V0), 200 allocs/op</title></rect>
+<text x="270.5" y="143.8" text-anchor="middle" class="svg-val">5.32 ms</text>
 <text x="270.5" y="252" text-anchor="middle" class="svg-axis">V1 Layout</text>
-<text x="270.5" y="266" text-anchor="middle" class="svg-note">1.1x | 200a</text>
-<rect x="362.6" y="78.3" width="75.2" height="157.7" rx="4" fill="#eab308"><title>V2_SIMD_AVX2: 16.70 ms (0.35x vs V0), 23 allocs/op</title></rect>
-<text x="400.2" y="72.3" text-anchor="middle" class="svg-val">16.70 ms</text>
+<text x="270.5" y="266" text-anchor="middle" class="svg-note">1.3x | 200a</text>
+<rect x="362.6" y="81.4" width="75.2" height="154.6" rx="4" fill="#eab308"><title>V2_SIMD_AVX2: 9.55 ms (0.70x vs V0), 24 allocs/op</title></rect>
+<text x="400.2" y="75.4" text-anchor="middle" class="svg-val">9.55 ms</text>
 <text x="400.2" y="252" text-anchor="middle" class="svg-axis">V2 SIMD</text>
-<text x="400.2" y="266" text-anchor="middle" class="svg-note">0.4x | 23a</text>
-<rect x="492.2" y="69.0" width="75.2" height="167.0" rx="4" fill="#3b82f6"><title>V3_ZeroAlloc_Arena: 17.67 ms (0.33x vs V0), 0 allocs/op</title></rect>
-<text x="529.8" y="63.0" text-anchor="middle" class="svg-val">17.67 ms</text>
+<text x="400.2" y="266" text-anchor="middle" class="svg-note">0.7x | 24a</text>
+<rect x="492.2" y="69.0" width="75.2" height="167.0" rx="4" fill="#3b82f6"><title>V3_ZeroAlloc_Arena: 10.31 ms (0.65x vs V0), 0 allocs/op</title></rect>
+<text x="529.8" y="63.0" text-anchor="middle" class="svg-val">10.31 ms</text>
 <text x="529.8" y="252" text-anchor="middle" class="svg-axis">V3 Zero-Alloc</text>
-<text x="529.8" y="266" text-anchor="middle" class="svg-note">0.3x | 0a</text>
-<rect x="621.9" y="143.8" width="75.2" height="92.2" rx="4" fill="#14b8a6"><title>V4_ZeroCopy_Slice: 9.76 ms (0.61x vs V0), 0 allocs/op</title></rect>
-<text x="659.5" y="137.8" text-anchor="middle" class="svg-val">9.76 ms</text>
+<text x="529.8" y="266" text-anchor="middle" class="svg-note">0.6x | 0a</text>
+<rect x="621.9" y="214.2" width="75.2" height="21.8" rx="4" fill="#14b8a6"><title>V4_ZeroCopy_Slice: 1.35 ms (4.93x vs V0), 0 allocs/op</title></rect>
+<text x="659.5" y="208.2" text-anchor="middle" class="svg-val">1.35 ms</text>
 <text x="659.5" y="252" text-anchor="middle" class="svg-axis">V4 Zero-Copy</text>
-<text x="659.5" y="266" text-anchor="middle" class="svg-note">0.6x | 0a</text>
-<rect x="751.6" y="151.2" width="75.2" height="84.8" rx="4" fill="#10b981"><title>V5_LTO_PGO: 8.97 ms (0.66x vs V0), 0 allocs/op</title></rect>
-<text x="789.2" y="145.2" text-anchor="middle" class="svg-val">8.97 ms</text>
+<text x="659.5" y="266" text-anchor="middle" class="svg-note">4.9x | 0a</text>
+<rect x="751.6" y="214.4" width="75.2" height="21.6" rx="4" fill="#10b981"><title>V5_LTO_PGO: 1.33 ms (4.99x vs V0), 0 allocs/op</title></rect>
+<text x="789.2" y="208.4" text-anchor="middle" class="svg-val">1.33 ms</text>
 <text x="789.2" y="252" text-anchor="middle" class="svg-axis">V5 LTO+PGO</text>
-<text x="789.2" y="266" text-anchor="middle" class="svg-note">0.7x | 0a</text>
+<text x="789.2" y="266" text-anchor="middle" class="svg-note">5.0x | 0a</text>
 </svg></div><div class='tab-panel' id='ab-puppet-skin'><svg viewBox="0 0 880 290" width="100%" class="chart-svg">
 <text x="76" y="22" class="svg-title">puppet-skin — V0..V5 Optimization Waterfall (p50 latency, lower is better)</text>
 <line x1="76" y1="236.0" x2="854" y2="236.0" class="grid-line"/>
 <text x="68" y="240.0" text-anchor="end" class="svg-axis">0 ns</text>
 <line x1="76" y1="188.0" x2="854" y2="188.0" class="grid-line"/>
-<text x="68" y="192.0" text-anchor="end" class="svg-axis">5.78 ms</text>
+<text x="68" y="192.0" text-anchor="end" class="svg-axis">7.92 ms</text>
 <line x1="76" y1="140.0" x2="854" y2="140.0" class="grid-line"/>
-<text x="68" y="144.0" text-anchor="end" class="svg-axis">11.56 ms</text>
+<text x="68" y="144.0" text-anchor="end" class="svg-axis">15.83 ms</text>
 <line x1="76" y1="92.0" x2="854" y2="92.0" class="grid-line"/>
-<text x="68" y="96.0" text-anchor="end" class="svg-axis">17.35 ms</text>
+<text x="68" y="96.0" text-anchor="end" class="svg-axis">23.75 ms</text>
 <line x1="76" y1="44.0" x2="854" y2="44.0" class="grid-line"/>
-<text x="68" y="48.0" text-anchor="end" class="svg-axis">23.13 ms</text>
-<rect x="103.2" y="174.8" width="75.2" height="61.2" rx="4" fill="#ef4444"><title>V0_Scalar_AoS_Alloc: 7.38 ms (1.00x vs V0), 200 allocs/op</title></rect>
-<text x="140.8" y="168.8" text-anchor="middle" class="svg-val">7.38 ms</text>
+<text x="68" y="48.0" text-anchor="end" class="svg-axis">31.67 ms</text>
+<rect x="103.2" y="196.6" width="75.2" height="39.4" rx="4" fill="#ef4444"><title>V0_Scalar_AoS_Alloc: 6.50 ms (1.00x vs V0), 200 allocs/op</title></rect>
+<text x="140.8" y="190.6" text-anchor="middle" class="svg-val">6.50 ms</text>
 <text x="140.8" y="252" text-anchor="middle" class="svg-axis">V0 Scalar+Alloc</text>
 <text x="140.8" y="266" text-anchor="middle" class="svg-note">1.0x | 200a</text>
-<rect x="232.9" y="173.8" width="75.2" height="62.2" rx="4" fill="#f97316"><title>V1_SoA_Layout: 7.49 ms (0.98x vs V0), 200 allocs/op</title></rect>
-<text x="270.5" y="167.8" text-anchor="middle" class="svg-val">7.49 ms</text>
+<rect x="232.9" y="194.2" width="75.2" height="41.8" rx="4" fill="#f97316"><title>V1_SoA_Layout: 6.89 ms (0.94x vs V0), 200 allocs/op</title></rect>
+<text x="270.5" y="188.2" text-anchor="middle" class="svg-val">6.89 ms</text>
 <text x="270.5" y="252" text-anchor="middle" class="svg-axis">V1 Layout</text>
-<text x="270.5" y="266" text-anchor="middle" class="svg-note">1.0x | 200a</text>
-<rect x="362.6" y="99.8" width="75.2" height="136.2" rx="4" fill="#eab308"><title>V2_SIMD_AVX2: 16.41 ms (0.45x vs V0), 1 allocs/op</title></rect>
-<text x="400.2" y="93.8" text-anchor="middle" class="svg-val">16.41 ms</text>
+<text x="270.5" y="266" text-anchor="middle" class="svg-note">0.9x | 200a</text>
+<rect x="362.6" y="94.7" width="75.2" height="141.3" rx="4" fill="#eab308"><title>V2_SIMD_AVX2: 23.31 ms (0.28x vs V0), 1 allocs/op</title></rect>
+<text x="400.2" y="88.7" text-anchor="middle" class="svg-val">23.31 ms</text>
 <text x="400.2" y="252" text-anchor="middle" class="svg-axis">V2 SIMD</text>
-<text x="400.2" y="266" text-anchor="middle" class="svg-note">0.4x | 1a</text>
-<rect x="492.2" y="69.0" width="75.2" height="167.0" rx="4" fill="#3b82f6"><title>V3_ZeroAlloc_Arena: 20.11 ms (0.37x vs V0), 0 allocs/op</title></rect>
-<text x="529.8" y="63.0" text-anchor="middle" class="svg-val">20.11 ms</text>
+<text x="400.2" y="266" text-anchor="middle" class="svg-note">0.3x | 1a</text>
+<rect x="492.2" y="69.0" width="75.2" height="167.0" rx="4" fill="#3b82f6"><title>V3_ZeroAlloc_Arena: 27.54 ms (0.24x vs V0), 0 allocs/op</title></rect>
+<text x="529.8" y="63.0" text-anchor="middle" class="svg-val">27.54 ms</text>
 <text x="529.8" y="252" text-anchor="middle" class="svg-axis">V3 Zero-Alloc</text>
-<text x="529.8" y="266" text-anchor="middle" class="svg-note">0.4x | 0a</text>
-<rect x="621.9" y="98.1" width="75.2" height="137.9" rx="4" fill="#14b8a6"><title>V4_ZeroCopy_Slice: 16.61 ms (0.44x vs V0), 0 allocs/op</title></rect>
-<text x="659.5" y="92.1" text-anchor="middle" class="svg-val">16.61 ms</text>
+<text x="529.8" y="266" text-anchor="middle" class="svg-note">0.2x | 0a</text>
+<rect x="621.9" y="81.3" width="75.2" height="154.7" rx="4" fill="#14b8a6"><title>V4_ZeroCopy_Slice: 25.52 ms (0.25x vs V0), 0 allocs/op</title></rect>
+<text x="659.5" y="75.3" text-anchor="middle" class="svg-val">25.52 ms</text>
 <text x="659.5" y="252" text-anchor="middle" class="svg-axis">V4 Zero-Copy</text>
-<text x="659.5" y="266" text-anchor="middle" class="svg-note">0.4x | 0a</text>
-<rect x="751.6" y="117.7" width="75.2" height="118.3" rx="4" fill="#10b981"><title>V5_LTO_PGO: 14.25 ms (0.52x vs V0), 0 allocs/op</title></rect>
-<text x="789.2" y="111.7" text-anchor="middle" class="svg-val">14.25 ms</text>
+<text x="659.5" y="266" text-anchor="middle" class="svg-note">0.3x | 0a</text>
+<rect x="751.6" y="83.0" width="75.2" height="153.0" rx="4" fill="#10b981"><title>V5_LTO_PGO: 25.24 ms (0.26x vs V0), 0 allocs/op</title></rect>
+<text x="789.2" y="77.0" text-anchor="middle" class="svg-val">25.24 ms</text>
 <text x="789.2" y="252" text-anchor="middle" class="svg-axis">V5 LTO+PGO</text>
-<text x="789.2" y="266" text-anchor="middle" class="svg-note">0.5x | 0a</text>
+<text x="789.2" y="266" text-anchor="middle" class="svg-note">0.3x | 0a</text>
 </svg></div><div class='tab-panel' id='ab-shader-transpile'><svg viewBox="0 0 880 290" width="100%" class="chart-svg">
 <text x="76" y="22" class="svg-title">shader-transpile — V0..V5 Optimization Waterfall (p50 latency, lower is better)</text>
 <line x1="76" y1="236.0" x2="854" y2="236.0" class="grid-line"/>
 <text x="68" y="240.0" text-anchor="end" class="svg-axis">0 ns</text>
 <line x1="76" y1="188.0" x2="854" y2="188.0" class="grid-line"/>
-<text x="68" y="192.0" text-anchor="end" class="svg-axis">16.0 µs</text>
+<text x="68" y="192.0" text-anchor="end" class="svg-axis">13.2 µs</text>
 <line x1="76" y1="140.0" x2="854" y2="140.0" class="grid-line"/>
-<text x="68" y="144.0" text-anchor="end" class="svg-axis">32.1 µs</text>
+<text x="68" y="144.0" text-anchor="end" class="svg-axis">26.5 µs</text>
 <line x1="76" y1="92.0" x2="854" y2="92.0" class="grid-line"/>
-<text x="68" y="96.0" text-anchor="end" class="svg-axis">48.1 µs</text>
+<text x="68" y="96.0" text-anchor="end" class="svg-axis">39.7 µs</text>
 <line x1="76" y1="44.0" x2="854" y2="44.0" class="grid-line"/>
-<text x="68" y="48.0" text-anchor="end" class="svg-axis">64.1 µs</text>
-<rect x="103.2" y="74.6" width="75.2" height="161.4" rx="4" fill="#ef4444"><title>V0_Scalar_AoS_Alloc: 53.9 µs (1.00x vs V0), 71 allocs/op</title></rect>
-<text x="140.8" y="68.6" text-anchor="middle" class="svg-val">53.9 µs</text>
+<text x="68" y="48.0" text-anchor="end" class="svg-axis">52.9 µs</text>
+<rect x="103.2" y="69.0" width="75.2" height="167.0" rx="4" fill="#ef4444"><title>V0_Scalar_AoS_Alloc: 46.0 µs (1.00x vs V0), 71 allocs/op</title></rect>
+<text x="140.8" y="63.0" text-anchor="middle" class="svg-val">46.0 µs</text>
 <text x="140.8" y="252" text-anchor="middle" class="svg-axis">V0 Scalar+Alloc</text>
 <text x="140.8" y="266" text-anchor="middle" class="svg-note">1.0x | 71a</text>
-<rect x="232.9" y="69.0" width="75.2" height="167.0" rx="4" fill="#f97316"><title>V1_SoA_Layout: 55.8 µs (0.97x vs V0), 27 allocs/op</title></rect>
-<text x="270.5" y="63.0" text-anchor="middle" class="svg-val">55.8 µs</text>
+<rect x="232.9" y="72.4" width="75.2" height="163.6" rx="4" fill="#f97316"><title>V1_SoA_Layout: 45.1 µs (1.02x vs V0), 27 allocs/op</title></rect>
+<text x="270.5" y="66.4" text-anchor="middle" class="svg-val">45.1 µs</text>
 <text x="270.5" y="252" text-anchor="middle" class="svg-axis">V1 Layout</text>
 <text x="270.5" y="266" text-anchor="middle" class="svg-note">1.0x | 27a</text>
-<rect x="362.6" y="83.6" width="75.2" height="152.4" rx="4" fill="#eab308"><title>V2_SIMD_AVX2: 50.9 µs (1.06x vs V0), 0 allocs/op</title></rect>
-<text x="400.2" y="77.6" text-anchor="middle" class="svg-val">50.9 µs</text>
+<rect x="362.6" y="80.8" width="75.2" height="155.2" rx="4" fill="#eab308"><title>V2_SIMD_AVX2: 42.8 µs (1.08x vs V0), 0 allocs/op</title></rect>
+<text x="400.2" y="74.8" text-anchor="middle" class="svg-val">42.8 µs</text>
 <text x="400.2" y="252" text-anchor="middle" class="svg-axis">V2 SIMD</text>
 <text x="400.2" y="266" text-anchor="middle" class="svg-note">1.1x | 0a</text>
-<rect x="492.2" y="83.9" width="75.2" height="152.1" rx="4" fill="#3b82f6"><title>V3_ZeroAlloc_Arena: 50.8 µs (1.06x vs V0), 0 allocs/op</title></rect>
-<text x="529.8" y="77.9" text-anchor="middle" class="svg-val">50.8 µs</text>
+<rect x="492.2" y="80.7" width="75.2" height="155.3" rx="4" fill="#3b82f6"><title>V3_ZeroAlloc_Arena: 42.8 µs (1.07x vs V0), 0 allocs/op</title></rect>
+<text x="529.8" y="74.7" text-anchor="middle" class="svg-val">42.8 µs</text>
 <text x="529.8" y="252" text-anchor="middle" class="svg-axis">V3 Zero-Alloc</text>
 <text x="529.8" y="266" text-anchor="middle" class="svg-note">1.1x | 0a</text>
-<rect x="621.9" y="233.0" width="75.2" height="3.0" rx="4" fill="#14b8a6"><title>V4_ZeroCopy_Slice: 30 ns (1797.57x vs V0), 0 allocs/op</title></rect>
+<rect x="621.9" y="233.0" width="75.2" height="3.0" rx="4" fill="#14b8a6"><title>V4_ZeroCopy_Slice: 30 ns (1533.73x vs V0), 0 allocs/op</title></rect>
 <text x="659.5" y="227.0" text-anchor="middle" class="svg-val">30 ns</text>
 <text x="659.5" y="252" text-anchor="middle" class="svg-axis">V4 Zero-Copy</text>
-<text x="659.5" y="266" text-anchor="middle" class="svg-note">1797.6x | 0a</text>
-<rect x="751.6" y="233.0" width="75.2" height="3.0" rx="4" fill="#10b981"><title>V5_LTO_PGO: 49 ns (1100.55x vs V0), 0 allocs/op</title></rect>
-<text x="789.2" y="227.0" text-anchor="middle" class="svg-val">49 ns</text>
+<text x="659.5" y="266" text-anchor="middle" class="svg-note">1533.7x | 0a</text>
+<rect x="751.6" y="233.0" width="75.2" height="3.0" rx="4" fill="#10b981"><title>V5_LTO_PGO: 48 ns (958.58x vs V0), 0 allocs/op</title></rect>
+<text x="789.2" y="227.0" text-anchor="middle" class="svg-val">48 ns</text>
 <text x="789.2" y="252" text-anchor="middle" class="svg-axis">V5 LTO+PGO</text>
-<text x="789.2" y="266" text-anchor="middle" class="svg-note">1100.6x | 0a</text>
+<text x="789.2" y="266" text-anchor="middle" class="svg-note">958.6x | 0a</text>
 </svg></div><div class='tab-panel' id='ab-tex-dxt5-lz4'><svg viewBox="0 0 880 290" width="100%" class="chart-svg">
 <text x="76" y="22" class="svg-title">tex-dxt5-lz4 — V0..V5 Optimization Waterfall (p50 latency, lower is better)</text>
 <line x1="76" y1="236.0" x2="854" y2="236.0" class="grid-line"/>
 <text x="68" y="240.0" text-anchor="end" class="svg-axis">0 ns</text>
 <line x1="76" y1="188.0" x2="854" y2="188.0" class="grid-line"/>
-<text x="68" y="192.0" text-anchor="end" class="svg-axis">126.3 µs</text>
+<text x="68" y="192.0" text-anchor="end" class="svg-axis">130.9 µs</text>
 <line x1="76" y1="140.0" x2="854" y2="140.0" class="grid-line"/>
-<text x="68" y="144.0" text-anchor="end" class="svg-axis">252.5 µs</text>
+<text x="68" y="144.0" text-anchor="end" class="svg-axis">261.9 µs</text>
 <line x1="76" y1="92.0" x2="854" y2="92.0" class="grid-line"/>
-<text x="68" y="96.0" text-anchor="end" class="svg-axis">378.8 µs</text>
+<text x="68" y="96.0" text-anchor="end" class="svg-axis">392.8 µs</text>
 <line x1="76" y1="44.0" x2="854" y2="44.0" class="grid-line"/>
-<text x="68" y="48.0" text-anchor="end" class="svg-axis">505.1 µs</text>
-<rect x="103.2" y="69.0" width="75.2" height="167.0" rx="4" fill="#ef4444"><title>V0_Scalar_AoS_Alloc: 439.2 µs (1.00x vs V0), 2 allocs/op</title></rect>
-<text x="140.8" y="63.0" text-anchor="middle" class="svg-val">439.2 µs</text>
+<text x="68" y="48.0" text-anchor="end" class="svg-axis">523.7 µs</text>
+<rect x="103.2" y="71.1" width="75.2" height="164.9" rx="4" fill="#ef4444"><title>V0_Scalar_AoS_Alloc: 449.7 µs (1.00x vs V0), 2 allocs/op</title></rect>
+<text x="140.8" y="65.1" text-anchor="middle" class="svg-val">449.7 µs</text>
 <text x="140.8" y="252" text-anchor="middle" class="svg-axis">V0 Scalar+Alloc</text>
 <text x="140.8" y="266" text-anchor="middle" class="svg-note">1.0x | 2a</text>
-<rect x="232.9" y="71.6" width="75.2" height="164.4" rx="4" fill="#f97316"><title>V1_SoA_Layout: 432.5 µs (1.02x vs V0), 2 allocs/op</title></rect>
-<text x="270.5" y="65.6" text-anchor="middle" class="svg-val">432.5 µs</text>
+<rect x="232.9" y="69.0" width="75.2" height="167.0" rx="4" fill="#f97316"><title>V1_SoA_Layout: 455.4 µs (0.99x vs V0), 2 allocs/op</title></rect>
+<text x="270.5" y="63.0" text-anchor="middle" class="svg-val">455.4 µs</text>
 <text x="270.5" y="252" text-anchor="middle" class="svg-axis">V1 Layout</text>
 <text x="270.5" y="266" text-anchor="middle" class="svg-note">1.0x | 2a</text>
-<rect x="362.6" y="110.4" width="75.2" height="125.6" rx="4" fill="#eab308"><title>V2_SIMD_AVX2: 330.4 µs (1.33x vs V0), 2 allocs/op</title></rect>
-<text x="400.2" y="104.4" text-anchor="middle" class="svg-val">330.4 µs</text>
+<rect x="362.6" y="123.7" width="75.2" height="112.3" rx="4" fill="#eab308"><title>V2_SIMD_AVX2: 306.4 µs (1.47x vs V0), 2 allocs/op</title></rect>
+<text x="400.2" y="117.7" text-anchor="middle" class="svg-val">306.4 µs</text>
 <text x="400.2" y="252" text-anchor="middle" class="svg-axis">V2 SIMD</text>
-<text x="400.2" y="266" text-anchor="middle" class="svg-note">1.3x | 2a</text>
-<rect x="492.2" y="120.6" width="75.2" height="115.4" rx="4" fill="#3b82f6"><title>V3_ZeroAlloc_Arena: 303.5 µs (1.45x vs V0), 0 allocs/op</title></rect>
-<text x="529.8" y="114.6" text-anchor="middle" class="svg-val">303.5 µs</text>
+<text x="400.2" y="266" text-anchor="middle" class="svg-note">1.5x | 2a</text>
+<rect x="492.2" y="127.4" width="75.2" height="108.6" rx="4" fill="#3b82f6"><title>V3_ZeroAlloc_Arena: 296.4 µs (1.52x vs V0), 0 allocs/op</title></rect>
+<text x="529.8" y="121.4" text-anchor="middle" class="svg-val">296.4 µs</text>
 <text x="529.8" y="252" text-anchor="middle" class="svg-axis">V3 Zero-Alloc</text>
-<text x="529.8" y="266" text-anchor="middle" class="svg-note">1.4x | 0a</text>
-<rect x="621.9" y="121.5" width="75.2" height="114.5" rx="4" fill="#14b8a6"><title>V4_ZeroCopy_Slice: 301.3 µs (1.46x vs V0), 0 allocs/op</title></rect>
-<text x="659.5" y="115.5" text-anchor="middle" class="svg-val">301.3 µs</text>
+<text x="529.8" y="266" text-anchor="middle" class="svg-note">1.5x | 0a</text>
+<rect x="621.9" y="127.5" width="75.2" height="108.5" rx="4" fill="#14b8a6"><title>V4_ZeroCopy_Slice: 296.0 µs (1.52x vs V0), 0 allocs/op</title></rect>
+<text x="659.5" y="121.5" text-anchor="middle" class="svg-val">296.0 µs</text>
 <text x="659.5" y="252" text-anchor="middle" class="svg-axis">V4 Zero-Copy</text>
 <text x="659.5" y="266" text-anchor="middle" class="svg-note">1.5x | 0a</text>
-<rect x="751.6" y="133.6" width="75.2" height="102.4" rx="4" fill="#10b981"><title>V5_LTO_PGO: 269.5 µs (1.63x vs V0), 0 allocs/op</title></rect>
-<text x="789.2" y="127.6" text-anchor="middle" class="svg-val">269.5 µs</text>
+<rect x="751.6" y="141.8" width="75.2" height="94.2" rx="4" fill="#10b981"><title>V5_LTO_PGO: 257.0 µs (1.75x vs V0), 0 allocs/op</title></rect>
+<text x="789.2" y="135.8" text-anchor="middle" class="svg-val">257.0 µs</text>
 <text x="789.2" y="252" text-anchor="middle" class="svg-axis">V5 LTO+PGO</text>
-<text x="789.2" y="266" text-anchor="middle" class="svg-note">1.6x | 0a</text>
+<text x="789.2" y="266" text-anchor="middle" class="svg-note">1.7x | 0a</text>
 </svg></div>
   </section>
 
@@ -400,10 +400,10 @@ th:hover { color:var(--ink); }
 <text x="310.8" y="138" class="svg-val">6.00 MiB</text>
 <text x="260" y="166" text-anchor="end" class="svg-label">frame-blood Linux frame-blood-tools</text>
 <rect x="270" y="154" width="5.3" height="16" rx="3" fill="#10b981"/>
-<text x="283.3" y="166" class="svg-val">998.6 KiB</text>
+<text x="283.3" y="166" class="svg-val">1000.2 KiB</text>
 <text x="260" y="194" text-anchor="end" class="svg-label">frame-blood Linux frame-blood-worker</text>
 <rect x="270" y="182" width="3.2" height="16" rx="3" fill="#14b8a6"/>
-<text x="281.2" y="194" class="svg-val">593.5 KiB</text>
+<text x="281.2" y="194" class="svg-val">598.3 KiB</text>
 <text x="260" y="222" text-anchor="end" class="svg-label">frame-blood Linux frame-blood-ui</text>
 <rect x="270" y="210" width="2.0" height="16" rx="3" fill="#06b6d4"/>
 <text x="280.0" y="222" class="svg-val">267.1 KiB</text>
@@ -411,11 +411,11 @@ th:hover { color:var(--ink); }
 <rect x="270" y="238" width="5.5" height="16" rx="3" fill="#34d399"/>
 <text x="283.5" y="250" class="svg-val">1.00 MiB</text>
 <text x="260" y="278" text-anchor="end" class="svg-label">frame-blood Win64 frame-blood-worker.exe</text>
-<rect x="270" y="266" width="3.4" height="16" rx="3" fill="#2dd4bf"/>
-<text x="281.4" y="278" class="svg-val">638.5 KiB</text>
+<rect x="270" y="266" width="3.6" height="16" rx="3" fill="#2dd4bf"/>
+<text x="281.6" y="278" class="svg-val">667.5 KiB</text>
 <text x="260" y="306" text-anchor="end" class="svg-label">frame-blood Win64 frame-blood-ui.exe</text>
 <rect x="270" y="294" width="2.0" height="16" rx="3" fill="#38bdf8"/>
-<text x="280.0" y="306" class="svg-val">287.0 KiB</text>
+<text x="280.0" y="306" class="svg-val">365.0 KiB</text>
 </svg>
   </section>
 

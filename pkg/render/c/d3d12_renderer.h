@@ -135,6 +135,9 @@ void fb_d3d12_wait_idle(FbD3D12Renderer *r);
 // Queries current renderer telemetry and resource state.
 void fb_d3d12_get_stats(const FbD3D12Renderer *r, FbD3D12Stats *out_stats);
 
+// Queries current local DXGI video memory usage in bytes (0 if unavailable).
+uint64_t fb_d3d12_query_vram_bytes(const FbD3D12Renderer *r);
+
 #ifdef __cplusplus
 }
 #endif

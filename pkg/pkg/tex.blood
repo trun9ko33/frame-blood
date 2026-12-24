@@ -627,7 +627,8 @@ pub fn TexFile.unpack_mipmap_into(
 }
 
 /// Decodes a pixel mipmap (RGBA8888, RG88, R8, DXT1, DXT3, DXT5, optional LZ4) into caller buffers.
-/// When `mip.was_lz4_compressed` is true, `scratch` receives the LZ4-decompressed payload first.
+/// When `tex.header.format == .Rgba8888` and LZ4-compressed, decompresses directly into `dst_rgba`
+/// (zero scratch write, zero extra copy). Otherwise `scratch` receives the LZ4-decompressed payload.
 /// Performs zero heap allocations. Fails with `.EmbeddedVideo` on MP4 or `.UnsupportedFormat` on
 /// embedded codecs (PNG/JPEG/GIF/WebP/etc.; inspect via `detect_embedded_kind`).
 pub fn TexFile.decode_mipmap_rgba_into(
@@ -644,9 +645,148 @@ pub fn TexFile.decode_mipmap_rgba_into(
     let .Some(mip) = tex.mipmap_meta(image_index, mip_index) else {
         fail .MissingImage { index: image_index }
     }
+    decode_mip_meta_rgba_into(tex.header.format, tex.free_image_format, mip, bytes, mut scratch, mut dst_rgba)?
+}
+
+/// Zero-alloc metadata for image 0, mipmap 0 of a `.tex` file.
+@derive(Eq, Copy)
+pub struct TexMip0Info {
+    pub format: TexFormat
+    pub free_image_format: i32
+    pub is_video_mp4: bool
+    pub mip: TexMipmapMeta
+}
+
+/// Parses just enough of a `.tex` container to decode `(image 0, mip 0)` with zero heap allocations.
+pub fn parse_tex_mip0_meta(bytes: [u8]) -> TexMip0Info fails { Error } {
+    let r = core.SliceReader.new(bytes)
+    let ver_magic = r.read_cstr_nul_bytes(TEX_MAX_MAGIC_LEN) catch { e => fail map_core_error(e) }
+    let ver_num = match parse_tagged_version(ver_magic, 84u8, 69u8, 88u8, 86u8) {
+        .Some(v) => v
+        .None => fail .UnsupportedMagic { code: 0x5445_5856u32 }
+    }
+    if ver_num < 1u32 || ver_num > 5u32 { fail .UnsupportedVersion { code: ver_num } }
+    let info_magic = r.read_cstr_nul_bytes(TEX_MAX_MAGIC_LEN) catch { e => fail map_core_error(e) }
+    let info_num = match parse_tagged_version(info_magic, 84u8, 69u8, 88u8, 73u8) {
+        .Some(v) => v
+        .None => fail .UnsupportedMagic { code: 0x5445_5849u32 }
+    }
+    if info_num != 1u32 { fail .UnsupportedVersion { code: info_num } }
+    let format_id = r.read_u32_le() catch { e => fail map_core_error(e) }
+    let flags_raw = r.read_u32_le() catch { e => fail map_core_error(e) }
+    let _tw = r.read_u32_le() catch { e => fail map_core_error(e) }
+    let _th = r.read_u32_le() catch { e => fail map_core_error(e) }
+    let _iw = r.read_u32_le() catch { e => fail map_core_error(e) }
+    let _ih = r.read_u32_le() catch { e => fail map_core_error(e) }
+    let _unk = r.read_u32_le() catch { e => fail map_core_error(e) }
+    let format = TexFormat.from_id(format_id)
+    let texb_magic = r.read_cstr_nul_bytes(TEX_MAX_MAGIC_LEN) catch { e => fail map_core_error(e) }
+    let texb_num = match parse_tagged_version(texb_magic, 84u8, 69u8, 88u8, 66u8) {
+        .Some(v) => v
+        .None => fail .UnsupportedMagic { code: 0x5445_5842u32 }
+    }
+    if texb_num < 1u32 || texb_num > 4u32 { fail .UnsupportedVersion { code: texb_num } }
+    let image_count = r.read_u32_le() catch { e => fail map_core_error(e) }
+    if image_count == 0u32 { fail .MissingImage { index: 0u32 } }
+    if image_count > TEX_MAX_IMAGES {
+        fail .LengthLimit { len: image_count.to_u64(), limit: TEX_MAX_IMAGES.to_u64() }
+    }
+    let free_image_format: i32 = if texb_num >= 3u32 { r.read_i32_le() catch { e => fail map_core_error(e) } } else { -1i32 }
+    let is_video_mp4 = if texb_num == 4u32 {
+        let flag = r.read_u32_le() catch { e => fail map_core_error(e) }
+        flag != 0u32 && free_image_format == -1i32
+    } else { false }
+    let mip_count = r.read_u32_le() catch { e => fail map_core_error(e) }
+    if mip_count == 0u32 { fail .MissingImage { index: 0u32 } }
+    if mip_count > TEX_MAX_MIPMAPS {
+        fail .LengthLimit { len: mip_count.to_u64(), limit: TEX_MAX_MIPMAPS.to_u64() }
+    }
+    let cond_offset: u64 = 0u64
+    let cond_len: u64 = 0u64
+    if texb_num == 4u32 && is_video_mp4 {
+        let _p1 = r.read_u32_le() catch { e => fail map_core_error(e) }
+        let _p2 = r.read_u32_le() catch { e => fail map_core_error(e) }
+        cond_offset = r.pos()
+        let cond_slice = r.read_cstr_nul_bytes(TEX_MAX_JSON_LEN) catch { e => fail map_core_error(e) }
+        cond_len = cond_slice.len()
+        let _p3 = r.read_u32_le() catch { e => fail map_core_error(e) }
+    }
+    let width = r.read_u32_le() catch { e => fail map_core_error(e) }
+    let height = r.read_u32_le() catch { e => fail map_core_error(e) }
+    let was_lz4 = false
+    let decomp_bytes: u64 = 0u64
+    if texb_num >= 2u32 {
+        let lz4_flag = r.read_u32_le() catch { e => fail map_core_error(e) }
+        let dec_u32 = r.read_u32_le() catch { e => fail map_core_error(e) }
+        was_lz4 = lz4_flag != 0u32
+        decomp_bytes = dec_u32.to_u64()
+    }
+    let byte_count = (r.read_u32_le() catch { e => fail map_core_error(e) }).to_u64()
+    let data_offset = r.pos()
+    let raw_slice = r.read_bytes(byte_count) catch { e => fail map_core_error(e) }
+    let is_plain_pixels = free_image_format < 0i32
+        && !is_video_mp4
+        && (flags_raw & TEX_FLAG_IS_VIDEO_TEXTURE) == 0u32
+        && (flags_raw & TEX_FLAG_IS_3D) == 0u32
+        && format.is_supported()
+    if was_lz4 {
+        if decomp_bytes > TEX_MAX_DECOMPRESSED_BYTES {
+            fail .LengthLimit { len: decomp_bytes, limit: TEX_MAX_DECOMPRESSED_BYTES }
+        }
+        if is_plain_pixels && !head_contains_ftyp(raw_slice) && decomp_bytes > largest_mip_bytes(width, height) {
+            fail .LengthLimit { len: decomp_bytes, limit: largest_mip_bytes(width, height) }
+        }
+    } else {
+        decomp_bytes = byte_count
+    }
+    TexMip0Info {
+        format,
+        free_image_format,
+        is_video_mp4,
+        mip: TexMipmapMeta {
+            image_index: 0u32,
+            mip_index: 0u32,
+            width,
+            height,
+            was_lz4_compressed: was_lz4,
+            decompressed_bytes: decomp_bytes,
+            data_offset,
+            data_len: byte_count,
+            cond_offset,
+            cond_len,
+        },
+    }
+}
+
+priv fn decode_mip_meta_rgba_into(
+    format: TexFormat,
+    free_image_format: i32,
+    mip: TexMipmapMeta,
+    bytes: [u8],
+    mut scratch: [u8],
+    mut dst_rgba: [u8],
+) -> TexDecodedInfo fails { Error } {
     let raw = mipmap_raw(bytes, mip)
     if !mip.was_lz4_compressed && looks_like_mp4(raw) {
         fail .EmbeddedVideo
+    }
+    // Fast direct bypass: decompress LZ4-compressed RGBA8888 directly into dst_rgba (no scratch write, no copy).
+    if format == .Rgba8888 && mip.was_lz4_compressed && free_image_format < 0i32 {
+        let expected = rgba_bytes_for_dims(mip.width, mip.height)?
+        if mip.decompressed_bytes == expected && dst_rgba.len() >= expected {
+            let written = lz4_decompress_into(raw, mut dst_rgba[0u64..expected])?
+            let head = dst_rgba[0u64..written]
+            if looks_like_mp4(head) {
+                fail .EmbeddedVideo
+            }
+            if looks_like_encoded_image(head) {
+                fail .UnsupportedFormat { format_id: free_image_format.to_u32() }
+            }
+            if written < expected {
+                fail .OutOfBounds { offset: 0u64, needed: expected, remaining: written }
+            }
+            return TexDecodedInfo { width: mip.width, height: mip.height, bytes_written: expected }
+        }
     }
     let src_len: u64 = raw.len()
     let use_scratch = mip.was_lz4_compressed
@@ -668,10 +808,10 @@ pub fn TexFile.decode_mipmap_rgba_into(
     if looks_like_mp4(payload) {
         fail .EmbeddedVideo
     }
-    if tex.free_image_format >= 0i32 || looks_like_encoded_image(payload) {
-        fail .UnsupportedFormat { format_id: tex.free_image_format.to_u32() }
+    if free_image_format >= 0i32 || looks_like_encoded_image(payload) {
+        fail .UnsupportedFormat { format_id: free_image_format.to_u32() }
     }
-    let written = match tex.header.format {
+    let written = match format {
         .Rgba8888 => decode_rgba8888_into(payload, mip.width, mip.height, mut dst_rgba)?
         .Dxt1 => decode_dxt1_into(payload, mip.width, mip.height, mut dst_rgba)?
         .Dxt3 => decode_dxt3_into(payload, mip.width, mip.height, mut dst_rgba)?
@@ -681,6 +821,19 @@ pub fn TexFile.decode_mipmap_rgba_into(
         .Unsupported { id } => fail .UnsupportedFormat { format_id: id }
     }
     TexDecodedInfo { width: mip.width, height: mip.height, bytes_written: written }
+}
+
+/// Zero-allocation fast decode for `(image 0, mipmap 0)` directly from `.tex` bytes.
+pub fn decode_first_mipmap_rgba_into(
+    bytes: [u8],
+    mut scratch: [u8],
+    mut dst_rgba: [u8],
+) -> TexDecodedInfo fails { Error } {
+    let info = parse_tex_mip0_meta(bytes)?
+    if info.is_video_mp4 {
+        fail .EmbeddedVideo
+    }
+    decode_mip_meta_rgba_into(info.format, info.free_image_format, info.mip, bytes, mut scratch, mut dst_rgba)?
 }
 
 /// Computes the exact RGBA8 byte count required for a decoded mipmap.

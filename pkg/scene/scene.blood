@@ -550,6 +550,20 @@ priv fn parse_ortho(mut lex: JsoncLexer, src: [u8], first: Token) -> OrthogonalP
     OrthogonalProjection { width: w, height: h }
 }
 
+@inline
+priv fn key_eq_unchecked(src: [u8], start: u64, key: str) -> bool {
+    let kb: [u8] = key
+    let i: u64 = 0u64
+    let n = kb.len()
+    while i < n {
+        if src[start + i] != kb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
 priv fn parse_general(mut lex: JsoncLexer, src: [u8], first: Token) -> SceneGeneral fails { Error } {
     let g = empty_general()
     if first.kind != .LBrace {
@@ -564,178 +578,264 @@ priv fn parse_general(mut lex: JsoncLexer, src: [u8], first: Token) -> SceneGene
         let c = lex.next_token(src)?
         if c.kind != .Colon { fail .InvalidSyntax { offset: c.start, code: 58u32 } }
         let v = lex.next_token(src)?
-        if token_eq_str(src, k, "ambientcolor") {
-            g.has_ambientcolor = true
-            g.ambientcolor = read_dynamic_value(mut lex, src, v)?
-        } else if token_eq_str(src, k, "skylightcolor") {
-            g.has_skylightcolor = true
-            g.skylightcolor = read_dynamic_value(mut lex, src, v)?
-        } else if token_eq_str(src, k, "clearcolor") {
-            g.has_clearcolor = true
-            g.clearcolor = read_dynamic_value(mut lex, src, v)?
-        } else if token_eq_str(src, k, "clearenabled") {
-            match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { g.has_clearenabled = true
-                    g.clearenabled = b }
-                .None => {} }
-        } else if token_eq_str(src, k, "bloom") {
-            g.has_bloom = true
-            g.bloom = read_dynamic_value(mut lex, src, v)?
-        } else if token_eq_str(src, k, "bloomstrength") {
-            g.has_bloomstrength = true
-            g.bloomstrength = read_dynamic_value(mut lex, src, v)?
-        } else if token_eq_str(src, k, "bloomthreshold") {
-            g.has_bloomthreshold = true
-            g.bloomthreshold = read_dynamic_value(mut lex, src, v)?
-        } else if token_eq_str(src, k, "bloomtint") {
-            g.has_bloomtint = true
-            g.bloomtint = read_dynamic_value(mut lex, src, v)?
-        } else if token_eq_str(src, k, "bloomhdrfeather") {
-            g.has_bloomhdrfeather = true
-            g.bloomhdrfeather = read_dynamic_value(mut lex, src, v)?
-        } else if token_eq_str(src, k, "bloomhdriterations") {
-            g.has_bloomhdriterations = true
-            g.bloomhdriterations = read_dynamic_value(mut lex, src, v)?
-        } else if token_eq_str(src, k, "bloomhdrscatter") {
-            g.has_bloomhdrscatter = true
-            g.bloomhdrscatter = read_dynamic_value(mut lex, src, v)?
-        } else if token_eq_str(src, k, "bloomhdrstrength") {
-            g.has_bloomhdrstrength = true
-            g.bloomhdrstrength = read_dynamic_value(mut lex, src, v)?
-        } else if token_eq_str(src, k, "bloomhdrthreshold") {
-            g.has_bloomhdrthreshold = true
-            g.bloomhdrthreshold = read_dynamic_value(mut lex, src, v)?
-        } else if token_eq_str(src, k, "camerafade") {
-            match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { g.has_camerafade = true
-                    g.camerafade = b }
-                .None => {} }
-        } else if token_eq_str(src, k, "cameraparallax") {
-            g.has_cameraparallax = true
-            g.cameraparallax = read_dynamic_value(mut lex, src, v)?
-        } else if token_eq_str(src, k, "cameraparallaxamount") {
-            g.has_cameraparallaxamount = true
-            g.cameraparallaxamount = read_dynamic_value(mut lex, src, v)?
-        } else if token_eq_str(src, k, "cameraparallaxdelay") {
-            g.has_cameraparallaxdelay = true
-            g.cameraparallaxdelay = read_dynamic_value(mut lex, src, v)?
-        } else if token_eq_str(src, k, "cameraparallaxmouseinfluence") {
-            g.has_cameraparallaxmouseinfluence = true
-            g.cameraparallaxmouseinfluence = read_dynamic_value(mut lex, src, v)?
-        } else if token_eq_str(src, k, "camerapreview") {
-            match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { g.has_camerapreview = true
-                    g.camerapreview = b }
-                .None => {} }
-        } else if token_eq_str(src, k, "camerashake") {
-            g.has_camerashake = true
-            g.camerashake = read_dynamic_value(mut lex, src, v)?
-        } else if token_eq_str(src, k, "camerashakeamplitude") {
-            g.has_camerashakeamplitude = true
-            g.camerashakeamplitude = read_dynamic_value(mut lex, src, v)?
-        } else if token_eq_str(src, k, "camerashakeroughness") {
-            g.has_camerashakeroughness = true
-            g.camerashakeroughness = read_dynamic_value(mut lex, src, v)?
-        } else if token_eq_str(src, k, "camerashakespeed") {
-            g.has_camerashakespeed = true
-            g.camerashakespeed = read_dynamic_value(mut lex, src, v)?
-        } else if token_eq_str(src, k, "fov") {
-            match read_lenient_opt_f32(mut lex, src, v)? { .Some(fv) => { g.has_fov = true
-                    g.fov = fv }
-                .None => {} }
-        } else if token_eq_str(src, k, "perspectiveoverridefov") {
-            match read_lenient_opt_f32(mut lex, src, v)? { .Some(fv) => { g.has_perspectiveoverridefov = true
-                    g.perspectiveoverridefov = fv }
-                .None => {} }
-        } else if token_eq_str(src, k, "nearz") {
-            match read_lenient_opt_f32(mut lex, src, v)? { .Some(fv) => { g.has_nearz = true
-                    g.nearz = fv }
-                .None => {} }
-        } else if token_eq_str(src, k, "farz") {
-            match read_lenient_opt_f32(mut lex, src, v)? { .Some(fv) => { g.has_farz = true
-                    g.farz = fv }
-                .None => {} }
-        } else if token_eq_str(src, k, "orthogonalprojection") {
-            if v.kind != .Null {
-                g.has_orthogonalprojection = true
-                g.orthogonalprojection = parse_ortho(mut lex, src, v)?
+        let klen = if !k.has_escape { k.end - k.start } else { 0u64 }
+        let ks = k.start
+        let b0 = if klen > 0u64 { src[ks] } else { 0u8 }
+        let matched = false
+        match klen {
+            3u64 => {
+                if b0 == 'f' && key_eq_unchecked(src, ks, "fov") {
+                    matched = true
+                    match read_lenient_opt_f32(mut lex, src, v)? { .Some(fv) => { g.has_fov = true; g.fov = fv }, .None => {} }
+                } else if b0 == 'h' && key_eq_unchecked(src, ks, "hdr") {
+                    matched = true
+                    match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { g.has_hdr = true; g.hdr = b }, .None => {} }
+                }
             }
-        } else if token_eq_str(src, k, "zoom") {
-            match read_lenient_opt_f32(mut lex, src, v)? { .Some(fv) => { g.has_zoom = true
-                    g.zoom = fv }
-                .None => {} }
-        } else if token_eq_str(src, k, "hdr") {
-            match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { g.has_hdr = true
-                    g.hdr = b }
-                .None => {} }
-        } else if token_eq_str(src, k, "fogdistance") {
-            match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { g.has_fogdistance = true
-                    g.fogdistance = b }
-                .None => {} }
-        } else if token_eq_str(src, k, "fogdistancecolor") {
-            g.has_fogdistancecolor = true
-            g.fogdistancecolor = read_dynamic_value(mut lex, src, v)?
-        } else if token_eq_str(src, k, "fogdistancestart") {
-            match read_lenient_opt_f32(mut lex, src, v)? { .Some(fv) => { g.has_fogdistancestart = true
-                    g.fogdistancestart = fv }
-                .None => {} }
-        } else if token_eq_str(src, k, "fogdistanceend") {
-            match read_lenient_opt_f32(mut lex, src, v)? { .Some(fv) => { g.has_fogdistanceend = true
-                    g.fogdistanceend = fv }
-                .None => {} }
-        } else if token_eq_str(src, k, "fogdistancestartdensity") {
-            match read_lenient_opt_f32(mut lex, src, v)? { .Some(fv) => { g.has_fogdistancestartdensity = true
-                    g.fogdistancestartdensity = fv }
-                .None => {} }
-        } else if token_eq_str(src, k, "fogdistanceenddensity") {
-            match read_lenient_opt_f32(mut lex, src, v)? { .Some(fv) => { g.has_fogdistanceenddensity = true
-                    g.fogdistanceenddensity = fv }
-                .None => {} }
-        } else if token_eq_str(src, k, "ssao") {
-            g.has_ssao = true
-            if v.kind == .True {
-                g.ssao_enabled = true
-                g.ssao = read_dynamic_value(mut lex, src, v)?
-            } else if v.kind == .False {
-                g.ssao_enabled = false
-                g.ssao = read_dynamic_value(mut lex, src, v)?
-            } else if v.kind == .LBrace {
-                // Support both DynamicValue and `{ enabled, radius, intensity, strength, bias }`.
-                let saved_pos = lex.pos
-                while true {
-                    let sk = lex.next_token(src)?
-                    if sk.kind == .RBrace { break }
-                    if sk.kind == .Comma { continue }
-                    if sk.kind != .String { fail .InvalidSyntax { offset: sk.start, code: 34u32 } }
-                    let sc = lex.next_token(src)?
-                    if sc.kind != .Colon { fail .InvalidSyntax { offset: sc.start, code: 58u32 } }
-                    let sv = lex.next_token(src)?
-                    if token_eq_str(src, sk, "enabled") {
-                        g.ssao_enabled = read_lenient_opt_bool(mut lex, src, sv)? ?? false
-                    } else if token_eq_str(src, sk, "radius") {
-                        g.has_ssaoradius = true
-                        g.ssaoradius = read_dynamic_value(mut lex, src, sv)?
-                    } else if token_eq_str(src, sk, "strength") || token_eq_str(src, sk, "intensity") {
-                        g.has_ssaostrength = true
-                        g.ssaostrength = read_dynamic_value(mut lex, src, sv)?
-                    } else if token_eq_str(src, sk, "bias") {
-                        g.has_ssaobias = true
-                        g.ssaobias = read_dynamic_value(mut lex, src, sv)?
+            4u64 => {
+                if b0 == 'f' && key_eq_unchecked(src, ks, "farz") {
+                    matched = true
+                    match read_lenient_opt_f32(mut lex, src, v)? { .Some(fv) => { g.has_farz = true; g.farz = fv }, .None => {} }
+                } else if b0 == 'z' && key_eq_unchecked(src, ks, "zoom") {
+                    matched = true
+                    match read_lenient_opt_f32(mut lex, src, v)? { .Some(fv) => { g.has_zoom = true; g.zoom = fv }, .None => {} }
+                } else if b0 == 's' && key_eq_unchecked(src, ks, "ssao") {
+                    matched = true
+                    g.has_ssao = true
+                    if v.kind == .True {
+                        g.ssao_enabled = true
+                        g.ssao = read_dynamic_value(mut lex, src, v)?
+                    } else if v.kind == .False {
+                        g.ssao_enabled = false
+                        g.ssao = read_dynamic_value(mut lex, src, v)?
+                    } else if v.kind == .LBrace {
+                        // Support both DynamicValue and `{ enabled, radius, intensity, strength, bias }`.
+                        while true {
+                            let sk = lex.next_token(src)?
+                            if sk.kind == .RBrace { break }
+                            if sk.kind == .Comma { continue }
+                            if sk.kind != .String { fail .InvalidSyntax { offset: sk.start, code: 34u32 } }
+                            let sc = lex.next_token(src)?
+                            if sc.kind != .Colon { fail .InvalidSyntax { offset: sc.start, code: 58u32 } }
+                            let sv = lex.next_token(src)?
+                            let sklen = if !sk.has_escape { sk.end - sk.start } else { 0u64 }
+                            if sklen == 7u64 && key_eq_unchecked(src, sk.start, "enabled") {
+                                g.ssao_enabled = read_lenient_opt_bool(mut lex, src, sv)? ?? false
+                            } else if sklen == 6u64 && key_eq_unchecked(src, sk.start, "radius") {
+                                g.has_ssaoradius = true
+                                g.ssaoradius = read_dynamic_value(mut lex, src, sv)?
+                            } else if (sklen == 8u64 && key_eq_unchecked(src, sk.start, "strength")) || (sklen == 9u64 && key_eq_unchecked(src, sk.start, "intensity")) {
+                                g.has_ssaostrength = true
+                                g.ssaostrength = read_dynamic_value(mut lex, src, sv)?
+                            } else if sklen == 4u64 && key_eq_unchecked(src, sk.start, "bias") {
+                                g.has_ssaobias = true
+                                g.ssaobias = read_dynamic_value(mut lex, src, sv)?
+                            } else {
+                                lex.skip_value(src, sv)?
+                            }
+                        }
                     } else {
-                        lex.skip_value(src, sv)?
+                        g.ssao = read_dynamic_value(mut lex, src, v)?
                     }
                 }
-                let _ = saved_pos
-            } else {
-                g.ssao = read_dynamic_value(mut lex, src, v)?
             }
-        } else if token_eq_str(src, k, "ssaostrength") {
-            g.has_ssaostrength = true
-            g.ssaostrength = read_dynamic_value(mut lex, src, v)?
-        } else if token_eq_str(src, k, "ssaoradius") {
-            g.has_ssaoradius = true
-            g.ssaoradius = read_dynamic_value(mut lex, src, v)?
-        } else if token_eq_str(src, k, "ssaobias") {
-            g.has_ssaobias = true
-            g.ssaobias = read_dynamic_value(mut lex, src, v)?
-        } else {
+            5u64 => {
+                if b0 == 'b' && key_eq_unchecked(src, ks, "bloom") {
+                    matched = true
+                    g.has_bloom = true
+                    g.bloom = read_dynamic_value(mut lex, src, v)?
+                } else if b0 == 'n' && key_eq_unchecked(src, ks, "nearz") {
+                    matched = true
+                    match read_lenient_opt_f32(mut lex, src, v)? { .Some(fv) => { g.has_nearz = true; g.nearz = fv }, .None => {} }
+                }
+            }
+            8u64 => {
+                if b0 == 's' && key_eq_unchecked(src, ks, "ssaobias") {
+                    matched = true
+                    g.has_ssaobias = true
+                    g.ssaobias = read_dynamic_value(mut lex, src, v)?
+                }
+            }
+            9u64 => {
+                if b0 == 'b' && key_eq_unchecked(src, ks, "bloomtint") {
+                    matched = true
+                    g.has_bloomtint = true
+                    g.bloomtint = read_dynamic_value(mut lex, src, v)?
+                }
+            }
+            10u64 => {
+                if b0 == 'c' {
+                    if key_eq_unchecked(src, ks, "clearcolor") {
+                        matched = true
+                        g.has_clearcolor = true
+                        g.clearcolor = read_dynamic_value(mut lex, src, v)?
+                    } else if key_eq_unchecked(src, ks, "camerafade") {
+                        matched = true
+                        match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { g.has_camerafade = true; g.camerafade = b }, .None => {} }
+                    }
+                } else if b0 == 's' && key_eq_unchecked(src, ks, "ssaoradius") {
+                    matched = true
+                    g.has_ssaoradius = true
+                    g.ssaoradius = read_dynamic_value(mut lex, src, v)?
+                }
+            }
+            11u64 => {
+                if b0 == 'c' && key_eq_unchecked(src, ks, "camerashake") {
+                    matched = true
+                    g.has_camerashake = true
+                    g.camerashake = read_dynamic_value(mut lex, src, v)?
+                } else if b0 == 'f' && key_eq_unchecked(src, ks, "fogdistance") {
+                    matched = true
+                    match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { g.has_fogdistance = true; g.fogdistance = b }, .None => {} }
+                }
+            }
+            12u64 => {
+                if b0 == 'a' && key_eq_unchecked(src, ks, "ambientcolor") {
+                    matched = true
+                    g.has_ambientcolor = true
+                    g.ambientcolor = read_dynamic_value(mut lex, src, v)?
+                } else if b0 == 'c' && key_eq_unchecked(src, ks, "clearenabled") {
+                    matched = true
+                    match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { g.has_clearenabled = true; g.clearenabled = b }, .None => {} }
+                } else if b0 == 's' && key_eq_unchecked(src, ks, "ssaostrength") {
+                    matched = true
+                    g.has_ssaostrength = true
+                    g.ssaostrength = read_dynamic_value(mut lex, src, v)?
+                }
+            }
+            13u64 => {
+                if b0 == 's' && key_eq_unchecked(src, ks, "skylightcolor") {
+                    matched = true
+                    g.has_skylightcolor = true
+                    g.skylightcolor = read_dynamic_value(mut lex, src, v)?
+                } else if b0 == 'b' && key_eq_unchecked(src, ks, "bloomstrength") {
+                    matched = true
+                    g.has_bloomstrength = true
+                    g.bloomstrength = read_dynamic_value(mut lex, src, v)?
+                } else if b0 == 'c' && key_eq_unchecked(src, ks, "camerapreview") {
+                    matched = true
+                    match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { g.has_camerapreview = true; g.camerapreview = b }, .None => {} }
+                }
+            }
+            14u64 => {
+                if b0 == 'b' && key_eq_unchecked(src, ks, "bloomthreshold") {
+                    matched = true
+                    g.has_bloomthreshold = true
+                    g.bloomthreshold = read_dynamic_value(mut lex, src, v)?
+                } else if b0 == 'c' && key_eq_unchecked(src, ks, "cameraparallax") {
+                    matched = true
+                    g.has_cameraparallax = true
+                    g.cameraparallax = read_dynamic_value(mut lex, src, v)?
+                } else if b0 == 'f' && key_eq_unchecked(src, ks, "fogdistanceend") {
+                    matched = true
+                    match read_lenient_opt_f32(mut lex, src, v)? { .Some(fv) => { g.has_fogdistanceend = true; g.fogdistanceend = fv }, .None => {} }
+                }
+            }
+            15u64 => {
+                if b0 == 'b' {
+                    if key_eq_unchecked(src, ks, "bloomhdrfeather") {
+                        matched = true
+                        g.has_bloomhdrfeather = true
+                        g.bloomhdrfeather = read_dynamic_value(mut lex, src, v)?
+                    } else if key_eq_unchecked(src, ks, "bloomhdrscatter") {
+                        matched = true
+                        g.has_bloomhdrscatter = true
+                        g.bloomhdrscatter = read_dynamic_value(mut lex, src, v)?
+                    }
+                }
+            }
+            16u64 => {
+                if b0 == 'b' && key_eq_unchecked(src, ks, "bloomhdrstrength") {
+                    matched = true
+                    g.has_bloomhdrstrength = true
+                    g.bloomhdrstrength = read_dynamic_value(mut lex, src, v)?
+                } else if b0 == 'c' && key_eq_unchecked(src, ks, "camerashakespeed") {
+                    matched = true
+                    g.has_camerashakespeed = true
+                    g.camerashakespeed = read_dynamic_value(mut lex, src, v)?
+                } else if b0 == 'f' {
+                    if key_eq_unchecked(src, ks, "fogdistancecolor") {
+                        matched = true
+                        g.has_fogdistancecolor = true
+                        g.fogdistancecolor = read_dynamic_value(mut lex, src, v)?
+                    } else if key_eq_unchecked(src, ks, "fogdistancestart") {
+                        matched = true
+                        match read_lenient_opt_f32(mut lex, src, v)? { .Some(fv) => { g.has_fogdistancestart = true; g.fogdistancestart = fv }, .None => {} }
+                    }
+                }
+            }
+            17u64 => {
+                if b0 == 'b' && key_eq_unchecked(src, ks, "bloomhdrthreshold") {
+                    matched = true
+                    g.has_bloomhdrthreshold = true
+                    g.bloomhdrthreshold = read_dynamic_value(mut lex, src, v)?
+                }
+            }
+            18u64 => {
+                if b0 == 'b' && key_eq_unchecked(src, ks, "bloomhdriterations") {
+                    matched = true
+                    g.has_bloomhdriterations = true
+                    g.bloomhdriterations = read_dynamic_value(mut lex, src, v)?
+                }
+            }
+            19u64 => {
+                if b0 == 'c' && key_eq_unchecked(src, ks, "cameraparallaxdelay") {
+                    matched = true
+                    g.has_cameraparallaxdelay = true
+                    g.cameraparallaxdelay = read_dynamic_value(mut lex, src, v)?
+                }
+            }
+            20u64 => {
+                if b0 == 'c' {
+                    if key_eq_unchecked(src, ks, "cameraparallaxamount") {
+                        matched = true
+                        g.has_cameraparallaxamount = true
+                        g.cameraparallaxamount = read_dynamic_value(mut lex, src, v)?
+                    } else if key_eq_unchecked(src, ks, "camerashakeamplitude") {
+                        matched = true
+                        g.has_camerashakeamplitude = true
+                        g.camerashakeamplitude = read_dynamic_value(mut lex, src, v)?
+                    } else if key_eq_unchecked(src, ks, "camerashakeroughness") {
+                        matched = true
+                        g.has_camerashakeroughness = true
+                        g.camerashakeroughness = read_dynamic_value(mut lex, src, v)?
+                    }
+                } else if b0 == 'o' && key_eq_unchecked(src, ks, "orthogonalprojection") {
+                    matched = true
+                    if v.kind != .Null {
+                        g.has_orthogonalprojection = true
+                        g.orthogonalprojection = parse_ortho(mut lex, src, v)?
+                    }
+                }
+            }
+            21u64 => {
+                if b0 == 'f' && key_eq_unchecked(src, ks, "fogdistanceenddensity") {
+                    matched = true
+                    match read_lenient_opt_f32(mut lex, src, v)? { .Some(fv) => { g.has_fogdistanceenddensity = true; g.fogdistanceenddensity = fv }, .None => {} }
+                }
+            }
+            22u64 => {
+                if b0 == 'p' && key_eq_unchecked(src, ks, "perspectiveoverridefov") {
+                    matched = true
+                    match read_lenient_opt_f32(mut lex, src, v)? { .Some(fv) => { g.has_perspectiveoverridefov = true; g.perspectiveoverridefov = fv }, .None => {} }
+                }
+            }
+            23u64 => {
+                if b0 == 'f' && key_eq_unchecked(src, ks, "fogdistancestartdensity") {
+                    matched = true
+                    match read_lenient_opt_f32(mut lex, src, v)? { .Some(fv) => { g.has_fogdistancestartdensity = true; g.fogdistancestartdensity = fv }, .None => {} }
+                }
+            }
+            28u64 => {
+                if b0 == 'c' && key_eq_unchecked(src, ks, "cameraparallaxmouseinfluence") {
+                    matched = true
+                    g.has_cameraparallaxmouseinfluence = true
+                    g.cameraparallaxmouseinfluence = read_dynamic_value(mut lex, src, v)?
+                }
+            }
+            _ => {}
+        }
+        if !matched {
             lex.skip_value(src, v)?
             g.unknown_count += 1u32
         }
@@ -835,273 +935,293 @@ priv fn parse_scene_object(mut lex: JsoncLexer, src: [u8]) -> SceneObject fails 
         let c = lex.next_token(src)?
         if c.kind != .Colon { fail .InvalidSyntax { offset: c.start, code: 58u32 } }
         let v = lex.next_token(src)?
-        if token_eq_str(src, k, "id") {
-            match read_lenient_opt_u64(mut lex, src, v)? { .Some(u) => { o.has_id = true
-                    o.id = u }
-                .None => {} }
-        } else if token_eq_str(src, k, "name") {
-            o.name = read_lenient_string(mut lex, src, v)?
-        } else if token_eq_str(src, k, "parent") {
-            match read_lenient_opt_u64(mut lex, src, v)? { .Some(u) => { o.has_parent = true
-                    o.parent = u }
-                .None => {} }
-        } else if token_eq_str(src, k, "attachment") {
-            if v.kind != .Null {
-                o.has_attachment = true
-                o.attachment = read_lenient_string(mut lex, src, v)?
+        let klen = if !k.has_escape { k.end - k.start } else { 0u64 }
+        let ks = k.start
+        let b0 = if klen > 0u64 { src[ks] } else { 0u8 }
+        let matched = false
+        match klen {
+            2u64 => {
+                if b0 == 'i' && key_eq_unchecked(src, ks, "id") {
+                    matched = true
+                    match read_lenient_opt_u64(mut lex, src, v)? { .Some(u) => { o.has_id = true; o.id = u }, .None => {} }
+                }
             }
-        } else if token_eq_str(src, k, "image") {
-            if v.kind != .Null {
-                o.has_image = true
-                o.image = read_lenient_string(mut lex, src, v)?
+            3u64 => {
+                if b0 == 'f' && key_eq_unchecked(src, ks, "fov") {
+                    matched = true
+                    match read_lenient_opt_f32(mut lex, src, v)? { .Some(fv) => { o.has_fov = true; o.fov = fv }, .None => {} }
+                }
             }
-        } else if token_eq_str(src, k, "model") {
-            if v.kind != .Null {
-                o.has_model = true
-                o.model = read_lenient_string(mut lex, src, v)?
+            4u64 => {
+                if b0 == 'n' && key_eq_unchecked(src, ks, "name") {
+                    matched = true
+                    o.name = read_lenient_string(mut lex, src, v)?
+                } else if b0 == 'z' && key_eq_unchecked(src, ks, "zoom") {
+                    matched = true
+                    match read_lenient_opt_f32(mut lex, src, v)? { .Some(fv) => { o.has_zoom = true; o.zoom = fv }, .None => {} }
+                } else if b0 == 'p' && key_eq_unchecked(src, ks, "path") {
+                    matched = true
+                    if v.kind != .Null { o.has_path = true; o.path = read_lenient_string(mut lex, src, v)? }
+                } else if b0 == 't' && key_eq_unchecked(src, ks, "text") {
+                    matched = true
+                    o.has_text = true
+                    o.text = read_dynamic_value(mut lex, src, v)?
+                } else if b0 == 's' && key_eq_unchecked(src, ks, "size") {
+                    matched = true
+                    if v.kind != .Null { o.has_size = true; o.size = read_lenient_string(mut lex, src, v)? }
+                } else if b0 == 'f' && key_eq_unchecked(src, ks, "font") {
+                    matched = true
+                    if v.kind != .Null { o.has_font = true; o.font = read_lenient_string(mut lex, src, v)? }
+                }
             }
-        } else if token_eq_str(src, k, "camera") {
-            if v.kind != .Null {
-                o.has_camera = true
-                o.camera = read_lenient_string(mut lex, src, v)?
-            }
-        } else if token_eq_str(src, k, "fov") {
-            match read_lenient_opt_f32(mut lex, src, v)? { .Some(fv) => { o.has_fov = true
-                    o.fov = fv }
-                .None => {} }
-        } else if token_eq_str(src, k, "zoom") {
-            match read_lenient_opt_f32(mut lex, src, v)? { .Some(fv) => { o.has_zoom = true
-                    o.zoom = fv }
-                .None => {} }
-        } else if token_eq_str(src, k, "path") {
-            if v.kind != .Null {
-                o.has_path = true
-                o.path = read_lenient_string(mut lex, src, v)?
-            }
-        } else if token_eq_str(src, k, "queuemode") {
-            if v.kind != .Null {
-                o.has_queuemode = true
-                o.queuemode = read_lenient_string(mut lex, src, v)?
-            }
-        } else if token_eq_str(src, k, "reflected") {
-            match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { o.has_reflected = true
-                    o.reflected = b }
-                .None => {} }
-        } else if token_eq_str(src, k, "particle") {
-            if v.kind != .Null {
-                o.has_particle = true
-                o.particle = read_lenient_string(mut lex, src, v)?
-            }
-        } else if token_eq_str(src, k, "sound") {
-            read_string_or_vec(mut lex, src, v, mut o.sound)?
-        } else if token_eq_str(src, k, "text") {
-            o.has_text = true
-            o.text = read_dynamic_value(mut lex, src, v)?
-        } else if token_eq_str(src, k, "light") {
-            if v.kind != .Null {
-                o.has_light = true
-                o.light = read_lenient_string(mut lex, src, v)?
-            }
-        } else if token_eq_str(src, k, "origin") {
-            o.has_origin = true
-            o.origin = read_dynamic_value(mut lex, src, v)?
-        } else if token_eq_str(src, k, "scale") {
-            o.has_scale = true
-            o.scale = read_dynamic_value(mut lex, src, v)?
-        } else if token_eq_str(src, k, "angles") {
-            o.has_angles = true
-            o.angles = read_dynamic_value(mut lex, src, v)?
-        } else if token_eq_str(src, k, "size") {
-            if v.kind != .Null {
-                o.has_size = true
-                o.size = read_lenient_string(mut lex, src, v)?
-            }
-        } else if token_eq_str(src, k, "parallaxDepth") || token_eq_str(src, k, "parallax_depth") {
-            if v.kind != .Null {
-                o.has_parallax_depth = true
-                o.parallax_depth = read_lenient_string(mut lex, src, v)?
-            }
-        } else if token_eq_str(src, k, "alignment") {
-            if v.kind != .Null {
-                o.has_alignment = true
-                o.alignment = read_lenient_string(mut lex, src, v)?
-            }
-        } else if token_eq_str(src, k, "visible") {
-            o.has_visible = true
-            o.visible = read_dynamic_value(mut lex, src, v)?
-        } else if token_eq_str(src, k, "alpha") {
-            o.has_alpha = true
-            o.alpha = read_dynamic_value(mut lex, src, v)?
-        } else if token_eq_str(src, k, "color") {
-            o.has_color = true
-            o.color = read_dynamic_value(mut lex, src, v)?
-        } else if token_eq_str(src, k, "brightness") {
-            o.has_brightness = true
-            o.brightness = read_dynamic_value(mut lex, src, v)?
-        } else if token_eq_str(src, k, "colorBlendMode") {
-            match read_lenient_opt_i32(mut lex, src, v)? { .Some(iv) => { o.has_color_blend_mode = true
-                    o.color_blend_mode = iv }
-                .None => {} }
-        } else if token_eq_str(src, k, "solid") {
-            match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { o.has_solid = true
-                    o.solid = b }
-                .None => {} }
-        } else if token_eq_str(src, k, "shape") {
-            if v.kind != .Null {
-                o.has_shape = true
-                o.shape = read_lenient_string(mut lex, src, v)?
-            }
-        } else if token_eq_str(src, k, "copybackground") {
-            match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { o.has_copybackground = true
-                    o.copybackground = b }
-                .None => {} }
-        } else if token_eq_str(src, k, "fullscreen") {
-            match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { o.has_fullscreen = true
-                    o.fullscreen = b }
-                .None => {} }
-        } else if token_eq_str(src, k, "perspective") {
-            match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { o.has_perspective = true
-                    o.perspective = b }
-                .None => {} }
-        } else if token_eq_str(src, k, "locktransforms") {
-            match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { o.has_locktransforms = true
-                    o.locktransforms = b }
-                .None => {} }
-        } else if token_eq_str(src, k, "effects") {
-            if v.kind == .LBracket {
-                while true {
-                    let et = lex.next_token(src)?
-                    if et.kind == .RBracket { break }
-                    if et.kind == .Comma { continue }
-                    if et.kind == .LBrace {
-                        o.effects.push(parse_scene_effect(mut lex, src)?)
-                    } else {
-                        lex.skip_value(src, et)?
+            5u64 => {
+                if b0 == 'i' && key_eq_unchecked(src, ks, "image") {
+                    matched = true
+                    if v.kind != .Null { o.has_image = true; o.image = read_lenient_string(mut lex, src, v)? }
+                } else if b0 == 'm' && key_eq_unchecked(src, ks, "model") {
+                    matched = true
+                    if v.kind != .Null { o.has_model = true; o.model = read_lenient_string(mut lex, src, v)? }
+                } else if b0 == 's' {
+                    if key_eq_unchecked(src, ks, "sound") {
+                        matched = true
+                        read_string_or_vec(mut lex, src, v, mut o.sound)?
+                    } else if key_eq_unchecked(src, ks, "scale") {
+                        matched = true
+                        o.has_scale = true
+                        o.scale = read_dynamic_value(mut lex, src, v)?
+                    } else if key_eq_unchecked(src, ks, "solid") {
+                        matched = true
+                        match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { o.has_solid = true; o.solid = b }, .None => {} }
+                    } else if key_eq_unchecked(src, ks, "shape") {
+                        matched = true
+                        if v.kind != .Null { o.has_shape = true; o.shape = read_lenient_string(mut lex, src, v)? }
                     }
+                } else if b0 == 'l' && key_eq_unchecked(src, ks, "light") {
+                    matched = true
+                    if v.kind != .Null { o.has_light = true; o.light = read_lenient_string(mut lex, src, v)? }
+                } else if b0 == 'a' && key_eq_unchecked(src, ks, "alpha") {
+                    matched = true
+                    o.has_alpha = true
+                    o.alpha = read_dynamic_value(mut lex, src, v)?
+                } else if b0 == 'c' && key_eq_unchecked(src, ks, "color") {
+                    matched = true
+                    o.has_color = true
+                    o.color = read_dynamic_value(mut lex, src, v)?
                 }
-            } else {
-                lex.skip_value(src, v)?
             }
-        } else if token_eq_str(src, k, "instanceoverride") {
-            if v.kind != .Null {
-                o.has_instanceoverride = true
-                o.instanceoverride_raw = read_raw_json_str(mut lex, src, v)?
-            }
-        } else if token_eq_str(src, k, "instance") {
-            if v.kind != .Null {
-                o.has_instance = true
-                o.instance_raw = read_raw_json_str(mut lex, src, v)?
-            }
-        } else if token_eq_str(src, k, "animationlayers") {
-            if v.kind == .LBracket {
-                while true {
-                    let at = lex.next_token(src)?
-                    if at.kind == .RBracket { break }
-                    if at.kind == .Comma { continue }
-                    lex.skip_value(src, at)?
-                    o.animationlayers_count += 1u32
+            6u64 => {
+                if b0 == 'p' && key_eq_unchecked(src, ks, "parent") {
+                    matched = true
+                    match read_lenient_opt_u64(mut lex, src, v)? { .Some(u) => { o.has_parent = true; o.parent = u }, .None => {} }
+                } else if b0 == 'c' && key_eq_unchecked(src, ks, "camera") {
+                    matched = true
+                    if v.kind != .Null { o.has_camera = true; o.camera = read_lenient_string(mut lex, src, v)? }
+                } else if b0 == 'o' && key_eq_unchecked(src, ks, "origin") {
+                    matched = true
+                    o.has_origin = true
+                    o.origin = read_dynamic_value(mut lex, src, v)?
+                } else if b0 == 'a' {
+                    if key_eq_unchecked(src, ks, "angles") {
+                        matched = true
+                        o.has_angles = true
+                        o.angles = read_dynamic_value(mut lex, src, v)?
+                    } else if key_eq_unchecked(src, ks, "anchor") {
+                        matched = true
+                        if v.kind != .Null { o.has_anchor = true; o.anchor = read_lenient_string(mut lex, src, v)? }
+                    }
+                } else if b0 == 'v' && key_eq_unchecked(src, ks, "volume") {
+                    matched = true
+                    o.has_volume = true
+                    o.volume = read_dynamic_value(mut lex, src, v)?
+                } else if b0 == 'r' && key_eq_unchecked(src, ks, "radius") {
+                    matched = true
+                    o.has_radius = true
+                    o.radius = read_dynamic_value(mut lex, src, v)?
+                } else if b0 == 's' && key_eq_unchecked(src, ks, "sprite") {
+                    matched = true
+                    if v.kind != .Null { o.has_sprite = true; o.sprite = read_lenient_string(mut lex, src, v)? }
                 }
-            } else {
-                lex.skip_value(src, v)?
             }
-        } else if token_eq_str(src, k, "playbackmode") {
-            if v.kind != .Null {
-                o.has_playbackmode = true
-                o.playbackmode = read_lenient_string(mut lex, src, v)?
+            7u64 => {
+                if b0 == 'v' && key_eq_unchecked(src, ks, "visible") {
+                    matched = true
+                    o.has_visible = true
+                    o.visible = read_dynamic_value(mut lex, src, v)?
+                } else if b0 == 'e' && key_eq_unchecked(src, ks, "effects") {
+                    matched = true
+                    if v.kind == .LBracket {
+                        while true {
+                            let et = lex.next_token(src)?
+                            if et.kind == .RBracket { break }
+                            if et.kind == .Comma { continue }
+                            if et.kind == .LBrace {
+                                o.effects.push(parse_scene_effect(mut lex, src)?)
+                            } else {
+                                lex.skip_value(src, et)?
+                            }
+                        }
+                    } else {
+                        lex.skip_value(src, v)?
+                    }
+                } else if b0 == 'm' {
+                    if key_eq_unchecked(src, ks, "mintime") {
+                        matched = true
+                        match read_lenient_opt_f32(mut lex, src, v)? { .Some(fv) => { o.has_mintime = true; o.mintime = fv }, .None => {} }
+                    } else if key_eq_unchecked(src, ks, "maxtime") {
+                        matched = true
+                        match read_lenient_opt_f32(mut lex, src, v)? { .Some(fv) => { o.has_maxtime = true; o.maxtime = fv }, .None => {} }
+                    } else if key_eq_unchecked(src, ks, "maxrows") {
+                        matched = true
+                        match read_lenient_opt_u64(mut lex, src, v)? { .Some(u) => { o.has_maxrows = true; o.maxrows = u.to_u32() }, .None => {} }
+                    }
+                } else if b0 == 'p' && key_eq_unchecked(src, ks, "padding") {
+                    matched = true
+                    if v.kind != .Null { o.has_padding = true; o.padding_raw = read_raw_json_str(mut lex, src, v)? }
+                }
             }
-        } else if token_eq_str(src, k, "mintime") {
-            match read_lenient_opt_f32(mut lex, src, v)? { .Some(fv) => { o.has_mintime = true
-                    o.mintime = fv }
-                .None => {} }
-        } else if token_eq_str(src, k, "maxtime") {
-            match read_lenient_opt_f32(mut lex, src, v)? { .Some(fv) => { o.has_maxtime = true
-                    o.maxtime = fv }
-                .None => {} }
-        } else if token_eq_str(src, k, "startsilent") {
-            match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { o.has_startsilent = true
-                    o.startsilent = b }
-                .None => {} }
-        } else if token_eq_str(src, k, "volume") {
-            o.has_volume = true
-            o.volume = read_dynamic_value(mut lex, src, v)?
-        } else if token_eq_str(src, k, "radius") {
-            o.has_radius = true
-            o.radius = read_dynamic_value(mut lex, src, v)?
-        } else if token_eq_str(src, k, "intensity") {
-            o.has_intensity = true
-            o.intensity = read_dynamic_value(mut lex, src, v)?
-        } else if token_eq_str(src, k, "castshadow") {
-            match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { o.has_castshadow = true
-                    o.castshadow = b }
-                .None => {} }
-        } else if token_eq_str(src, k, "sprite") {
-            if v.kind != .Null {
-                o.has_sprite = true
-                o.sprite = read_lenient_string(mut lex, src, v)?
+            8u64 => {
+                if b0 == 'p' && key_eq_unchecked(src, ks, "particle") {
+                    matched = true
+                    if v.kind != .Null { o.has_particle = true; o.particle = read_lenient_string(mut lex, src, v)? }
+                } else if b0 == 'i' && key_eq_unchecked(src, ks, "instance") {
+                    matched = true
+                    if v.kind != .Null { o.has_instance = true; o.instance_raw = read_raw_json_str(mut lex, src, v)? }
+                } else if b0 == 'm' && key_eq_unchecked(src, ks, "maxwidth") {
+                    matched = true
+                    match read_lenient_opt_f32(mut lex, src, v)? { .Some(fv) => { o.has_maxwidth = true; o.maxwidth = fv }, .None => {} }
+                }
             }
-        } else if token_eq_str(src, k, "camerarelative") {
-            match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { o.has_camerarelative = true
-                    o.camerarelative = b }
-                .None => {} }
-        } else if token_eq_str(src, k, "font") {
-            if v.kind != .Null {
-                o.has_font = true
-                o.font = read_lenient_string(mut lex, src, v)?
+            9u64 => {
+                if b0 == 'q' && key_eq_unchecked(src, ks, "queuemode") {
+                    matched = true
+                    if v.kind != .Null { o.has_queuemode = true; o.queuemode = read_lenient_string(mut lex, src, v)? }
+                } else if b0 == 'r' && key_eq_unchecked(src, ks, "reflected") {
+                    matched = true
+                    match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { o.has_reflected = true; o.reflected = b }, .None => {} }
+                } else if b0 == 'a' && key_eq_unchecked(src, ks, "alignment") {
+                    matched = true
+                    if v.kind != .Null { o.has_alignment = true; o.alignment = read_lenient_string(mut lex, src, v)? }
+                } else if b0 == 'i' && key_eq_unchecked(src, ks, "intensity") {
+                    matched = true
+                    o.has_intensity = true
+                    o.intensity = read_dynamic_value(mut lex, src, v)?
+                } else if b0 == 'p' && key_eq_unchecked(src, ks, "pointsize") {
+                    matched = true
+                    o.has_pointsize = true
+                    o.pointsize = read_dynamic_value(mut lex, src, v)?
+                } else if b0 == 'l' && key_eq_unchecked(src, ks, "limitrows") {
+                    matched = true
+                    match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { o.has_limitrows = true; o.limitrows = b }, .None => {} }
+                }
             }
-        } else if token_eq_str(src, k, "pointsize") {
-            o.has_pointsize = true
-            o.pointsize = read_dynamic_value(mut lex, src, v)?
-        } else if token_eq_str(src, k, "horizontalalign") {
-            if v.kind != .Null {
-                o.has_horizontalalign = true
-                o.horizontalalign = read_lenient_string(mut lex, src, v)?
+            10u64 => {
+                if b0 == 'a' && key_eq_unchecked(src, ks, "attachment") {
+                    matched = true
+                    if v.kind != .Null { o.has_attachment = true; o.attachment = read_lenient_string(mut lex, src, v)? }
+                } else if b0 == 'b' && key_eq_unchecked(src, ks, "brightness") {
+                    matched = true
+                    o.has_brightness = true
+                    o.brightness = read_dynamic_value(mut lex, src, v)?
+                } else if b0 == 'f' && key_eq_unchecked(src, ks, "fullscreen") {
+                    matched = true
+                    match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { o.has_fullscreen = true; o.fullscreen = b }, .None => {} }
+                } else if b0 == 'c' && key_eq_unchecked(src, ks, "castshadow") {
+                    matched = true
+                    match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { o.has_castshadow = true; o.castshadow = b }, .None => {} }
+                } else if b0 == 'l' && key_eq_unchecked(src, ks, "limitwidth") {
+                    matched = true
+                    match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { o.has_limitwidth = true; o.limitwidth = b }, .None => {} }
+                }
             }
-        } else if token_eq_str(src, k, "verticalalign") {
-            if v.kind != .Null {
-                o.has_verticalalign = true
-                o.verticalalign = read_lenient_string(mut lex, src, v)?
+            11u64 => {
+                if b0 == 'p' && key_eq_unchecked(src, ks, "perspective") {
+                    matched = true
+                    match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { o.has_perspective = true; o.perspective = b }, .None => {} }
+                } else if b0 == 's' && key_eq_unchecked(src, ks, "startsilent") {
+                    matched = true
+                    match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { o.has_startsilent = true; o.startsilent = b }, .None => {} }
+                }
             }
-        } else if token_eq_str(src, k, "padding") {
-            if v.kind != .Null {
-                o.has_padding = true
-                o.padding_raw = read_raw_json_str(mut lex, src, v)?
+            12u64 => {
+                if b0 == 'p' && key_eq_unchecked(src, ks, "playbackmode") {
+                    matched = true
+                    if v.kind != .Null { o.has_playbackmode = true; o.playbackmode = read_lenient_string(mut lex, src, v)? }
+                }
             }
-        } else if token_eq_str(src, k, "opaquebackground") {
-            match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { o.has_opaquebackground = true
-                    o.opaquebackground = b }
-                .None => {} }
-        } else if token_eq_str(src, k, "backgroundcolor") {
-            o.has_backgroundcolor = true
-            o.backgroundcolor = read_dynamic_value(mut lex, src, v)?
-        } else if token_eq_str(src, k, "backgroundbrightness") {
-            o.has_backgroundbrightness = true
-            o.backgroundbrightness = read_dynamic_value(mut lex, src, v)?
-        } else if token_eq_str(src, k, "anchor") {
-            if v.kind != .Null {
-                o.has_anchor = true
-                o.anchor = read_lenient_string(mut lex, src, v)?
+            13u64 => {
+                if b0 == 'p' && key_eq_unchecked(src, ks, "parallaxDepth") {
+                    matched = true
+                    if v.kind != .Null { o.has_parallax_depth = true; o.parallax_depth = read_lenient_string(mut lex, src, v)? }
+                } else if b0 == 'v' && key_eq_unchecked(src, ks, "verticalalign") {
+                    matched = true
+                    if v.kind != .Null { o.has_verticalalign = true; o.verticalalign = read_lenient_string(mut lex, src, v)? }
+                }
             }
-        } else if token_eq_str(src, k, "limitwidth") {
-            match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { o.has_limitwidth = true
-                    o.limitwidth = b }
-                .None => {} }
-        } else if token_eq_str(src, k, "maxwidth") {
-            match read_lenient_opt_f32(mut lex, src, v)? { .Some(fv) => { o.has_maxwidth = true
-                    o.maxwidth = fv }
-                .None => {} }
-        } else if token_eq_str(src, k, "limitrows") {
-            match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { o.has_limitrows = true
-                    o.limitrows = b }
-                .None => {} }
-        } else if token_eq_str(src, k, "maxrows") {
-            match read_lenient_opt_u64(mut lex, src, v)? { .Some(u) => { o.has_maxrows = true
-                    o.maxrows = u.to_u32() }
-                .None => {} }
-        } else if token_eq_str(src, k, "limituseellipsis") {
-            match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { o.has_limituseellipsis = true
-                    o.limituseellipsis = b }
-                .None => {} }
-        } else {
+            14u64 => {
+                if b0 == 'p' && key_eq_unchecked(src, ks, "parallax_depth") {
+                    matched = true
+                    if v.kind != .Null { o.has_parallax_depth = true; o.parallax_depth = read_lenient_string(mut lex, src, v)? }
+                } else if b0 == 'c' {
+                    if key_eq_unchecked(src, ks, "colorBlendMode") {
+                        matched = true
+                        match read_lenient_opt_i32(mut lex, src, v)? { .Some(iv) => { o.has_color_blend_mode = true; o.color_blend_mode = iv }, .None => {} }
+                    } else if key_eq_unchecked(src, ks, "copybackground") {
+                        matched = true
+                        match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { o.has_copybackground = true; o.copybackground = b }, .None => {} }
+                    } else if key_eq_unchecked(src, ks, "camerarelative") {
+                        matched = true
+                        match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { o.has_camerarelative = true; o.camerarelative = b }, .None => {} }
+                    }
+                } else if b0 == 'l' && key_eq_unchecked(src, ks, "locktransforms") {
+                    matched = true
+                    match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { o.has_locktransforms = true; o.locktransforms = b }, .None => {} }
+                }
+            }
+            15u64 => {
+                if b0 == 'a' && key_eq_unchecked(src, ks, "animationlayers") {
+                    matched = true
+                    if v.kind == .LBracket {
+                        while true {
+                            let at = lex.next_token(src)?
+                            if at.kind == .RBracket { break }
+                            if at.kind == .Comma { continue }
+                            lex.skip_value(src, at)?
+                            o.animationlayers_count += 1u32
+                        }
+                    } else {
+                        lex.skip_value(src, v)?
+                    }
+                } else if b0 == 'h' && key_eq_unchecked(src, ks, "horizontalalign") {
+                    matched = true
+                    if v.kind != .Null { o.has_horizontalalign = true; o.horizontalalign = read_lenient_string(mut lex, src, v)? }
+                } else if b0 == 'b' && key_eq_unchecked(src, ks, "backgroundcolor") {
+                    matched = true
+                    o.has_backgroundcolor = true
+                    o.backgroundcolor = read_dynamic_value(mut lex, src, v)?
+                }
+            }
+            16u64 => {
+                if b0 == 'i' && key_eq_unchecked(src, ks, "instanceoverride") {
+                    matched = true
+                    if v.kind != .Null { o.has_instanceoverride = true; o.instanceoverride_raw = read_raw_json_str(mut lex, src, v)? }
+                } else if b0 == 'o' && key_eq_unchecked(src, ks, "opaquebackground") {
+                    matched = true
+                    match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { o.has_opaquebackground = true; o.opaquebackground = b }, .None => {} }
+                } else if b0 == 'l' && key_eq_unchecked(src, ks, "limituseellipsis") {
+                    matched = true
+                    match read_lenient_opt_bool(mut lex, src, v)? { .Some(b) => { o.has_limituseellipsis = true; o.limituseellipsis = b }, .None => {} }
+                }
+            }
+            20u64 => {
+                if b0 == 'b' && key_eq_unchecked(src, ks, "backgroundbrightness") {
+                    matched = true
+                    o.has_backgroundbrightness = true
+                    o.backgroundbrightness = read_dynamic_value(mut lex, src, v)?
+                }
+            }
+            _ => {}
+        }
+        if !matched {
             lex.skip_value(src, v)?
             o.unknown_count += 1u32
         }
@@ -1117,7 +1237,7 @@ pub fn SceneDocument.parse(src: [u8]) -> SceneDocument fails { Error } {
     let doc = SceneDocument {
         camera: empty_camera(),
         general: empty_general(),
-        objects: [],
+        objects: Vec.with_capacity<SceneObject>(32u64),
         has_version: false,
         version: 0u32,
         unknown_count: 0u32,

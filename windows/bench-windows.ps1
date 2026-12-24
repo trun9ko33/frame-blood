@@ -140,12 +140,24 @@ function Measure-ProcessSample([string]$Label, [string]$Exe, [string[]]$CmdArgs,
         }
         $p.Refresh()
         $cpuStart = $p.TotalProcessorTime.TotalMilliseconds
+        $baselineWebviewPids = @(Get-Process -Name 'msedgewebview2' -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
         $endTime = (Get-Date).AddSeconds($Seconds)
         while ((Get-Date) -lt $endTime -and -not $p.HasExited) {
             try {
                 $p.Refresh()
-                $wsSamples.Add($p.WorkingSet64 / 1MB)
-                $privSamples.Add($p.PrivateMemorySize64 / 1MB)
+                $ws = $p.WorkingSet64 / 1MB
+                $priv = $p.PrivateMemorySize64 / 1MB
+                if ($Label -like 'fr-*') {
+                    $wvProcs = Get-Process -Name 'msedgewebview2' -ErrorAction SilentlyContinue | Where-Object { $baselineWebviewPids -notcontains $_.Id }
+                    foreach ($wv in $wvProcs) {
+                        try {
+                            $ws += $wv.WorkingSet64 / 1MB
+                            $priv += $wv.PrivateMemorySize64 / 1MB
+                        } catch { }
+                    }
+                }
+                $wsSamples.Add($ws)
+                $privSamples.Add($priv)
             } catch { }
             Start-Sleep -Milliseconds 200
         }
@@ -220,13 +232,28 @@ $Results = [ordered]@{
     }
     cli_benchmarks = @()
     runtime_benchmarks = @()
+    gpu_benchmark = $null
+    ratios = [ordered]@{}
 }
 
 $PkgPath = Join-Path $FixtureDir 'sample.pkg'
 $ScenePath = Join-Path $FixtureDir 'scene'
+$Moc3Path = Join-Path $FixtureDir 'live2d\sample.moc3'
 $LibPath = Join-Path $FixtureDir 'ui\library_500.json'
 $TmpExtractFb = Join-Path $env:TEMP 'fb-bench-extract'
 $TmpExtractFr = Join-Path $env:TEMP 'fr-bench-extract'
+$TmpScenePng = Join-Path $env:TEMP 'fb-bench-scene.png'
+$TmpLive2dPng = Join-Path $env:TEMP 'fb-bench-live2d.png'
+$TmpGpuJson = Join-Path $env:TEMP 'fb-bench-gpu.json'
+
+if (Test-Path -LiteralPath $FbTools) {
+    $r = Measure-CliCommand 'fb-version' $FbTools @('--version')
+    if ($r) { $Results.cli_benchmarks += $r }
+}
+if ($FrTools -and (Test-Path -LiteralPath $FrTools)) {
+    $r2 = Measure-CliCommand 'fr-version' $FrTools @('--version')
+    if ($r2) { $Results.cli_benchmarks += $r2 }
+}
 
 if (Test-Path -LiteralPath $PkgPath) {
     New-Item -ItemType Directory -Path $TmpExtractFb -Force | Out-Null
@@ -247,6 +274,15 @@ if (Test-Path -LiteralPath $ScenePath) {
         $r2 = Measure-CliCommand 'fr-scene-dump' $FrTools @('scene-dump', $ScenePath)
         if ($r2) { $Results.cli_benchmarks += $r2 }
     }
+    $r3 = Measure-CliCommand 'fb-render-scene' $FbTools @('render-scene', $ScenePath, '--out', $TmpScenePng, '--size', '320x180')
+    if ($r3) { $Results.cli_benchmarks += $r3 }
+    Remove-Item -LiteralPath $TmpScenePng -Force -ErrorAction SilentlyContinue
+}
+
+if (Test-Path -LiteralPath $Moc3Path) {
+    $r = Measure-CliCommand 'fb-render-live2d' $FbTools @('render-live2d', $Moc3Path, '--out', $TmpLive2dPng, '--size', '256x256')
+    if ($r) { $Results.cli_benchmarks += $r }
+    Remove-Item -LiteralPath $TmpLive2dPng -Force -ErrorAction SilentlyContinue
 }
 
 foreach ($fps in $TargetFps) {
@@ -255,7 +291,7 @@ foreach ($fps in $TargetFps) {
         if ($r) { $Results.runtime_benchmarks += $r }
     }
     if ($FrTools -and (Test-Path -LiteralPath $FrTools) -and (Test-Path -LiteralPath $ScenePath)) {
-        $r2 = Measure-ProcessSample "fr-worker-${fps}fps" $FrTools @('run', $ScenePath, '--fps', "$fps") $DurationSec $fps
+        $r2 = Measure-ProcessSample "fr-worker-${fps}fps" $FrTools @('run-scene', $ScenePath, '--fps', "$fps") $DurationSec $fps
         if ($r2) { $Results.runtime_benchmarks += $r2 }
     }
 }
@@ -269,6 +305,54 @@ if ($FrUi -and (Test-Path -LiteralPath $FrUi)) {
     if ($r2) { $Results.runtime_benchmarks += $r2 }
 }
 
+if (Test-Path -LiteralPath $FbWorker) {
+    Write-Host "==> Running D3D12 / DXGI VRAM headless benchmark (1920x1080, 120 frames)"
+    Remove-Item -LiteralPath $TmpGpuJson -Force -ErrorAction SilentlyContinue
+    $gp = Start-Process -FilePath $FbWorker -ArgumentList @('--bench-gpu', '120', '--bench-gpu-out', $TmpGpuJson) -Wait -PassThru -NoNewWindow
+    if ($gp.ExitCode -eq 0 -and (Test-Path -LiteralPath $TmpGpuJson)) {
+        $Results.gpu_benchmark = Get-Content -LiteralPath $TmpGpuJson -Raw | ConvertFrom-Json
+    } else {
+        Write-Warning "GPU benchmark exited with code $($gp.ExitCode)"
+    }
+    Remove-Item -LiteralPath $TmpGpuJson -Force -ErrorAction SilentlyContinue
+}
+
+function Find-ByLabel($List, [string]$Name) {
+    foreach ($x in $List) { if ($x.label -eq $Name) { return $x } }
+    return $null
+}
+
+foreach ($pair in @(
+    @('version', 'fb-version', 'fr-version'),
+    @('pkg-extract', 'fb-pkg-extract', 'fr-pkg-extract'),
+    @('scene-dump', 'fb-scene-dump', 'fr-scene-dump')
+)) {
+    $a = Find-ByLabel $Results.cli_benchmarks $pair[1]
+    $b = Find-ByLabel $Results.cli_benchmarks $pair[2]
+    if ($a -and $b -and $a.median_ms -gt 0) {
+        $Results.ratios[$pair[0]] = [ordered]@{
+            speedup_x = [Math]::Round(($b.median_ms / $a.median_ms), 2)
+            ram_ratio_x = if ($a.peak_working_set_mb -gt 0) { [Math]::Round(($b.peak_working_set_mb / $a.peak_working_set_mb), 2) } else { $null }
+        }
+    }
+}
+
+foreach ($pair in @(
+    @('worker-30fps', 'fb-worker-30fps', 'fr-worker-30fps'),
+    @('worker-60fps', 'fb-worker-60fps', 'fr-worker-60fps'),
+    @('ui-idle', 'fb-ui-idle', 'fr-ui-idle')
+)) {
+    $a = Find-ByLabel $Results.runtime_benchmarks $pair[1]
+    $b = Find-ByLabel $Results.runtime_benchmarks $pair[2]
+    if ($a -and $b) {
+        $Results.ratios[$pair[0]] = [ordered]@{
+            ws_reduction_x = if ($a.working_set_p50_mb -gt 0) { [Math]::Round(($b.working_set_p50_mb / $a.working_set_p50_mb), 2) } else { $null }
+            private_reduction_x = if ($a.private_commit_p50_mb -gt 0) { [Math]::Round(($b.private_commit_p50_mb / $a.private_commit_p50_mb), 2) } else { $null }
+            cpu_reduction_x = if ($a.cpu_ms_per_sec -gt 0) { [Math]::Round(($b.cpu_ms_per_sec / $a.cpu_ms_per_sec), 2) } else { $null }
+        }
+    }
+}
+
 $JsonText = $Results | ConvertTo-Json -Depth 6
 [System.IO.File]::WriteAllText($OutJson, $JsonText, (New-Object System.Text.UTF8Encoding($false)))
 
@@ -276,12 +360,25 @@ Write-Host ""
 Write-Host "=== frame-blood vs frame-rust Windows Benchmark Summary ==="
 Write-Host ("OS: {0} | CPU: {1} | GPU: {2}" -f $Results.os, $Results.cpu, ($Results.gpus -join ', '))
 Write-Host ""
-Write-Host "| Metric | Working Set p50 (MB) | Private Commit p50 (MB) | Cold Load (ms) | CPU ms/s | Frame p99 (ms) |"
+Write-Host "| CLI | Median (ms) | p95 (ms) | Peak WS (MB) | Peak Priv (MB) |"
+Write-Host "|---|---:|---:|---:|---:|"
+foreach ($item in $Results.cli_benchmarks) {
+    Write-Host ("| {0} | {1} | {2} | {3} | {4} |" -f `
+        $item.label, $item.median_ms, $item.p95_ms, $item.peak_working_set_mb, $item.peak_private_commit_mb)
+}
+Write-Host ""
+Write-Host "| Runtime | Working Set p50 (MB) | Private Commit p50 (MB) | Cold Load (ms) | CPU ms/s | Frame p99 (ms) |"
 Write-Host "|---|---:|---:|---:|---:|---:|"
 foreach ($item in $Results.runtime_benchmarks) {
     $p99 = if ($item.presentmon) { $item.presentmon.frame_p99_ms } else { 'n/a' }
     Write-Host ("| {0} | {1} | {2} | {3} | {4} | {5} |" -f `
         $item.label, $item.working_set_p50_mb, $item.private_commit_p50_mb, $item.cold_load_ms, $item.cpu_ms_per_sec, $p99)
+}
+if ($Results.gpu_benchmark) {
+    $g = $Results.gpu_benchmark
+    Write-Host ""
+    Write-Host ("GPU D3D12 (WARP={0}, {1}:{2}): {3} FPS | mean={4} ms p50={5} ms p95={6} ms p99={7} ms | VRAM active={8} MB paused={9} MB" -f `
+        $g.is_warp, $g.adapter_vendor_id, $g.adapter_device_id, $g.fps, $g.frame_mean_ms, $g.frame_p50_ms, $g.frame_p95_ms, $g.frame_p99_ms, $g.active_vram_mb, $g.paused_vram_mb)
 }
 Write-Host ""
 Write-Host "Saved JSON results to: $OutJson"

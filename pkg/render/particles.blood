@@ -19,6 +19,12 @@ pub fn pad_simd4(n: u64) -> u64 {
     (n + 3u64) & (std.u64.MAX - 3u64)
 }
 
+/// Rounds `n` up to a multiple of 8 for tail-free AVX2 `f32x8` SIMD loops.
+@inline
+pub fn pad_simd8(n: u64) -> u64 {
+    (n + 7u64) & (std.u64.MAX - 7u64)
+}
+
 /// Particle emitter shape mode.
 @derive(Eq, Copy)
 pub enum EmitterKind {
@@ -319,7 +325,7 @@ pub struct ParticlePool {
     pub ovr: ParticleOverride
     pub control_points: Vec<core.Vec3>
 
-    // Flat padded SoA columns (length == `simd_cap`, multiple of 4).
+    // Flat padded SoA columns (length == `simd_cap`, multiple of 8).
     pub pos_x: Vec<f32>
     pub pos_y: Vec<f32>
     pub pos_z: Vec<f32>
@@ -328,6 +334,7 @@ pub struct ParticlePool {
     pub vel_z: Vec<f32>
     pub life: Vec<f32>
     pub max_life: Vec<f32>
+    pub inv_max_life: Vec<f32>
     pub size: Vec<f32>
     pub init_size: Vec<f32>
     pub rot: Vec<f32>
@@ -353,7 +360,7 @@ pub fn ParticlePool.new(
     seed: u64,
 ) -> ParticlePool {
     let cap = if max_particles == 0u64 { 1u64 } else { max_particles }
-    let sc = pad_simd4(cap)
+    let sc = pad_simd8(cap)
     let cps: Vec<core.Vec3> = Vec.filled<core.Vec3>(MAX_CONTROL_POINTS, core.Vec3.ZERO)
     ParticlePool {
         max_particles: cap,
@@ -376,6 +383,7 @@ pub fn ParticlePool.new(
         vel_z: Vec.filled<f32>(sc, 0.0),
         life: Vec.filled<f32>(sc, 0.0),
         max_life: Vec.filled<f32>(sc, 1.0),
+        inv_max_life: Vec.filled<f32>(sc, 1.0),
         size: Vec.filled<f32>(sc, 1.0),
         init_size: Vec.filled<f32>(sc, 1.0),
         rot: Vec.filled<f32>(sc, 0.0),
@@ -482,6 +490,8 @@ priv fn spawn_slot(mut p: ParticlePool, idx: u64, rope_idx: u64, rope_total: u64
     lf[idx] = 0.0
     let ml = p.max_life.items.slice_mut(0u64, sc)
     ml[idx] = life
+    let iml = p.inv_max_life.items.slice_mut(0u64, sc)
+    iml[idx] = 1.0 / life
     let sz_s = p.size.items.slice_mut(0u64, sc)
     sz_s[idx] = sz0
     let isz = p.init_size.items.slice_mut(0u64, sc)
@@ -544,6 +554,8 @@ priv fn swap_particle(mut p: ParticlePool, dst: u64, src: u64) {
     lf[dst] = lf[src]
     let ml = p.max_life.items.slice_mut(0u64, sc)
     ml[dst] = ml[src]
+    let iml = p.inv_max_life.items.slice_mut(0u64, sc)
+    iml[dst] = iml[src]
     let sz = p.size.items.slice_mut(0u64, sc)
     sz[dst] = sz[src]
     let isz = p.init_size.items.slice_mut(0u64, sc)
@@ -587,7 +599,7 @@ pub fn ParticlePool.prewarm(mut p: ParticlePool, start_time: f32, dt: f32) {
     }
 }
 
-/// Advances emission, lifetime culling, SIMD `f32x4` kinematics, and all operators with 0 heap allocs.
+/// Advances emission, lifetime culling, fused AVX2 `f32x8` kinematics + operators with 0 heap allocs.
 pub fn ParticlePool.step(mut p: ParticlePool, dt_in: f32) {
     let dt = core.clamp_f32(dt_in, 0.0, 0.1)
     if dt <= 0.0 { return }
@@ -609,15 +621,42 @@ pub fn ParticlePool.step(mut p: ParticlePool, dt_in: f32) {
 
     let sc = p.simd_cap
     let is_rope = p.emitter.kind == .Rope
+    let v_dt = std.simd.f32x8.splat(dt)
 
-    // 2. Age & cull dead particles (O(1) swap-remove for non-rope pools).
-    let i_cull: u64 = 0u64
+    // 2. Vectorized `f32x8` age & cull dead particles (O(1) swap-remove for non-rope pools).
+    let k_cull: u64 = 0u64
+    while k_cull + 8u64 <= p.count {
+        let lf_s = p.life.items.slice_mut(0u64, sc)
+        let next_lf = std.simd.f32x8.load_slice(lf_s, k_cull) + v_dt
+        next_lf.store_slice(mut lf_s, k_cull)
+        let ml_s = p.max_life.items.slice_mut(0u64, sc)
+        let dead_mask = if is_rope { 0u32 } else { (next_lf >= std.simd.f32x8.load_slice(ml_s, k_cull)).bitmask() }
+        if dead_mask != 0u32 {
+            let aged_end = k_cull + 8u64
+            let lane: u64 = 0u64
+            while lane < 8u64 && (k_cull + lane) < p.count {
+                let idx = k_cull + lane
+                if p.life[idx] >= p.max_life[idx] {
+                    let last = p.count - 1u64
+                    swap_particle(mut p, idx, last)
+                    p.count = last
+                    if last >= aged_end {
+                        let lf_s2 = p.life.items.slice_mut(0u64, sc)
+                        lf_s2[idx] = lf_s2[idx] + dt
+                    }
+                } else {
+                    lane += 1u64
+                }
+            }
+        }
+        k_cull += 8u64
+    }
+    let i_cull = k_cull
     while i_cull < p.count {
         let lf_s = p.life.items.slice_mut(0u64, sc)
         let next_life = lf_s[i_cull] + dt
         lf_s[i_cull] = next_life
-        let ml = p.max_life[i_cull]
-        if !is_rope && next_life >= ml {
+        if !is_rope && next_life >= p.max_life[i_cull] {
             let last = p.count - 1u64
             swap_particle(mut p, i_cull, last)
             p.count = last
@@ -628,15 +667,55 @@ pub fn ParticlePool.step(mut p: ParticlePool, dt_in: f32) {
 
     let n = p.count
     if n == 0u64 { return }
-    let simd_n = pad_simd4(n)
+    let simd_n = pad_simd8(n)
 
-    // 3. Vectorized `f32x4` semi-implicit Euler movement (gravity + drag) & angular movement.
-    let v_dt = std.simd.f32x4.splat(dt)
+    let do_turb = p.op.turbulence_enabled && p.op.turbulence_speed != 0.0
+    let do_vortex = p.op.vortex_enabled && (p.op.vortex_speed_inner != 0.0 || p.op.vortex_speed_outer != 0.0)
+    let do_attract = p.op.attract_enabled && p.op.attract_strength != 0.0
+    let do_cap = p.op.cap_velocity > 0.0
+    let do_col = p.op.collision_plane_enabled
+    let do_sz = p.op.size_change_enabled
+    let do_cc = p.op.color_change_enabled
+    let do_osc_p = p.op.osc_pos_enabled
+    let do_osc_s = p.op.osc_size_enabled
+    let do_osc_a = p.op.osc_alpha_enabled
+    let need_scalar = do_turb || do_attract || do_cap || do_col || do_osc_p || do_osc_s
+
+    let v_axis = p.op.vortex_axis.normalize()
+    let z_axis_vortex = do_vortex && core.abs_f32(v_axis.x) < 1e-5 && core.abs_f32(v_axis.y) < 1e-5 && v_axis.z > 0.9999
+
     let drag_factor = core.max_f32(0.0, 1.0 - p.op.drag * dt)
-    let v_drag = std.simd.f32x4.splat(drag_factor)
-    let v_gx = std.simd.f32x4.splat(p.op.gravity.x * dt)
-    let v_gy = std.simd.f32x4.splat(p.op.gravity.y * dt)
-    let v_gz = std.simd.f32x4.splat(p.op.gravity.z * dt)
+    let v_drag = std.simd.f32x8.splat(drag_factor)
+    let v_gx = std.simd.f32x8.splat(p.op.gravity.x * dt)
+    let v_gy = std.simd.f32x8.splat(p.op.gravity.y * dt)
+    let v_gz = std.simd.f32x8.splat(p.op.gravity.z * dt)
+
+    let v_zero = std.simd.f32x8.splat(0.0)
+    let v_one = std.simd.f32x8.splat(1.0)
+    let v_eps2 = std.simd.f32x8.splat(core.EPSILON * core.EPSILON)
+    let v_inv_fi = std.simd.f32x8.splat(1.0 / core.max_f32(1e-4, p.op.fade_in_time))
+    let v_inv_fo = std.simd.f32x8.splat(1.0 / core.max_f32(1e-4, p.op.fade_out_time))
+    let v_fo_start = std.simd.f32x8.splat(1.0 - p.op.fade_out_time)
+    let v_sz_s = std.simd.f32x8.splat(p.op.size_start_mult)
+    let v_sz_d = std.simd.f32x8.splat(p.op.size_end_mult - p.op.size_start_mult)
+
+    let v_vox = std.simd.f32x8.splat(p.op.vortex_origin.x)
+    let v_voy = std.simd.f32x8.splat(p.op.vortex_origin.y)
+    let v_voz = std.simd.f32x8.splat(p.op.vortex_origin.z)
+    let v_vax = std.simd.f32x8.splat(v_axis.x)
+    let v_vay = std.simd.f32x8.splat(v_axis.y)
+    let v_vaz = std.simd.f32x8.splat(v_axis.z)
+    let v_vdi = std.simd.f32x8.splat(p.op.vortex_dist_inner)
+    let v_inv_vspan = std.simd.f32x8.splat(1.0 / core.max_f32(core.EPSILON, p.op.vortex_dist_outer - p.op.vortex_dist_inner))
+    let v_vsi = std.simd.f32x8.splat(p.op.vortex_speed_inner)
+    let v_vsd = std.simd.f32x8.splat(p.op.vortex_speed_outer - p.op.vortex_speed_inner)
+
+    let v_ce_r = std.simd.f32x8.splat(p.op.color_end.x)
+    let v_ce_g = std.simd.f32x8.splat(p.op.color_end.y)
+    let v_ce_b = std.simd.f32x8.splat(p.op.color_end.z)
+
+    let v_osc_a_phase = std.simd.f32x8.splat(p.time * p.op.osc_alpha_freq)
+    let v_osc_a_amp = std.simd.f32x8.splat(p.op.osc_alpha_amp)
 
     let px = p.pos_x.items.slice_mut(0u64, sc)
     let py = p.pos_y.items.slice_mut(0u64, sc)
@@ -646,38 +725,129 @@ pub fn ParticlePool.step(mut p: ParticlePool, dt_in: f32) {
     let vz = p.vel_z.items.slice_mut(0u64, sc)
     let rt = p.rot.items.slice_mut(0u64, sc)
     let av = p.ang_vel.items.slice_mut(0u64, sc)
+    let lf = p.life.items.slice_mut(0u64, sc)
+    let iml = p.inv_max_life.items.slice_mut(0u64, sc)
+    let al = p.alpha.items.slice_mut(0u64, sc)
+    let ia = p.init_alpha.items.slice_mut(0u64, sc)
+    let sz = p.size.items.slice_mut(0u64, sc)
+    let isz = p.init_size.items.slice_mut(0u64, sc)
+    let cr = p.color_r.items.slice_mut(0u64, sc)
+    let cg = p.color_g.items.slice_mut(0u64, sc)
+    let cb = p.color_b.items.slice_mut(0u64, sc)
+    let ir = p.init_r.items.slice_mut(0u64, sc)
+    let ig = p.init_g.items.slice_mut(0u64, sc)
+    let ib = p.init_b.items.slice_mut(0u64, sc)
+    let ph = p.phase.items.slice_mut(0u64, sc)
 
-    let k: u64 = 0u64
-    while k < simd_n {
-        let nvx = (std.simd.f32x4.load_slice(vx, k) + v_gx) * v_drag
-        let nvy = (std.simd.f32x4.load_slice(vy, k) + v_gy) * v_drag
-        let nvz = (std.simd.f32x4.load_slice(vz, k) + v_gz) * v_drag
-        nvx.store_slice(mut vx, k)
-        nvy.store_slice(mut vy, k)
-        nvz.store_slice(mut vz, k)
+    if !need_scalar {
+        // Fast fused single-pass AVX2 `f32x8` loop for kinematics, vortex, fade, size, color, and osc_alpha.
+        let k: u64 = 0u64
+        while k < simd_n {
+            let nvx = (std.simd.f32x8.load_slice(vx, k) + v_gx) * v_drag
+            let nvy = (std.simd.f32x8.load_slice(vy, k) + v_gy) * v_drag
+            let nvz = (std.simd.f32x8.load_slice(vz, k) + v_gz) * v_drag
+            nvx.store_slice(mut vx, k)
+            nvy.store_slice(mut vy, k)
+            nvz.store_slice(mut vz, k)
 
-        let npx = std.simd.f32x4.fma(nvx, v_dt, std.simd.f32x4.load_slice(px, k))
-        let npy = std.simd.f32x4.fma(nvy, v_dt, std.simd.f32x4.load_slice(py, k))
-        let npz = std.simd.f32x4.fma(nvz, v_dt, std.simd.f32x4.load_slice(pz, k))
-        npx.store_slice(mut px, k)
-        npy.store_slice(mut py, k)
-        npz.store_slice(mut pz, k)
+            let npx = std.simd.f32x8.fma(nvx, v_dt, std.simd.f32x8.load_slice(px, k))
+            let npy = std.simd.f32x8.fma(nvy, v_dt, std.simd.f32x8.load_slice(py, k))
+            let npz = std.simd.f32x8.fma(nvz, v_dt, std.simd.f32x8.load_slice(pz, k))
 
-        let nrt = std.simd.f32x4.fma(std.simd.f32x4.load_slice(av, k), v_dt, std.simd.f32x4.load_slice(rt, k))
-        nrt.store_slice(mut rt, k)
-        k += 4u64
+            if do_vortex {
+                let rx = npx - v_vox
+                let ry = npy - v_voy
+                let rz = npz - v_voz
+                if z_axis_vortex && (rz == v_zero).bitmask() == 0xffu32 {
+                    let rxy2 = std.simd.f32x8.fma(ry, ry, rx * rx)
+                    let valid = rxy2 > v_eps2
+                    let safe_rxy2 = std.simd.f32x8.select(valid, rxy2, v_one)
+                    let inv_d = core.inv_sqrt_f32x8(safe_rxy2)
+                    let dist = safe_rxy2 * inv_d
+                    let t_r_raw = (dist - v_vdi) * v_inv_vspan
+                    let t_r = std.simd.f32x8.min(std.simd.f32x8.max(t_r_raw, v_zero), v_one)
+                    let spd_dt = std.simd.f32x8.fma(t_r, v_vsd, v_vsi) * v_dt
+                    let vstep = std.simd.f32x8.select(valid, spd_dt * inv_d, v_zero)
+                    npx = std.simd.f32x8.fma(-ry, vstep, npx)
+                    npy = std.simd.f32x8.fma(rx, vstep, npy)
+                } else {
+                    let d2 = std.simd.f32x8.fma(rz, rz, std.simd.f32x8.fma(ry, ry, rx * rx))
+                    let dvalid = d2 > v_eps2
+                    let safe_d2 = std.simd.f32x8.select(dvalid, d2, v_one)
+                    let inv_d = core.inv_sqrt_f32x8(safe_d2)
+                    let dist = safe_d2 * inv_d
+                    let t_r_raw = (dist - v_vdi) * v_inv_vspan
+                    let t_r = std.simd.f32x8.min(std.simd.f32x8.max(t_r_raw, v_zero), v_one)
+                    let spd_dt = std.simd.f32x8.fma(t_r, v_vsd, v_vsi) * v_dt
+                    let cx = std.simd.f32x8.fma(v_vay, rz, -(v_vaz * ry))
+                    let cy = std.simd.f32x8.fma(v_vaz, rx, -(v_vax * rz))
+                    let cz = std.simd.f32x8.fma(v_vax, ry, -(v_vay * rx))
+                    let cl2 = std.simd.f32x8.fma(cz, cz, std.simd.f32x8.fma(cy, cy, cx * cx))
+                    let cvalid = cl2 > v_eps2
+                    let c_inv = core.inv_sqrt_f32x8(std.simd.f32x8.select(cvalid, cl2, v_one))
+                    let cstep = std.simd.f32x8.select(dvalid & cvalid, spd_dt * c_inv, v_zero)
+                    npx = std.simd.f32x8.fma(cx, cstep, npx)
+                    npy = std.simd.f32x8.fma(cy, cstep, npy)
+                    npz = std.simd.f32x8.fma(cz, cstep, npz)
+                }
+            }
+
+            npx.store_slice(mut px, k)
+            npy.store_slice(mut py, k)
+            npz.store_slice(mut pz, k)
+
+            let nrt = std.simd.f32x8.fma(std.simd.f32x8.load_slice(av, k), v_dt, std.simd.f32x8.load_slice(rt, k))
+            nrt.store_slice(mut rt, k)
+
+            let age = std.simd.f32x8.load_slice(lf, k) * std.simd.f32x8.load_slice(iml, k)
+            let fi = std.simd.f32x8.min(std.simd.f32x8.max(age * v_inv_fi, v_zero), v_one)
+            let fo_raw = v_one - (age - v_fo_start) * v_inv_fo
+            let fo = std.simd.f32x8.min(std.simd.f32x8.max(fo_raw, v_zero), v_one)
+            let out_a = std.simd.f32x8.load_slice(ia, k) * (fi * fo)
+            if do_osc_a {
+                let s = core.sin_f32x8(v_osc_a_phase + std.simd.f32x8.load_slice(ph, k))
+                let oa = std.simd.f32x8.fma(v_osc_a_amp, s, v_one)
+                out_a = std.simd.f32x8.min(std.simd.f32x8.max(out_a * oa, v_zero), v_one)
+            }
+            out_a.store_slice(mut al, k)
+
+            if do_sz {
+                let sm = std.simd.f32x8.fma(age, v_sz_d, v_sz_s)
+                let out_s = std.simd.f32x8.load_slice(isz, k) * sm
+                out_s.store_slice(mut sz, k)
+            }
+            if do_cc {
+                let age_c = std.simd.f32x8.min(std.simd.f32x8.max(age, v_zero), v_one)
+                let ir_v = std.simd.f32x8.load_slice(ir, k)
+                let ig_v = std.simd.f32x8.load_slice(ig, k)
+                let ib_v = std.simd.f32x8.load_slice(ib, k)
+                std.simd.f32x8.fma(v_ce_r - ir_v, age_c, ir_v).store_slice(mut cr, k)
+                std.simd.f32x8.fma(v_ce_g - ig_v, age_c, ig_v).store_slice(mut cg, k)
+                std.simd.f32x8.fma(v_ce_b - ib_v, age_c, ib_v).store_slice(mut cb, k)
+            }
+            k += 8u64
+        }
+        return
     }
 
-    // 4. Optional force operators (turbulence, vortex, control point attraction, cap, collision).
-    let do_turb = p.op.turbulence_enabled && p.op.turbulence_speed != 0.0
-    let do_vortex = p.op.vortex_enabled && (p.op.vortex_speed_inner != 0.0 || p.op.vortex_speed_outer != 0.0)
-    let do_attract = p.op.attract_enabled && p.op.attract_strength != 0.0
-    let do_cap = p.op.cap_velocity > 0.0
-    let do_col = p.op.collision_plane_enabled
-    let v_axis = p.op.vortex_axis.normalize()
+    // Rare scalar-operator fallback path (turbulence, attraction, velocity cap, collision, osc_pos, osc_size).
+    let k_s: u64 = 0u64
+    while k_s < simd_n {
+        let nvx = (std.simd.f32x8.load_slice(vx, k_s) + v_gx) * v_drag
+        let nvy = (std.simd.f32x8.load_slice(vy, k_s) + v_gy) * v_drag
+        let nvz = (std.simd.f32x8.load_slice(vz, k_s) + v_gz) * v_drag
+        nvx.store_slice(mut vx, k_s)
+        nvy.store_slice(mut vy, k_s)
+        nvz.store_slice(mut vz, k_s)
+        std.simd.f32x8.fma(nvx, v_dt, std.simd.f32x8.load_slice(px, k_s)).store_slice(mut px, k_s)
+        std.simd.f32x8.fma(nvy, v_dt, std.simd.f32x8.load_slice(py, k_s)).store_slice(mut py, k_s)
+        std.simd.f32x8.fma(nvz, v_dt, std.simd.f32x8.load_slice(pz, k_s)).store_slice(mut pz, k_s)
+        std.simd.f32x8.fma(std.simd.f32x8.load_slice(av, k_s), v_dt, std.simd.f32x8.load_slice(rt, k_s)).store_slice(mut rt, k_s)
+        k_s += 8u64
+    }
+
     let cp_idx = p.op.attract_cp_index.to_u64()
     let cp_pos = if cp_idx < MAX_CONTROL_POINTS { p.control_points[cp_idx] } else { core.Vec3.ZERO }
-
     if do_turb || do_vortex || do_attract || do_cap || do_col {
         for i in 0u64..n {
             let x = px[i]
@@ -725,7 +895,7 @@ pub fn ParticlePool.step(mut p: ParticlePool, dt_in: f32) {
                 let sp2 = ux * ux + uy * uy + uz * uz
                 let c2 = p.op.cap_velocity * p.op.cap_velocity
                 if sp2 > c2 {
-                    let inv = p.op.cap_velocity / core.sqrt_f32(sp2)
+                    let inv = p.op.cap_velocity * core.inv_sqrt_f32(sp2)
                     ux *= inv
                     uy *= inv
                     uz *= inv
@@ -747,77 +917,39 @@ pub fn ParticlePool.step(mut p: ParticlePool, dt_in: f32) {
         }
     }
 
-    // 5. Vectorized `f32x4` alpha fade & size change + optional oscillations / color change.
-    let lf = p.life.items.slice_mut(0u64, sc)
-    let ml = p.max_life.items.slice_mut(0u64, sc)
-    let al = p.alpha.items.slice_mut(0u64, sc)
-    let ia = p.init_alpha.items.slice_mut(0u64, sc)
-    let sz = p.size.items.slice_mut(0u64, sc)
-    let isz = p.init_size.items.slice_mut(0u64, sc)
-    let cr = p.color_r.items.slice_mut(0u64, sc)
-    let cg = p.color_g.items.slice_mut(0u64, sc)
-    let cb = p.color_b.items.slice_mut(0u64, sc)
-    let ir = p.init_r.items.slice_mut(0u64, sc)
-    let ig = p.init_g.items.slice_mut(0u64, sc)
-    let ib = p.init_b.items.slice_mut(0u64, sc)
-    let ph = p.phase.items.slice_mut(0u64, sc)
-
-    let v_zero = std.simd.f32x4.splat(0.0)
-    let v_one = std.simd.f32x4.splat(1.0)
-    let v_fi = std.simd.f32x4.splat(core.max_f32(1e-4, p.op.fade_in_time))
-    let v_fo = std.simd.f32x4.splat(core.max_f32(1e-4, p.op.fade_out_time))
-    let v_fo_start = std.simd.f32x4.splat(1.0 - p.op.fade_out_time)
-    let v_sz_s = std.simd.f32x4.splat(p.op.size_start_mult)
-    let v_sz_d = std.simd.f32x4.splat(p.op.size_end_mult - p.op.size_start_mult)
-
     let j: u64 = 0u64
     while j < simd_n {
-        let vl = std.simd.f32x4.load_slice(lf, j)
-        let vm = std.simd.f32x4.load_slice(ml, j)
-        let age = vl / vm
-        // fade_in = clamp(age / fade_in_time, 0, 1)
-        let fi_raw = age / v_fi
-        let fi_lo = std.simd.f32x4.select(fi_raw < v_zero, v_zero, fi_raw)
-        let fi = std.simd.f32x4.select(fi_lo > v_one, v_one, fi_lo)
-        // fade_out = clamp(1 - (age - (1 - fade_out_time)) / fade_out_time, 0, 1)
-        let fo_raw = v_one - (age - v_fo_start) / v_fo
-        let fo_lo = std.simd.f32x4.select(fo_raw < v_zero, v_zero, fo_raw)
-        let fo = std.simd.f32x4.select(fo_lo > v_one, v_one, fo_lo)
-        let fade = fi * fo
-        let out_a = std.simd.f32x4.load_slice(ia, j) * fade
-        out_a.store_slice(mut al, j)
-
-        if p.op.size_change_enabled {
-            let sm = std.simd.f32x4.fma(age, v_sz_d, v_sz_s)
-            let out_s = std.simd.f32x4.load_slice(isz, j) * sm
-            out_s.store_slice(mut sz, j)
+        let age = std.simd.f32x8.load_slice(lf, j) * std.simd.f32x8.load_slice(iml, j)
+        let fi = std.simd.f32x8.min(std.simd.f32x8.max(age * v_inv_fi, v_zero), v_one)
+        let fo = std.simd.f32x8.min(std.simd.f32x8.max(v_one - (age - v_fo_start) * v_inv_fo, v_zero), v_one)
+        (std.simd.f32x8.load_slice(ia, j) * (fi * fo)).store_slice(mut al, j)
+        if do_sz {
+            (std.simd.f32x8.load_slice(isz, j) * std.simd.f32x8.fma(age, v_sz_d, v_sz_s)).store_slice(mut sz, j)
         }
-        j += 4u64
+        j += 8u64
     }
 
-    if p.op.osc_pos_enabled || p.op.osc_size_enabled || p.op.osc_alpha_enabled || p.op.color_change_enabled {
-        for i in 0u64..n {
-            let age = clamp01(lf[i] / core.max_f32(1e-4, ml[i]))
-            let ph_i = ph[i]
-            if p.op.osc_pos_enabled {
-                let s = core.sin_f32(p.time * p.op.osc_pos_freq + ph_i)
-                px[i] += p.op.osc_pos_scale.x * s * dt
-                py[i] += p.op.osc_pos_scale.y * s * dt
-                pz[i] += p.op.osc_pos_scale.z * s * dt
-            }
-            if p.op.osc_size_enabled {
-                let os = 1.0 + p.op.osc_size_amp * core.sin_f32(p.time * p.op.osc_size_freq + ph_i)
-                sz[i] = core.max_f32(0.01, sz[i] * os)
-            }
-            if p.op.osc_alpha_enabled {
-                let oa = 1.0 + p.op.osc_alpha_amp * core.sin_f32(p.time * p.op.osc_alpha_freq + ph_i)
-                al[i] = clamp01(al[i] * oa)
-            }
-            if p.op.color_change_enabled {
-                cr[i] = core.lerp_f32(ir[i], p.op.color_end.x, age)
-                cg[i] = core.lerp_f32(ig[i], p.op.color_end.y, age)
-                cb[i] = core.lerp_f32(ib[i], p.op.color_end.z, age)
-            }
+    for i in 0u64..n {
+        let age = clamp01(lf[i] * iml[i])
+        let ph_i = ph[i]
+        if do_osc_p {
+            let s = core.sin_f32(p.time * p.op.osc_pos_freq + ph_i)
+            px[i] += p.op.osc_pos_scale.x * s * dt
+            py[i] += p.op.osc_pos_scale.y * s * dt
+            pz[i] += p.op.osc_pos_scale.z * s * dt
+        }
+        if do_osc_s {
+            let os = 1.0 + p.op.osc_size_amp * core.sin_f32(p.time * p.op.osc_size_freq + ph_i)
+            sz[i] = core.max_f32(0.01, sz[i] * os)
+        }
+        if do_osc_a {
+            let oa = 1.0 + p.op.osc_alpha_amp * core.sin_f32(p.time * p.op.osc_alpha_freq + ph_i)
+            al[i] = clamp01(al[i] * oa)
+        }
+        if do_cc {
+            cr[i] = core.lerp_f32(ir[i], p.op.color_end.x, age)
+            cg[i] = core.lerp_f32(ig[i], p.op.color_end.y, age)
+            cb[i] = core.lerp_f32(ib[i], p.op.color_end.z, age)
         }
     }
 }

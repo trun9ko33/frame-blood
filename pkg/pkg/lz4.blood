@@ -3,7 +3,7 @@
 namespace pkg
 
 /// Copies `len` non-overlapping bytes from `src[src_off..]` to `dst[dst_off..]`.
-/// Uses `u8x32` for runs >= 64 bytes, wide `u64` words for >= 8 bytes, and scalar tail.
+/// Uses `u8x32` for runs >= 32 bytes, `u8x16` for >= 16 bytes, wide `u64` words for >= 8 bytes, and scalar tail.
 @inline
 @overflow(wrap)
 priv fn copy_literals(src: [u8], src_off: u64, mut dst: [u8], dst_off: u64, len: u64) {
@@ -23,6 +23,11 @@ priv fn copy_literals(src: [u8], src_off: u64, mut dst: [u8], dst_off: u64, len:
         std.simd.u8x32.store(v, mut dst, dst_off + i)
         i += 32u64
     }
+    if len - i >= 16u64 {
+        let v = std.simd.u8x16.load(src, src_off + i)
+        std.simd.u8x16.store(v, mut dst, dst_off + i)
+        i += 16u64
+    }
     while len - i >= 8u64 {
         let w = std.bytes.load_u64_le(src, src_off + i)
         std.bytes.store_u64_le_slice(mut dst, dst_off + i, w)
@@ -40,26 +45,35 @@ priv fn copy_literals(src: [u8], src_off: u64, mut dst: [u8], dst_off: u64, len:
 }
 
 /// Copies `len` match bytes inside `dst` from `dst[op - offset..]` to `dst[op..]`.
-/// Fast paths cover non-overlapping `u8x32`/`u64` copies and RLE broadcasts for offsets 1, 2, 4.
+/// Fast paths cover non-overlapping `u8x32`/`u8x16`/`u64` copies and wide SIMD RLE broadcasts for offsets 1, 2, 4.
 @inline
 @overflow(wrap)
 priv fn copy_match(mut dst: [u8], op: u64, offset: u64, len: u64) {
     let mp = op - offset
     let i: u64 = 0u64
-    if offset >= 32u64 && len >= 64u64 {
-        let end64 = len - 64u64
-        while i <= end64 {
-            let v0 = std.simd.u8x32.load(dst, mp + i)
-            let v1 = std.simd.u8x32.load(dst, mp + i + 32u64)
-            std.simd.u8x32.store(v0, mut dst, op + i)
-            std.simd.u8x32.store(v1, mut dst, op + i + 32u64)
-            i += 64u64
+    if offset >= 32u64 {
+        if len >= 64u64 {
+            let end64 = len - 64u64
+            while i <= end64 {
+                let v0 = std.simd.u8x32.load(dst, mp + i)
+                let v1 = std.simd.u8x32.load(dst, mp + i + 32u64)
+                std.simd.u8x32.store(v0, mut dst, op + i)
+                std.simd.u8x32.store(v1, mut dst, op + i + 32u64)
+                i += 64u64
+            }
+        }
+        if len - i >= 32u64 {
+            let v = std.simd.u8x32.load(dst, mp + i)
+            std.simd.u8x32.store(v, mut dst, op + i)
+            i += 32u64
         }
     }
-    if offset >= 32u64 && len - i >= 32u64 {
-        let v = std.simd.u8x32.load(dst, mp + i)
-        std.simd.u8x32.store(v, mut dst, op + i)
-        i += 32u64
+    if offset >= 16u64 {
+        while len - i >= 16u64 {
+            let v = std.simd.u8x16.load(dst, mp + i)
+            std.simd.u8x16.store(v, mut dst, op + i)
+            i += 16u64
+        }
     }
     if offset >= 8u64 {
         while len - i >= 8u64 {
@@ -79,20 +93,25 @@ priv fn copy_match(mut dst: [u8], op: u64, offset: u64, len: u64) {
         return
     }
     if offset == 1u64 {
-        let b = dst[mp].to_u64()
-        let rep = b * 0x0101_0101_0101_0101u64
+        let b8 = dst[mp]
         if len >= 32u64 {
-            let v = std.simd.u8x32.splat(dst[mp])
-            while len - i >= 32u64 {
+            let v = std.simd.u8x32.splat(b8)
+            while len - i >= 64u64 {
+                std.simd.u8x32.store(v, mut dst, op + i)
+                std.simd.u8x32.store(v, mut dst, op + i + 32u64)
+                i += 64u64
+            }
+            if len - i >= 32u64 {
                 std.simd.u8x32.store(v, mut dst, op + i)
                 i += 32u64
             }
         }
+        let b = b8.to_u64()
+        let rep = b * 0x0101_0101_0101_0101u64
         while len - i >= 8u64 {
             std.bytes.store_u64_le_slice(mut dst, op + i, rep)
             i += 8u64
         }
-        let b8 = dst[mp]
         while i < len {
             dst[op + i] = b8
             i += 1u64
@@ -101,6 +120,19 @@ priv fn copy_match(mut dst: [u8], op: u64, offset: u64, len: u64) {
     }
     if offset == 2u64 {
         let w16 = std.bytes.load_u16_le(dst, mp).to_u64()
+        let w32 = (w16 | (w16 << 16u64)).to_u32()
+        if len >= 32u64 {
+            let v = std.simd.u32x8.splat(w32)
+            while len - i >= 64u64 {
+                std.simd.u32x8.store(v, mut dst, op + i)
+                std.simd.u32x8.store(v, mut dst, op + i + 32u64)
+                i += 64u64
+            }
+            if len - i >= 32u64 {
+                std.simd.u32x8.store(v, mut dst, op + i)
+                i += 32u64
+            }
+        }
         let rep = w16 * 0x0001_0001_0001_0001u64
         while len - i >= 8u64 {
             std.bytes.store_u64_le_slice(mut dst, op + i, rep)
@@ -113,8 +145,21 @@ priv fn copy_match(mut dst: [u8], op: u64, offset: u64, len: u64) {
         return
     }
     if offset == 4u64 {
-        let w32 = std.bytes.load_u32_le(dst, mp).to_u64()
-        let rep = w32 | (w32 << 32u64)
+        let w32 = std.bytes.load_u32_le(dst, mp)
+        if len >= 32u64 {
+            let v = std.simd.u32x8.splat(w32)
+            while len - i >= 64u64 {
+                std.simd.u32x8.store(v, mut dst, op + i)
+                std.simd.u32x8.store(v, mut dst, op + i + 32u64)
+                i += 64u64
+            }
+            if len - i >= 32u64 {
+                std.simd.u32x8.store(v, mut dst, op + i)
+                i += 32u64
+            }
+        }
+        let w32u = w32.to_u64()
+        let rep = w32u | (w32u << 32u64)
         while len - i >= 8u64 {
             std.bytes.store_u64_le_slice(mut dst, op + i, rep)
             i += 8u64

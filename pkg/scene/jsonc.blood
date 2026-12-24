@@ -80,8 +80,16 @@ priv fn skip_ws_and_comments(src: [u8], pos: u64, n: u64) -> u64 {
     let i: u64 = pos
     while i < n {
         let b = src[i]
-        if is_ws(b) {
+        if b <= 32u8 && is_ws(b) {
             i += 1u64
+            while i < n {
+                let b2 = src[i]
+                if b2 <= 32u8 && is_ws(b2) {
+                    i += 1u64
+                } else {
+                    break
+                }
+            }
         } else if b == 47u8 && n - i >= 2u64 {
             let next = src[i + 1u64]
             if next == 47u8 {
@@ -115,18 +123,30 @@ priv fn skip_ws_and_comments(src: [u8], pos: u64, n: u64) -> u64 {
     i
 }
 
-/// Checks whether `src[after_comma..]` begins with `}` or `]` after whitespace/comments.
-@inline
-priv fn is_trailing_comma(src: [u8], after_comma: u64, n: u64) -> bool {
-    let k = skip_ws_and_comments(src, after_comma, n)
-    k < n && (src[k] == 125u8 || src[k] == 93u8)
-}
-
-/// Scans a quoted JSON string starting at `lex.pos` (pointing to the opening `"`).
+/// Scans a quoted JSON string starting at `start_quote` (pointing to opening `"`) using AVX2 `u8x32`.
 priv fn scan_string(src: [u8], start_quote: u64, n: u64) -> Token fails { Error } {
     let i: u64 = start_quote + 1u64
     let inner_start = i
     let has_escape = false
+    let v_quote = std.simd.u8x32.splat(34u8)
+    let v_slash = std.simd.u8x32.splat(92u8)
+    while i + 32u64 <= n {
+        let chunk = std.simd.u8x32.load(src, i)
+        let mask = ((chunk == v_quote) | (chunk == v_slash)).bitmask()
+        if mask == 0u32 {
+            i += 32u64
+        } else {
+            let hit = i + std.u32.trailing_zeros(mask).to_u64()
+            if src[hit] == 34u8 {
+                return Token { kind: .String, start: inner_start, end: hit, has_escape }
+            }
+            has_escape = true
+            if n - hit < 2u64 {
+                fail .UnexpectedEof { offset: hit }
+            }
+            i = hit + 2u64
+        }
+    }
     while i < n {
         let b = src[i]
         if b == 34u8 {
@@ -209,12 +229,12 @@ pub fn JsoncLexer.next_token(mut lex: JsoncLexer, src: [u8]) -> Token fails { Er
         }
         let b = src[p]
         if b == 44u8 {
-            // Trailing comma before `}` or `]` (even across comments/ws): suppress inline!
-            if is_trailing_comma(src, p + 1u64, n) {
-                lex.pos = p + 1u64
+            // Trailing comma check + whitespace advance in a single scan.
+            let after = skip_ws_and_comments(src, p + 1u64, n)
+            lex.pos = after
+            if after < n && (src[after] == 125u8 || src[after] == 93u8) {
                 continue
             }
-            lex.pos = p + 1u64
             return Token { kind: .Comma, start: p, end: p + 1u64, has_escape: false }
         }
         if b == 123u8 {

@@ -193,9 +193,11 @@ pub fn SpectrumAnalyzer.new(sample_rate: u32) -> SpectrumAnalyzer {
 
     let hann = make_f32_zeros(FFT_SIZE)
     let denom = (FFT_SIZE - 1u64).to_f32()
-    for i in 0u64..FFT_SIZE {
+    for i in 0u64..FFT_HALF {
         let phase = core.TAU * i.to_f32() / denom
-        hann[i] = 0.5 * (1.0 - std.f32.cos(phase))
+        let hv = 0.5 * (1.0 - core.cos_f32(phase))
+        hann[i] = hv
+        hann[FFT_SIZE - 1u64 - i] = hv
     }
 
     // Precompute bit-reversal permutation table for N = 2048 (11 bits).
@@ -211,15 +213,32 @@ pub fn SpectrumAnalyzer.new(sample_rate: u32) -> SpectrumAnalyzer {
         bitrev[i] = j.to_u32()
     }
 
-    // Precompute root-of-unity twiddle table for half circle (k = 0..1024).
+    // Precompute root-of-unity twiddle table for half circle (k = 0..1024) via quarter-wave symmetry + flat stage tables.
     let twiddle_re = make_f32_zeros(FFT_HALF)
     let twiddle_im = make_f32_zeros(FFT_HALF)
     let n_f = FFT_SIZE.to_f32()
-    for k in 0u64..FFT_HALF {
+    let fft_q = FFT_HALF >> 1
+    for k in 0u64..fft_q {
         let angle = -core.TAU * k.to_f32() / n_f
-        let (s, c) = std.f32.sin_cos(angle)
+        let (s, c) = core.sin_cos_f32(angle)
         twiddle_re[k] = c
         twiddle_im[k] = s
+        // -PI/2 rotation: cos(a - PI/2) = sin(a), sin(a - PI/2) = -cos(a).
+        twiddle_re[k + fft_q] = s
+        twiddle_im[k + fft_q] = -c
+    }
+    let stage_w_re = make_f32_zeros(FFT_SIZE)
+    let stage_w_im = make_f32_zeros(FFT_SIZE)
+    let st_len: u64 = 8u64
+    while st_len <= FFT_SIZE {
+        let half = st_len >> 1
+        let stride = FFT_SIZE / st_len
+        for k in 0u64..half {
+            let tidx = k * stride
+            stage_w_re[half + k] = twiddle_re[tidx]
+            stage_w_im[half + k] = twiddle_im[tidx]
+        }
+        st_len = st_len << 1
     }
 
     // Precompute 64 monotonically increasing logarithmic FFT bin ranges over [25 Hz, min(nyquist, 16 kHz)].
@@ -230,6 +249,7 @@ pub fn SpectrumAnalyzer.new(sample_rate: u32) -> SpectrumAnalyzer {
     let ratio = max_hz / min_hz
     let max_bin = FFT_HALF - 1u64
     let hz_per_bin = sr.to_f32() / n_f
+    let inv_hz_per_bin = 1.0 / hz_per_bin
 
     let band_start = make_u32_zeros(BANDS_PER_CHANNEL)
     let band_end = make_u32_zeros(BANDS_PER_CHANNEL)
@@ -237,18 +257,18 @@ pub fn SpectrumAnalyzer.new(sample_rate: u32) -> SpectrumAnalyzer {
     let tilt = make_f32_zeros(BANDS_PER_CHANNEL)
     let bands_f = BANDS_PER_CHANNEL.to_f32()
     let bands_m1_f = (BANDS_PER_CHANNEL - 1u64).to_f32()
+    let freq_step = std.f32.pow(ratio, 1.0 / bands_f)
+    let f0 = min_hz
 
     for band in 0u64..BANDS_PER_CHANNEL {
-        let t0 = band.to_f32() / bands_f
-        let t1 = (band + 1u64).to_f32() / bands_f
-        let f0 = min_hz * std.f32.pow(ratio, t0)
-        let f1 = min_hz * std.f32.pow(ratio, t1)
-        let b0_raw = std.f32.floor(f0 / hz_per_bin).to_u64()
+        let f1 = f0 * freq_step
+        let b0_raw = std.f32.floor(f0 * inv_hz_per_bin).to_u64()
         let b0 = if b0_raw < 1u64 { 1u64 } else if b0_raw > max_bin { max_bin } else { b0_raw }
-        let b1_raw = std.f32.ceil(f1 / hz_per_bin).to_u64()
+        let b1_raw = std.f32.ceil(f1 * inv_hz_per_bin).to_u64()
         let b1 = if b1_raw < b0 { b0 } else if b1_raw > max_bin { max_bin } else { b1_raw }
         band_start[band] = b0.to_u32()
         band_end[band] = b1.to_u32()
+        f0 = f1
 
         let tb = band.to_f32() / bands_m1_f
         band_treble[band] = 1.0 + 1.5 * tb
@@ -265,8 +285,8 @@ pub fn SpectrumAnalyzer.new(sample_rate: u32) -> SpectrumAnalyzer {
         bitrev,
         twiddle_re,
         twiddle_im,
-        stage_w_re: make_f32_zeros(FFT_HALF),
-        stage_w_im: make_f32_zeros(FFT_HALF),
+        stage_w_re,
+        stage_w_im,
         band_start,
         band_end,
         band_treble,
@@ -301,12 +321,26 @@ pub fn SpectrumAnalyzer.bin_magnitude(a: SpectrumAnalyzer, left: bool, bin: u64)
 /// Appends interleaved stereo `f32` samples (`[L0, R0, L1, R1, ...]`) into the ring buffer.
 pub fn SpectrumAnalyzer.push_stereo(mut a: SpectrumAnalyzer, interleaved_lr: [f32]) {
     let pairs = interleaved_lr.len() >> 1
+    if pairs >= FFT_SIZE {
+        let start_pair = pairs - FFT_SIZE
+        let rl = a.ring_l.items.slice_mut(0u64, FFT_SIZE)
+        let rr = a.ring_r.items.slice_mut(0u64, FFT_SIZE)
+        for i in 0u64..FFT_SIZE {
+            let base = (start_pair + i) << 1
+            rl[i] = interleaved_lr[base]
+            rr[i] = interleaved_lr[base + 1u64]
+        }
+        a.write_pos = 0u64
+        return
+    }
     let wp = a.write_pos
     let mask = FFT_SIZE - 1u64
+    let rl = a.ring_l.items.slice_mut(0u64, FFT_SIZE)
+    let rr = a.ring_r.items.slice_mut(0u64, FFT_SIZE)
     for i in 0u64..pairs {
         let base = i << 1
-        a.ring_l[wp] = interleaved_lr[base]
-        a.ring_r[wp] = interleaved_lr[base + 1u64]
+        rl[wp] = interleaved_lr[base]
+        rr[wp] = interleaved_lr[base + 1u64]
         wp = (wp + 1u64) & mask
     }
     a.write_pos = wp
@@ -326,98 +360,88 @@ pub fn SpectrumAnalyzer.push_silence(mut a: SpectrumAnalyzer, frames: u64) {
     a.write_pos = wp
 }
 
-/// In-place SIMD Radix-2 DIT FFT using precomputed bit-reversal and twiddle tables.
-priv fn fft_radix2_simd(
+/// In-place AVX2 SIMD DIT FFT assuming input is already bit-reversed.
+/// Merges `len=2` and `len=4` into one Radix-4 pass, uses `f32x4` for `len=8`, and `f32x8` for `len=16..2048`.
+priv fn fft_bitreversed_avx2(
     mut re: [f32],
     mut im: [f32],
-    bitrev: [u32],
-    twiddle_re: [f32],
-    twiddle_im: [f32],
-    mut stage_w_re: [f32],
-    mut stage_w_im: [f32],
+    stage_w_re: [f32],
+    stage_w_im: [f32],
 ) {
-    // 1. Bit-reversal permutation via precomputed LUT.
-    for i in 1u64..FFT_SIZE {
-        let j = bitrev[i].to_u64()
-        if i < j {
-            let tr = re[i]
-            re[i] = re[j]
-            re[j] = tr
-            let ti = im[i]
-            im[i] = im[j]
-            im[j] = ti
-        }
+    // 1. Merged len=2 & len=4 Radix-4 pass (zero multiplies).
+    let s: u64 = 0u64
+    while s < FFT_SIZE {
+        let ar = re[s]
+        let ai = im[s]
+        let br = re[s + 1u64]
+        let bi = im[s + 1u64]
+        let cr = re[s + 2u64]
+        let ci = im[s + 2u64]
+        let dr = re[s + 3u64]
+        let di = im[s + 3u64]
+
+        let u0r = ar + br
+        let u0i = ai + bi
+        let u1r = ar - br
+        let u1i = ai - bi
+        let v0r = cr + dr
+        let v0i = ci + di
+        let v1r = ci - di
+        let v1i = -(cr - dr)
+
+        re[s] = u0r + v0r
+        im[s] = u0i + v0i
+        re[s + 2u64] = u0r - v0r
+        im[s + 2u64] = u0i - v0i
+        re[s + 1u64] = u1r + v1r
+        im[s + 1u64] = u1i + v1i
+        re[s + 3u64] = u1r - v1r
+        im[s + 3u64] = u1i - v1i
+        s += 4u64
     }
 
-    // 2. Stage len=2 (half=1, twiddle = 1+0i): pure add/sub, zero multiplies.
-    let s0: u64 = 0u64
-    while s0 < FFT_SIZE {
-        let ur = re[s0]
-        let ui = im[s0]
-        let vr = re[s0 + 1u64]
-        let vi = im[s0 + 1u64]
-        re[s0] = ur + vr
-        im[s0] = ui + vi
-        re[s0 + 1u64] = ur - vr
-        im[s0 + 1u64] = ui - vi
-        s0 += 2u64
+    // 2. Stage len=8 (half=4) using f32x4 with precomputed twiddles at offset 4.
+    let w8_re = std.simd.f32x4.load_slice(stage_w_re, 4u64)
+    let w8_im = std.simd.f32x4.load_slice(stage_w_im, 4u64)
+    let start8: u64 = 0u64
+    while start8 < FFT_SIZE {
+        let vi = start8 + 4u64
+        let u_re = std.simd.f32x4.load_slice(re, start8)
+        let u_im = std.simd.f32x4.load_slice(im, start8)
+        let v_re = std.simd.f32x4.load_slice(re, vi)
+        let v_im = std.simd.f32x4.load_slice(im, vi)
+        let t_re = std.simd.f32x4.fma(v_re, w8_re, -(v_im * w8_im))
+        let t_im = std.simd.f32x4.fma(v_re, w8_im, v_im * w8_re)
+        std.simd.f32x4.store_slice(u_re + t_re, mut re, start8)
+        std.simd.f32x4.store_slice(u_im + t_im, mut im, start8)
+        std.simd.f32x4.store_slice(u_re - t_re, mut re, vi)
+        std.simd.f32x4.store_slice(u_im - t_im, mut im, vi)
+        start8 += 8u64
     }
 
-    // 3. Stage len=4 (half=2, twiddles = [1+0i, 0-1i]): zero multiplies.
-    let s1: u64 = 0u64
-    while s1 < FFT_SIZE {
-        // k = 0: w = (1, 0)
-        let u0r = re[s1]
-        let u0i = im[s1]
-        let v0r = re[s1 + 2u64]
-        let v0i = im[s1 + 2u64]
-        re[s1] = u0r + v0r
-        im[s1] = u0i + v0i
-        re[s1 + 2u64] = u0r - v0r
-        im[s1 + 2u64] = u0i - v0i
-        // k = 1: w = (0, -1), so v * w = (v_im, -v_re)
-        let u1r = re[s1 + 1u64]
-        let u1i = im[s1 + 1u64]
-        let v1r = im[s1 + 3u64]
-        let v1i = -re[s1 + 3u64]
-        re[s1 + 1u64] = u1r + v1r
-        im[s1 + 1u64] = u1i + v1i
-        re[s1 + 3u64] = u1r - v1r
-        im[s1 + 3u64] = u1i - v1i
-        s1 += 4u64
-    }
-
-    // 4. SIMD stages len = 8 .. 2048 (half >= 4): 4 butterflies per iteration with f32x4.
-    let len: u64 = 8u64
+    // 3. Stages len=16..2048 (half=8..1024) using AVX2 f32x8 FMA with precomputed stage twiddles.
+    let len: u64 = 16u64
     while len <= FFT_SIZE {
         let half = len >> 1
-        let stride = FFT_SIZE / len
-        // Gather contiguous stage twiddles once so butterflies use aligned vector loads.
-        for k in 0u64..half {
-            let tidx = k * stride
-            stage_w_re[k] = twiddle_re[tidx]
-            stage_w_im[k] = twiddle_im[tidx]
-        }
-
         let start: u64 = 0u64
         while start < FFT_SIZE {
             let k: u64 = 0u64
             while k < half {
                 let ui_base = start + k
                 let vi_base = ui_base + half
-                let u_re = std.simd.f32x4.load_slice(re, ui_base)
-                let u_im = std.simd.f32x4.load_slice(im, ui_base)
-                let v_re = std.simd.f32x4.load_slice(re, vi_base)
-                let v_im = std.simd.f32x4.load_slice(im, vi_base)
-                let w_re = std.simd.f32x4.load_slice(stage_w_re, k)
-                let w_im = std.simd.f32x4.load_slice(stage_w_im, k)
-                let t_re = std.simd.f32x4.fma(v_re, w_re, -(v_im * w_im))
-                let t_im = std.simd.f32x4.fma(v_re, w_im, v_im * w_re)
-                std.simd.f32x4.store_slice(u_re + t_re, mut re, ui_base)
-                std.simd.f32x4.store_slice(u_im + t_im, mut im, ui_base)
-                std.simd.f32x4.store_slice(u_re - t_re, mut re, vi_base)
-                std.simd.f32x4.store_slice(u_im - t_im, mut im, vi_base)
-                k += 4u64
+                let u_re = std.simd.f32x8.load_slice(re, ui_base)
+                let u_im = std.simd.f32x8.load_slice(im, ui_base)
+                let v_re = std.simd.f32x8.load_slice(re, vi_base)
+                let v_im = std.simd.f32x8.load_slice(im, vi_base)
+                let w_re = std.simd.f32x8.load_slice(stage_w_re, half + k)
+                let w_im = std.simd.f32x8.load_slice(stage_w_im, half + k)
+                let t_re = std.simd.f32x8.fma(v_re, w_re, -(v_im * w_im))
+                let t_im = std.simd.f32x8.fma(v_re, w_im, v_im * w_re)
+                std.simd.f32x8.store_slice(u_re + t_re, mut re, ui_base)
+                std.simd.f32x8.store_slice(u_im + t_im, mut im, ui_base)
+                std.simd.f32x8.store_slice(u_re - t_re, mut re, vi_base)
+                std.simd.f32x8.store_slice(u_im - t_im, mut im, vi_base)
+                k += 8u64
             }
             start += len
         }
@@ -425,85 +449,13 @@ priv fn fft_radix2_simd(
     }
 }
 
-priv fn analyze_one_channel(
-    ring: [f32],
-    write_pos: u64,
-    hann: [f32],
-    bitrev: [u32],
-    twiddle_re: [f32],
-    twiddle_im: [f32],
-    mut stage_w_re: [f32],
-    mut stage_w_im: [f32],
+priv fn reduce_bands(
+    out_mag: [f32],
     band_start: [u32],
     band_end: [u32],
     band_treble: [f32],
-    mut scratch_re: [f32],
-    mut scratch_im: [f32],
-    mut out_mag: [f32],
     mut out_raw: [f32],
-) -> f32 {
-    let mask = FFT_SIZE - 1u64
-    let sum_sq_vec = std.simd.f32x4.splat(0.0)
-    // Copy ring buffer in chronological order, apply Hann window, and accumulate RMS.
-    // Split at wraparound point so both halves use contiguous SIMD loads.
-    let tail = FFT_SIZE - write_pos
-    let i: u64 = 0u64
-    let zero_v = std.simd.f32x4.splat(0.0)
-    while i + 4u64 <= tail {
-        let s = std.simd.f32x4.load_slice(ring, write_pos + i)
-        let h = std.simd.f32x4.load_slice(hann, i)
-        sum_sq_vec = std.simd.f32x4.fma(s, s, sum_sq_vec)
-        std.simd.f32x4.store_slice(s * h, mut scratch_re, i)
-        std.simd.f32x4.store_slice(zero_v, mut scratch_im, i)
-        i += 4u64
-    }
-    while i < tail {
-        let s = ring[write_pos + i]
-        sum_sq_vec = sum_sq_vec + std.simd.f32x4.from_array([s * s, 0.0, 0.0, 0.0])
-        scratch_re[i] = s * hann[i]
-        scratch_im[i] = 0.0
-        i += 1u64
-    }
-    let j: u64 = 0u64
-    while j < write_pos {
-        let dst = tail + j
-        let s = ring[j]
-        sum_sq_vec = sum_sq_vec + std.simd.f32x4.from_array([s * s, 0.0, 0.0, 0.0])
-        scratch_re[dst] = s * hann[dst]
-        scratch_im[dst] = 0.0
-        j += 1u64
-    }
-    let rms = std.f32.sqrt(std.simd.f32x4.reduce_add(sum_sq_vec) / FFT_SIZE.to_f32())
-    let _ = mask
-
-    fft_radix2_simd(
-        mut scratch_re,
-        mut scratch_im,
-        bitrev,
-        twiddle_re,
-        twiddle_im,
-        mut stage_w_re,
-        mut stage_w_im,
-    )
-
-    // Compensate Hann window coherent gain (0.5) & real symmetry (2.0).
-    let norm: f32 = 4.0 / FFT_SIZE.to_f32()
-    let norm_v = std.simd.f32x4.splat(norm)
-    let bin: u64 = 0u64
-    while bin + 4u64 <= FFT_HALF {
-        let rv = std.simd.f32x4.load_slice(scratch_re, bin)
-        let iv = std.simd.f32x4.load_slice(scratch_im, bin)
-        let mv = std.simd.f32x4.sqrt(std.simd.f32x4.fma(rv, rv, iv * iv)) * norm_v
-        std.simd.f32x4.store_slice(mv, mut out_mag, bin)
-        bin += 4u64
-    }
-    while bin <= FFT_HALF {
-        let r = scratch_re[bin]
-        let imv = scratch_im[bin]
-        out_mag[bin] = std.f32.sqrt(r * r + imv * imv) * norm
-        bin += 1u64
-    }
-
+) {
     for band in 0u64..BANDS_PER_CHANNEL {
         let b0 = band_start[band].to_u64()
         let b1 = band_end[band].to_u64()
@@ -519,46 +471,100 @@ priv fn analyze_one_channel(
         let val = (0.6 * max_mag + 0.4 * avg_mag) * band_treble[band]
         out_raw[band] = if val < SILENCE_THRESHOLD { 0.0 } else { val }
     }
-    rms
 }
 
-/// Runs stereo FFT + AGC + tilt + temporal smoothing over the current ring buffer.
+/// Runs two-for-one stereo real FFT (`z = L + i*R`) + AGC + tilt + temporal smoothing.
 /// Zero heap allocations.
 pub fn SpectrumAnalyzer.compute_snapshot(mut a: SpectrumAnalyzer) -> AudioSpectrumSnapshot {
-    let rms_l = analyze_one_channel(
-        a.ring_l.view_of(),
-        a.write_pos,
-        a.hann.view_of(),
-        a.bitrev.view_of(),
-        a.twiddle_re.view_of(),
-        a.twiddle_im.view_of(),
-        mut a.stage_w_re.items.slice_mut(0u64, FFT_HALF),
-        mut a.stage_w_im.items.slice_mut(0u64, FFT_HALF),
-        a.band_start.view_of(),
-        a.band_end.view_of(),
-        a.band_treble.view_of(),
-        mut a.scratch_re.items.slice_mut(0u64, FFT_SIZE),
-        mut a.scratch_im.items.slice_mut(0u64, FFT_SIZE),
-        mut a.mag_l.items.slice_mut(0u64, FFT_HALF + 1u64),
-        mut a.raw_l.items.slice_mut(0u64, BANDS_PER_CHANNEL),
-    )
-    let rms_r = analyze_one_channel(
-        a.ring_r.view_of(),
-        a.write_pos,
-        a.hann.view_of(),
-        a.bitrev.view_of(),
-        a.twiddle_re.view_of(),
-        a.twiddle_im.view_of(),
-        mut a.stage_w_re.items.slice_mut(0u64, FFT_HALF),
-        mut a.stage_w_im.items.slice_mut(0u64, FFT_HALF),
-        a.band_start.view_of(),
-        a.band_end.view_of(),
-        a.band_treble.view_of(),
-        mut a.scratch_re.items.slice_mut(0u64, FFT_SIZE),
-        mut a.scratch_im.items.slice_mut(0u64, FFT_SIZE),
-        mut a.mag_r.items.slice_mut(0u64, FFT_HALF + 1u64),
-        mut a.raw_r.items.slice_mut(0u64, BANDS_PER_CHANNEL),
-    )
+    let rl = a.ring_l.view_of()
+    let rr = a.ring_r.view_of()
+    let hann = a.hann.view_of()
+    let bitrev = a.bitrev.view_of()
+    let re = a.scratch_re.items.slice_mut(0u64, FFT_SIZE)
+    let im = a.scratch_im.items.slice_mut(0u64, FFT_SIZE)
+
+    // 1. Fused chronological read + Hann window + RMS + bit-reversal scatter.
+    let wp = a.write_pos
+    let tail = FFT_SIZE - wp
+    let sum_sq_l: f32 = 0.0
+    let sum_sq_r: f32 = 0.0
+    for i in 0u64..tail {
+        let sl = rl[wp + i]
+        let sr = rr[wp + i]
+        let h = hann[i]
+        let dst = bitrev[i].to_u64()
+        sum_sq_l += sl * sl
+        sum_sq_r += sr * sr
+        re[dst] = sl * h
+        im[dst] = sr * h
+    }
+    for j in 0u64..wp {
+        let idx = tail + j
+        let sl = rl[j]
+        let sr = rr[j]
+        let h = hann[idx]
+        let dst = bitrev[idx].to_u64()
+        sum_sq_l += sl * sl
+        sum_sq_r += sr * sr
+        re[dst] = sl * h
+        im[dst] = sr * h
+    }
+    let inv_n = 1.0 / FFT_SIZE.to_f32()
+    let rms_l = std.f32.sqrt(sum_sq_l * inv_n)
+    let rms_r = std.f32.sqrt(sum_sq_r * inv_n)
+
+    // 2. Single 2048-point complex FFT computes both L and R spectra simultaneously.
+    fft_bitreversed_avx2(mut re, mut im, a.stage_w_re.view_of(), a.stage_w_im.view_of())
+
+    // 3. Hermitian unpack of L and R magnitudes (Hann gain 0.5 & symmetry 2.0 => norm = 4/N; unpack 0.5 => half_norm = 2/N).
+    let norm: f32 = 4.0 * inv_n
+    let half_norm: f32 = 2.0 * inv_n
+    let v_hn = std.simd.f32x8.splat(half_norm)
+    let ml = a.mag_l.items.slice_mut(0u64, FFT_HALF + 1u64)
+    let mr = a.mag_r.items.slice_mut(0u64, FFT_HALF + 1u64)
+
+    ml[0u64] = core.abs_f32(re[0u64]) * norm
+    mr[0u64] = core.abs_f32(im[0u64]) * norm
+    ml[FFT_HALF] = core.abs_f32(re[FFT_HALF]) * norm
+    mr[FFT_HALF] = core.abs_f32(im[FFT_HALF]) * norm
+
+    for k in 1u64..8u64 {
+        let mk = FFT_SIZE - k
+        let zr0 = re[k]
+        let zi0 = im[k]
+        let zr1 = re[mk]
+        let zi1 = im[mk]
+        let lr = zr0 + zr1
+        let li = zi0 - zi1
+        let rr_v = zi0 + zi1
+        let ri_v = zr1 - zr0
+        ml[k] = std.f32.sqrt(lr * lr + li * li) * half_norm
+        mr[k] = std.f32.sqrt(rr_v * rr_v + ri_v * ri_v) * half_norm
+    }
+    let kb: u64 = 8u64
+    while kb < FFT_HALF {
+        let mk = FFT_SIZE - kb
+        let zr0 = std.simd.f32x8.load_slice(re, kb)
+        let zi0 = std.simd.f32x8.load_slice(im, kb)
+        let zr1 = std.simd.f32x8.from_array([
+            re[mk], re[mk - 1u64], re[mk - 2u64], re[mk - 3u64],
+            re[mk - 4u64], re[mk - 5u64], re[mk - 6u64], re[mk - 7u64],
+        ])
+        let zi1 = std.simd.f32x8.from_array([
+            im[mk], im[mk - 1u64], im[mk - 2u64], im[mk - 3u64],
+            im[mk - 4u64], im[mk - 5u64], im[mk - 6u64], im[mk - 7u64],
+        ])
+        let lr = zr0 + zr1
+        let li = zi0 - zi1
+        let rr_v = zi0 + zi1
+        let ri_v = zr1 - zr0
+        (std.simd.f32x8.sqrt(std.simd.f32x8.fma(lr, lr, li * li)) * v_hn).store_slice(mut ml, kb)
+        (std.simd.f32x8.sqrt(std.simd.f32x8.fma(rr_v, rr_v, ri_v * ri_v)) * v_hn).store_slice(mut mr, kb)
+        kb += 8u64
+    }
+
+    reduce_bands(ml, a.band_start.view_of(), a.band_end.view_of(), a.band_treble.view_of(), mut a.raw_l.items.slice_mut(0u64, BANDS_PER_CHANNEL))
+    reduce_bands(mr, a.band_start.view_of(), a.band_end.view_of(), a.band_treble.view_of(), mut a.raw_r.items.slice_mut(0u64, BANDS_PER_CHANNEL))
 
     let frame_raw_peak: f32 = 0.0
     for i in 0u64..BANDS_PER_CHANNEL {

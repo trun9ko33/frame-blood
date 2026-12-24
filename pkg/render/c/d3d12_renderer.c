@@ -999,3 +999,19 @@ void fb_d3d12_get_stats(const FbD3D12Renderer *r, FbD3D12Stats *out_stats) {
     out_stats->has_pso_library = (r->pso_library != NULL);
     out_stats->device_lost = r->device_lost;
 }
+
+uint64_t fb_d3d12_query_vram_bytes(const FbD3D12Renderer *r) {
+    if (!r || !r->adapter) return 0uLL;
+    IDXGIAdapter3 *ad3 = NULL;
+    if (FAILED(IDXGIAdapter1_QueryInterface(r->adapter, &IID_IDXGIAdapter3, (void **)&ad3)) || !ad3) {
+        return 0uLL;
+    }
+    DXGI_QUERY_VIDEO_MEMORY_INFO info;
+    memset(&info, 0, sizeof(info));
+    HRESULT hr = IDXGIAdapter3_QueryVideoMemoryInfo(
+        ad3, 0u, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info
+    );
+    FB_COM_RELEASE(ad3);
+    if (FAILED(hr)) return 0uLL;
+    return (uint64_t)info.CurrentUsage;
+}

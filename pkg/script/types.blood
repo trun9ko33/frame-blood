@@ -135,6 +135,174 @@ pub const OP_RET: u8 = 42u8
 pub const OP_LOAD_FN: u8 = 43u8
 pub const OP_INC_NUM: u8 = 44u8
 pub const OP_DEC_NUM: u8 = 45u8
+pub const OP_MATH_UNARY: u8 = 46u8
+pub const OP_MATH_MIN: u8 = 47u8
+pub const OP_MATH_MAX: u8 = 48u8
+pub const OP_ENGINE_GET: u8 = 49u8
+
+// Math unary fn_id codes for OP_MATH_UNARY (`b` operand).
+pub const MU_SIN: u8 = 0u8
+pub const MU_COS: u8 = 1u8
+pub const MU_FLOOR: u8 = 2u8
+pub const MU_ABS: u8 = 3u8
+pub const MU_SQRT: u8 = 4u8
+
+// Engine getter field_id codes for OP_ENGINE_GET (`a` operand).
+pub const EG_RUNTIME: u8 = 0u8
+pub const EG_FRAMETIME: u8 = 1u8
+pub const EG_CURSOR_X: u8 = 2u8
+pub const EG_CURSOR_Y: u8 = 3u8
+
+// Pre-interned property & method identifiers stored on `StrSpan.known_id` and `PropRec.key_known_id`.
+pub const KS_NONE: u16 = 0u16
+pub const KS_X: u16 = 1u16
+pub const KS_Y: u16 = 2u16
+pub const KS_Z: u16 = 3u16
+pub const KS_W: u16 = 4u16
+pub const KS_R: u16 = 5u16
+pub const KS_G: u16 = 6u16
+pub const KS_B: u16 = 7u16
+pub const KS_A: u16 = 8u16
+pub const KS_AVERAGE: u16 = 9u16
+pub const KS_LEFT: u16 = 10u16
+pub const KS_RIGHT: u16 = 11u16
+pub const KS_LENGTH: u16 = 12u16
+pub const KS_RUNTIME: u16 = 13u16
+pub const KS_FRAMETIME: u16 = 14u16
+pub const KS_WIDTH: u16 = 15u16
+pub const KS_HEIGHT: u16 = 16u16
+pub const KS_TIME_OF_DAY: u16 = 17u16
+pub const KS_CANVAS_SIZE: u16 = 18u16
+pub const KS_SCREEN_RES: u16 = 19u16
+pub const KS_CURSOR_POS: u16 = 20u16
+pub const KS_AUDIO: u16 = 21u16
+pub const KS_USER_PROPS: u16 = 22u16
+pub const KS_PI: u16 = 23u16
+pub const KS_TAU: u16 = 24u16
+pub const KS_E: u16 = 25u16
+pub const KS_DATE_TIME_FORMAT: u16 = 26u16
+pub const KS_ORIGIN: u16 = 27u16
+pub const KS_SCALE: u16 = 28u16
+pub const KS_ANGLES: u16 = 29u16
+pub const KS_ALPHA: u16 = 30u16
+pub const KS_VISIBLE: u16 = 31u16
+pub const KS_COLOR: u16 = 32u16
+pub const KS_VOLUME: u16 = 33u16
+pub const KS_TEXT: u16 = 34u16
+pub const KS_WEEKDAY: u16 = 35u16
+pub const KS_YEAR: u16 = 36u16
+pub const KS_MONTH: u16 = 37u16
+pub const KS_DAY: u16 = 38u16
+pub const KS_HOUR: u16 = 39u16
+pub const KS_MINUTE: u16 = 40u16
+pub const KS_SECOND: u16 = 41u16
+pub const KS_HOUR12: u16 = 42u16
+pub const KS_DATE_STYLE: u16 = 43u16
+pub const KS_TIME_STYLE: u16 = 44u16
+pub const KS_FORMAT: u16 = 45u16
+pub const KS_SIN: u16 = 46u16
+pub const KS_COS: u16 = 47u16
+pub const KS_TAN: u16 = 48u16
+pub const KS_ABS: u16 = 49u16
+pub const KS_MIN: u16 = 50u16
+pub const KS_MAX: u16 = 51u16
+pub const KS_FLOOR: u16 = 52u16
+pub const KS_CEIL: u16 = 53u16
+pub const KS_ROUND: u16 = 54u16
+pub const KS_TRUNC: u16 = 55u16
+pub const KS_SIGN: u16 = 56u16
+pub const KS_SQRT: u16 = 57u16
+pub const KS_POW: u16 = 58u16
+pub const KS_EXP: u16 = 59u16
+pub const KS_LOG: u16 = 60u16
+pub const KS_ATAN2: u16 = 61u16
+pub const KS_CLAMP: u16 = 62u16
+pub const KS_RANDOM: u16 = 63u16
+pub const KS_REG_AUDIO: u16 = 64u16
+
+/// Compile-time lookup mapping frequent SceneScript identifiers to `KS_*` IDs.
+pub fn lookup_known_id(raw: [u8]) -> u16 {
+    let n = raw.len()
+    if n == 0u64 { return KS_NONE }
+    match n {
+        1u64 => match raw[0u64] {
+            'x' => KS_X
+            'y' => KS_Y
+            'z' => KS_Z
+            'w' => KS_W
+            'r' => KS_R
+            'g' => KS_G
+            'b' => KS_B
+            'a' => KS_A
+            'E' => KS_E
+            _ => KS_NONE
+        }
+        2u64 => if bytes_eq_str(raw, "PI") { KS_PI } else { KS_NONE }
+        3u64 => match raw[0u64] {
+            'T' => if bytes_eq_str(raw, "TAU") { KS_TAU } else { KS_NONE }
+            'd' => if bytes_eq_str(raw, "day") { KS_DAY } else { KS_NONE }
+            's' => if bytes_eq_str(raw, "sin") { KS_SIN } else { KS_NONE }
+            'c' => if bytes_eq_str(raw, "cos") { KS_COS } else { KS_NONE }
+            't' => if bytes_eq_str(raw, "tan") { KS_TAN } else { KS_NONE }
+            'a' => if bytes_eq_str(raw, "abs") { KS_ABS } else { KS_NONE }
+            'm' => if bytes_eq_str(raw, "min") { KS_MIN } else if bytes_eq_str(raw, "max") { KS_MAX } else { KS_NONE }
+            'p' => if bytes_eq_str(raw, "pow") { KS_POW } else { KS_NONE }
+            'e' => if bytes_eq_str(raw, "exp") { KS_EXP } else { KS_NONE }
+            'l' => if bytes_eq_str(raw, "log") { KS_LOG } else { KS_NONE }
+            _ => KS_NONE
+        }
+        4u64 => match raw[0u64] {
+            'l' => if bytes_eq_str(raw, "left") { KS_LEFT } else { KS_NONE }
+            't' => if bytes_eq_str(raw, "text") { KS_TEXT } else { KS_NONE }
+            'y' => if bytes_eq_str(raw, "year") { KS_YEAR } else { KS_NONE }
+            'h' => if bytes_eq_str(raw, "hour") { KS_HOUR } else { KS_NONE }
+            'c' => if bytes_eq_str(raw, "ceil") { KS_CEIL } else { KS_NONE }
+            's' => if bytes_eq_str(raw, "sign") { KS_SIGN } else if bytes_eq_str(raw, "sqrt") { KS_SQRT } else { KS_NONE }
+            _ => KS_NONE
+        }
+        5u64 => match raw[0u64] {
+            'r' => if bytes_eq_str(raw, "right") { KS_RIGHT } else if bytes_eq_str(raw, "round") { KS_ROUND } else { KS_NONE }
+            'w' => if bytes_eq_str(raw, "width") { KS_WIDTH } else { KS_NONE }
+            'a' => if bytes_eq_str(raw, "audio") { KS_AUDIO } else if bytes_eq_str(raw, "alpha") { KS_ALPHA } else if bytes_eq_str(raw, "atan2") { KS_ATAN2 } else { KS_NONE }
+            's' => if bytes_eq_str(raw, "scale") { KS_SCALE } else { KS_NONE }
+            'c' => if bytes_eq_str(raw, "color") { KS_COLOR } else if bytes_eq_str(raw, "clamp") { KS_CLAMP } else { KS_NONE }
+            'm' => if bytes_eq_str(raw, "month") { KS_MONTH } else { KS_NONE }
+            'f' => if bytes_eq_str(raw, "floor") { KS_FLOOR } else { KS_NONE }
+            't' => if bytes_eq_str(raw, "trunc") { KS_TRUNC } else { KS_NONE }
+            _ => KS_NONE
+        }
+        6u64 => match raw[0u64] {
+            'l' => if bytes_eq_str(raw, "length") { KS_LENGTH } else { KS_NONE }
+            'h' => if bytes_eq_str(raw, "height") { KS_HEIGHT } else if bytes_eq_str(raw, "hour12") { KS_HOUR12 } else { KS_NONE }
+            'o' => if bytes_eq_str(raw, "origin") { KS_ORIGIN } else { KS_NONE }
+            'a' => if bytes_eq_str(raw, "angles") { KS_ANGLES } else { KS_NONE }
+            'v' => if bytes_eq_str(raw, "volume") { KS_VOLUME } else { KS_NONE }
+            'm' => if bytes_eq_str(raw, "minute") { KS_MINUTE } else { KS_NONE }
+            's' => if bytes_eq_str(raw, "second") { KS_SECOND } else { KS_NONE }
+            'f' => if bytes_eq_str(raw, "format") { KS_FORMAT } else { KS_NONE }
+            'r' => if bytes_eq_str(raw, "random") { KS_RANDOM } else { KS_NONE }
+            _ => KS_NONE
+        }
+        7u64 => match raw[0u64] {
+            'a' => if bytes_eq_str(raw, "average") { KS_AVERAGE } else { KS_NONE }
+            'r' => if bytes_eq_str(raw, "runtime") { KS_RUNTIME } else { KS_NONE }
+            'v' => if bytes_eq_str(raw, "visible") { KS_VISIBLE } else { KS_NONE }
+            'w' => if bytes_eq_str(raw, "weekday") { KS_WEEKDAY } else { KS_NONE }
+            _ => KS_NONE
+        }
+        9u64 => match raw[0u64] {
+            'f' => if bytes_eq_str(raw, "frametime") { KS_FRAMETIME } else { KS_NONE }
+            't' => if bytes_eq_str(raw, "timeOfDay") { KS_TIME_OF_DAY } else if bytes_eq_str(raw, "timeStyle") { KS_TIME_STYLE } else { KS_NONE }
+            'd' => if bytes_eq_str(raw, "dateStyle") { KS_DATE_STYLE } else { KS_NONE }
+            _ => KS_NONE
+        }
+        10u64 => if bytes_eq_str(raw, "canvasSize") { KS_CANVAS_SIZE } else { KS_NONE }
+        14u64 => if bytes_eq_str(raw, "userProperties") { KS_USER_PROPS } else if bytes_eq_str(raw, "DateTimeFormat") { KS_DATE_TIME_FORMAT } else { KS_NONE }
+        16u64 => if bytes_eq_str(raw, "screenResolution") { KS_SCREEN_RES } else { KS_NONE }
+        20u64 => if bytes_eq_str(raw, "cursorScreenPosition") { KS_CURSOR_POS } else if bytes_eq_str(raw, "registerAudioBuffers") { KS_REG_AUDIO } else { KS_NONE }
+        _ => KS_NONE
+    }
+}
 
 @inline
 pub fn encode_op(op: u8, dst: u8, a: u8, b: u8) -> u32 {
@@ -146,12 +314,13 @@ pub fn encode_op(op: u8, dst: u8, a: u8, b: u8) -> u32 {
 @inline pub fn dec_a(ins: u32) -> u8 { ((ins >> 16) & 0xFFu32).to_u8() }
 @inline pub fn dec_b(ins: u32) -> u8 { ((ins >> 24) & 0xFFu32).to_u8() }
 
-/// Span + precomputed FNV1a-64 hash into `Program.str_pool`.
+/// Span + precomputed FNV1a-64 hash + known ID into `Program.str_pool`.
 @derive(Eq, Copy)
 pub struct StrSpan {
     pub off: u32 = 0u32
     pub len: u32 = 0u32
     pub hash: u64 = 0u64
+    pub known_id: u16 = 0u16
 }
 
 /// Compiled function descriptor.
@@ -184,6 +353,7 @@ pub struct PropRec {
     pub key_hash: u64 = 0u64
     pub key_off: u32 = 0u32
     pub key_len: u32 = 0u32
+    pub key_known_id: u16 = 0u16
     pub val: Val = Val { tag: 0u8, aux: 0u32, len: 0u32, x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
     pub next: u32 = 0xFFFF_FFFFu32
 }
@@ -382,6 +552,10 @@ pub struct VmState {
     pub base_fmt_cursor: u32 = 0u32
     pub base_str_len: u64 = 0u64
     pub initialized: bool = false
+    pub cached_date_valid: bool = false
+    pub cached_date_sec: i64 = 0i64
+    pub cached_date_tz: i32 = 0i32
+    pub cached_date_parts: DateParts
 }
 
 /// Pre-allocates fixed register, call-stack, object, array, formatter, and string scratch arenas.
@@ -396,7 +570,7 @@ pub fn VmState.new(global_count: u32) -> VmState {
     let objs: Vec<ObjRec> = Vec.with_capacity<ObjRec>(64u64)
     for _i in 0u64..64u64 { objs.push(ObjRec { head: 0xFFFF_FFFFu32 }) }
     let props: Vec<PropRec> = Vec.with_capacity<PropRec>(256u64)
-    for _i in 0u64..256u64 { props.push(PropRec { key_hash: 0u64, key_off: 0u32, key_len: 0u32, val: Val.undef(), next: 0xFFFF_FFFFu32 }) }
+    for _i in 0u64..256u64 { props.push(PropRec { key_hash: 0u64, key_off: 0u32, key_len: 0u32, key_known_id: 0u16, val: Val.undef(), next: 0xFFFF_FFFFu32 }) }
     let arrs: Vec<ArrRec> = Vec.with_capacity<ArrRec>(32u64)
     for _i in 0u64..32u64 { arrs.push(ArrRec { start: 0u32, len: 0u32, cap: 0u32 }) }
     let arr_items: Vec<Val> = Vec.with_capacity<Val>(256u64)
@@ -428,6 +602,10 @@ pub fn VmState.new(global_count: u32) -> VmState {
         base_fmt_cursor: 0u32,
         base_str_len: 0u64,
         initialized: false,
+        cached_date_valid: false,
+        cached_date_sec: 0i64,
+        cached_date_tz: 0i32,
+        cached_date_parts: DateParts { year: 1970i64, month: 1u8, day: 1u8, weekday: 4u8, hour: 0u8, minute: 0u8, second: 0u8, ms: 0u16 },
     }
 }
 

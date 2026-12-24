@@ -130,30 +130,83 @@ priv fn tok_text(src: [u8], tok: Token) -> [u8] {
 }
 
 priv fn parse_type_code(name: [u8]) -> u8 {
-    if bytes_eq_str(name, "void") { return TY_VOID }
-    if bytes_eq_str(name, "float") || bytes_eq_str(name, "half") { return TY_FLOAT }
-    if bytes_eq_str(name, "vec2") || bytes_eq_str(name, "float2") || bytes_eq_str(name, "half2") { return TY_VEC2 }
-    if bytes_eq_str(name, "vec3") || bytes_eq_str(name, "float3") || bytes_eq_str(name, "half3") { return TY_VEC3 }
-    if bytes_eq_str(name, "vec4") || bytes_eq_str(name, "float4") || bytes_eq_str(name, "half4") { return TY_VEC4 }
-    if bytes_eq_str(name, "int") { return TY_INT }
-    if bytes_eq_str(name, "ivec2") || bytes_eq_str(name, "int2") { return TY_IVEC2 }
-    if bytes_eq_str(name, "ivec3") || bytes_eq_str(name, "int3") { return TY_IVEC3 }
-    if bytes_eq_str(name, "ivec4") || bytes_eq_str(name, "int4") { return TY_IVEC4 }
-    if bytes_eq_str(name, "uint") { return TY_UINT }
-    if bytes_eq_str(name, "uvec2") || bytes_eq_str(name, "uint2") { return TY_UVEC2 }
-    if bytes_eq_str(name, "uvec3") || bytes_eq_str(name, "uint3") { return TY_UVEC3 }
-    if bytes_eq_str(name, "uvec4") || bytes_eq_str(name, "uint4") { return TY_UVEC4 }
-    if bytes_eq_str(name, "bool") { return TY_BOOL }
-    if bytes_eq_str(name, "bvec2") || bytes_eq_str(name, "bool2") { return TY_BVEC2 }
-    if bytes_eq_str(name, "bvec3") || bytes_eq_str(name, "bool3") { return TY_BVEC3 }
-    if bytes_eq_str(name, "bvec4") || bytes_eq_str(name, "bool4") { return TY_BVEC4 }
-    if bytes_eq_str(name, "mat2") || bytes_eq_str(name, "float2x2") { return TY_MAT2 }
-    if bytes_eq_str(name, "mat3") || bytes_eq_str(name, "float3x3") { return TY_MAT3 }
-    if bytes_eq_str(name, "mat4") || bytes_eq_str(name, "float4x4") { return TY_MAT4 }
-    if bytes_eq_str(name, "mat4x3") || bytes_eq_str(name, "float4x3") { return TY_MAT4X3 }
-    if bytes_eq_str(name, "mat3x4") || bytes_eq_str(name, "float3x4") { return TY_MAT3X4 }
-    if bytes_eq_str(name, "sampler2D") { return TY_SAMPLER2D }
-    if bytes_eq_str(name, "samplerCube") { return TY_SAMPLERCUBE }
+    let n = name.len()
+    if n == 0u64 { return TY_UNKNOWN }
+    let b0 = name[0u64]
+    match n {
+        3u64 => {
+            if b0 == 'i' && bytes_eq_str(name, "int") { return TY_INT }
+        }
+        4u64 => {
+            if b0 == 'v' {
+                if bytes_eq_str(name, "vec2") { return TY_VEC2 }
+                if bytes_eq_str(name, "vec3") { return TY_VEC3 }
+                if bytes_eq_str(name, "vec4") { return TY_VEC4 }
+                if bytes_eq_str(name, "void") { return TY_VOID }
+            } else if b0 == 'i' {
+                if bytes_eq_str(name, "int2") { return TY_IVEC2 }
+                if bytes_eq_str(name, "int3") { return TY_IVEC3 }
+                if bytes_eq_str(name, "int4") { return TY_IVEC4 }
+            } else if b0 == 'm' {
+                if bytes_eq_str(name, "mat2") { return TY_MAT2 }
+                if bytes_eq_str(name, "mat3") { return TY_MAT3 }
+                if bytes_eq_str(name, "mat4") { return TY_MAT4 }
+            } else if b0 == 'h' {
+                if bytes_eq_str(name, "half") { return TY_FLOAT }
+            } else if b0 == 'u' {
+                if bytes_eq_str(name, "uint") { return TY_UINT }
+            } else if b0 == 'b' {
+                if bytes_eq_str(name, "bool") { return TY_BOOL }
+            }
+        }
+        5u64 => {
+            if b0 == 'f' {
+                if bytes_eq_str(name, "float") { return TY_FLOAT }
+            } else if b0 == 'h' {
+                if bytes_eq_str(name, "half2") { return TY_VEC2 }
+                if bytes_eq_str(name, "half3") { return TY_VEC3 }
+                if bytes_eq_str(name, "half4") { return TY_VEC4 }
+            } else if b0 == 'i' {
+                if bytes_eq_str(name, "ivec2") { return TY_IVEC2 }
+                if bytes_eq_str(name, "ivec3") { return TY_IVEC3 }
+                if bytes_eq_str(name, "ivec4") { return TY_IVEC4 }
+            } else if b0 == 'u' {
+                if bytes_eq_str(name, "uvec2") || bytes_eq_str(name, "uint2") { return TY_UVEC2 }
+                if bytes_eq_str(name, "uvec3") || bytes_eq_str(name, "uint3") { return TY_UVEC3 }
+                if bytes_eq_str(name, "uvec4") || bytes_eq_str(name, "uint4") { return TY_UVEC4 }
+            } else if b0 == 'b' {
+                if bytes_eq_str(name, "bvec2") || bytes_eq_str(name, "bool2") { return TY_BVEC2 }
+                if bytes_eq_str(name, "bvec3") || bytes_eq_str(name, "bool3") { return TY_BVEC3 }
+                if bytes_eq_str(name, "bvec4") || bytes_eq_str(name, "bool4") { return TY_BVEC4 }
+            }
+        }
+        6u64 => {
+            if b0 == 'f' {
+                if bytes_eq_str(name, "float2") { return TY_VEC2 }
+                if bytes_eq_str(name, "float3") { return TY_VEC3 }
+                if bytes_eq_str(name, "float4") { return TY_VEC4 }
+            } else if b0 == 'm' {
+                if bytes_eq_str(name, "mat4x3") { return TY_MAT4X3 }
+                if bytes_eq_str(name, "mat3x4") { return TY_MAT3X4 }
+            }
+        }
+        8u64 => {
+            if b0 == 'f' {
+                if bytes_eq_str(name, "float2x2") { return TY_MAT2 }
+                if bytes_eq_str(name, "float3x3") { return TY_MAT3 }
+                if bytes_eq_str(name, "float4x4") { return TY_MAT4 }
+                if bytes_eq_str(name, "float4x3") { return TY_MAT4X3 }
+                if bytes_eq_str(name, "float3x4") { return TY_MAT3X4 }
+            }
+        }
+        9u64 => {
+            if b0 == 's' && bytes_eq_str(name, "sampler2D") { return TY_SAMPLER2D }
+        }
+        11u64 => {
+            if b0 == 's' && bytes_eq_str(name, "samplerCube") { return TY_SAMPLERCUBE }
+        }
+        _ => {}
+    }
     TY_UNKNOWN
 }
 
@@ -268,19 +321,22 @@ priv fn fn_find(scratch: TranspileScratch, name: [u8]) -> Option<u64> {
 }
 
 priv fn choose_sampler_slot(name: [u8], used_mask: u64) -> (u32, u64) {
-    if bytes_eq_str(name, "g_TextureSSAO") {
-        return (8u32, used_mask | (1u64 << 8))
-    }
-    if bytes_eq_str(name, "g_BlendMap") {
-        return (9u32, used_mask | (1u64 << 9))
-    }
-    if bytes_starts_with(name, "g_Texture") {
-        match parse_trailing_u32(name, 9u64) {
-            .Some(slot) => {
-                let next_mask = if slot < 64u32 { used_mask | (1u64 << slot.to_u64()) } else { used_mask }
-                return (slot, next_mask)
+    let n = name.len()
+    if n >= 10u64 && name[0u64] == 'g' && name[1u64] == '_' {
+        if n == 13u64 && name[2u64] == 'T' && bytes_eq_str(name, "g_TextureSSAO") {
+            return (8u32, used_mask | (1u64 << 8))
+        }
+        if n == 10u64 && name[2u64] == 'B' && bytes_eq_str(name, "g_BlendMap") {
+            return (9u32, used_mask | (1u64 << 9))
+        }
+        if name[2u64] == 'T' && bytes_starts_with(name, "g_Texture") {
+            match parse_trailing_u32(name, 9u64) {
+                .Some(slot) => {
+                    let next_mask = if slot < 64u32 { used_mask | (1u64 << slot.to_u64()) } else { used_mask }
+                    return (slot, next_mask)
+                }
+                .None => {}
             }
-            .None => {}
         }
     }
     let s: u32 = 0u32
@@ -295,42 +351,60 @@ priv fn choose_sampler_slot(name: [u8], used_mask: u64) -> (u32, u64) {
 }
 
 priv fn infer_attr_semantic(name: [u8], next_tc: u32) -> (u8, u32, u32) {
-    if bytes_eq_str(name, "a_Position") || bytes_eq_str(name, "POSITION") {
-        return (SEM_POSITION, 0u32, next_tc)
-    }
-    if bytes_eq_str(name, "a_Normal") || bytes_eq_str(name, "NORMAL") {
-        return (SEM_NORMAL, 0u32, next_tc)
-    }
-    if bytes_eq_str(name, "a_Tangent") || bytes_eq_str(name, "TANGENT") {
-        return (SEM_TANGENT, 0u32, next_tc)
-    }
-    if bytes_eq_str(name, "a_Color") || bytes_eq_str(name, "COLOR") {
-        return (SEM_COLOR, 0u32, next_tc)
-    }
-    if bytes_eq_str(name, "a_BlendIndices") || bytes_eq_str(name, "BLENDINDICES") {
-        return (SEM_BLENDINDICES, 0u32, next_tc)
-    }
-    if bytes_eq_str(name, "a_BlendWeights") || bytes_eq_str(name, "BLENDWEIGHT") {
-        return (SEM_BLENDWEIGHT, 0u32, next_tc)
-    }
-    if bytes_starts_with(name, "a_TexCoord") {
-        if name.len() == 10u64 {
-            return (SEM_TEXCOORD, 0u32, if next_tc == 0u32 { 1u32 } else { next_tc })
-        }
-        match parse_trailing_u32(name, 10u64) {
-            .Some(idx) => {
-                let nt = if idx + 1u32 > next_tc { idx + 1u32 } else { next_tc }
-                return (SEM_TEXCOORD, idx, nt)
+    let n = name.len()
+    if n >= 5u64 {
+        let b0 = name[0u64]
+        if b0 == 'a' && name[1u64] == '_' {
+            match n {
+                7u64 => {
+                    if name[2u64] == 'C' && bytes_eq_str(name, "a_Color") { return (SEM_COLOR, 0u32, next_tc) }
+                }
+                8u64 => {
+                    if name[2u64] == 'N' && bytes_eq_str(name, "a_Normal") { return (SEM_NORMAL, 0u32, next_tc) }
+                }
+                9u64 => {
+                    if name[2u64] == 'T' && bytes_eq_str(name, "a_Tangent") { return (SEM_TANGENT, 0u32, next_tc) }
+                }
+                10u64 => {
+                    if name[2u64] == 'P' && bytes_eq_str(name, "a_Position") { return (SEM_POSITION, 0u32, next_tc) }
+                    if name[2u64] == 'T' && bytes_eq_str(name, "a_TexCoord") {
+                        return (SEM_TEXCOORD, 0u32, if next_tc == 0u32 { 1u32 } else { next_tc })
+                    }
+                }
+                14u64 => {
+                    if name[2u64] == 'B' && bytes_eq_str(name, "a_BlendIndices") { return (SEM_BLENDINDICES, 0u32, next_tc) }
+                    if name[2u64] == 'B' && bytes_eq_str(name, "a_BlendWeights") { return (SEM_BLENDWEIGHT, 0u32, next_tc) }
+                }
+                _ => {}
             }
-            .None => {}
+            if n > 10u64 && name[2u64] == 'T' && bytes_starts_with(name, "a_TexCoord") {
+                match parse_trailing_u32(name, 10u64) {
+                    .Some(idx) => {
+                        let nt = if idx + 1u32 > next_tc { idx + 1u32 } else { next_tc }
+                        return (SEM_TEXCOORD, idx, nt)
+                    }
+                    .None => {}
+                }
+            }
+        } else {
+            match n {
+                5u64 => { if b0 == 'C' && bytes_eq_str(name, "COLOR") { return (SEM_COLOR, 0u32, next_tc) } }
+                6u64 => { if b0 == 'N' && bytes_eq_str(name, "NORMAL") { return (SEM_NORMAL, 0u32, next_tc) } }
+                7u64 => { if b0 == 'T' && bytes_eq_str(name, "TANGENT") { return (SEM_TANGENT, 0u32, next_tc) } }
+                8u64 => { if b0 == 'P' && bytes_eq_str(name, "POSITION") { return (SEM_POSITION, 0u32, next_tc) } }
+                11u64 => { if b0 == 'B' && bytes_eq_str(name, "BLENDWEIGHT") { return (SEM_BLENDWEIGHT, 0u32, next_tc) } }
+                12u64 => { if b0 == 'B' && bytes_eq_str(name, "BLENDINDICES") { return (SEM_BLENDINDICES, 0u32, next_tc) } }
+                _ => {}
+            }
         }
     }
     (SEM_TEXCOORD, next_tc, next_tc + 1u32)
 }
 
+@inline
 priv fn emit_ident_safe(name: [u8], mut out: std.bytes.Bytes) {
     // Rename GLSL-120/HLSL identifier `sample` (reserved in HLSL/GLSL450) outside member swizzles.
-    if bytes_eq_str(name, "sample") {
+    if name.len() == 6u64 && name[0u64] == 's' && bytes_eq_str(name, "sample") {
         out.push_str("_we_sample")
     } else {
         out.push_bytes(name)
@@ -338,21 +412,33 @@ priv fn emit_ident_safe(name: [u8], mut out: std.bytes.Bytes) {
 }
 
 priv fn emit_ident_scoped(name: [u8], stage: Stage, scratch: TranspileScratch, mut out: std.bytes.Bytes) {
-    if bytes_eq_str(name, "gl_Position") {
-        out.push_str("_out.position")
-        return
-    }
-    if bytes_eq_str(name, "gl_FragColor") {
-        out.push_str("_outColor")
-        return
-    }
-    if bytes_eq_str(name, "gl_VertexID") {
-        out.push_str("_vertexId")
-        return
-    }
-    if bytes_eq_str(name, "gl_InstanceID") {
-        out.push_str("_instanceId")
-        return
+    let n = name.len()
+    if n >= 11u64 && name[0u64] == 'g' && name[1u64] == 'l' && name[2u64] == '_' {
+        match n {
+            11u64 => {
+                if name[3u64] == 'P' && bytes_eq_str(name, "gl_Position") {
+                    out.push_str("_out.position")
+                    return
+                }
+                if name[3u64] == 'V' && bytes_eq_str(name, "gl_VertexID") {
+                    out.push_str("_vertexId")
+                    return
+                }
+            }
+            12u64 => {
+                if name[3u64] == 'F' && bytes_eq_str(name, "gl_FragColor") {
+                    out.push_str("_outColor")
+                    return
+                }
+            }
+            13u64 => {
+                if name[3u64] == 'I' && bytes_eq_str(name, "gl_InstanceID") {
+                    out.push_str("_instanceId")
+                    return
+                }
+            }
+            _ => {}
+        }
     }
     match sym_find(scratch, name) {
         .Some((_, role)) => {
@@ -965,12 +1051,30 @@ priv fn swizzle_type(base_ty: u8, swiz: [u8]) -> u8 {
 
 priv fn emit_call_expr(callee_tok: Token, mut ctx: EmitCtx, mut scratch: TranspileScratch, mut out: std.bytes.Bytes) -> u8 {
     let callee = tok_text(scratch.preproc.view_of(), callee_tok)
+    let clen = callee.len()
+    let c0 = if clen > 0u64 { callee[0u64] } else { 0u8 }
     // Advance past '('
     ctx.pos += 1u64
-    let is_tex = bytes_eq_str(callee, "texture2D") || bytes_eq_str(callee, "texture") || bytes_eq_str(callee, "texSample2D") || bytes_eq_str(callee, "texSampleCube") || bytes_eq_str(callee, "texSample2DBackBuffer")
-    let is_tex_lod = bytes_eq_str(callee, "texture2DLod") || bytes_eq_str(callee, "texSample2DLod")
-    let is_tex_grad = bytes_eq_str(callee, "texSample2DGrad")
-    let is_tex_bias = bytes_eq_str(callee, "texSample2DBias")
+    let is_tex = false
+    let is_tex_lod = false
+    let is_tex_grad = false
+    let is_tex_bias = false
+    if c0 == 't' {
+        match clen {
+            7u64 => { is_tex = bytes_eq_str(callee, "texture") }
+            9u64 => { is_tex = bytes_eq_str(callee, "texture2D") }
+            11u64 => { is_tex = bytes_eq_str(callee, "texSample2D") }
+            12u64 => { is_tex_lod = bytes_eq_str(callee, "texture2DLod") }
+            13u64 => { is_tex = bytes_eq_str(callee, "texSampleCube") }
+            14u64 => { is_tex_lod = bytes_eq_str(callee, "texSample2DLod") }
+            15u64 => {
+                is_tex_grad = bytes_eq_str(callee, "texSample2DGrad")
+                if !is_tex_grad { is_tex_bias = bytes_eq_str(callee, "texSample2DBias") }
+            }
+            21u64 => { is_tex = bytes_eq_str(callee, "texSample2DBackBuffer") }
+            _ => {}
+        }
+    }
 
     if is_tex || is_tex_lod || is_tex_grad || is_tex_bias {
         // First arg is sampler name; emit `<tex>.Sample(<tex>_sampler, <uv>, ...)`
@@ -1003,7 +1107,7 @@ priv fn emit_call_expr(callee_tok: Token, mut ctx: EmitCtx, mut scratch: Transpi
     }
 
     // CAST2/CAST3/CAST4(x) -> ((floatN)(x))
-    if bytes_eq_str(callee, "CAST2") || bytes_eq_str(callee, "CAST3") || bytes_eq_str(callee, "CAST4") {
+    if clen == 5u64 && c0 == 'C' && (bytes_eq_str(callee, "CAST2") || bytes_eq_str(callee, "CAST3") || bytes_eq_str(callee, "CAST4")) {
         let cty = if callee[4] == '2' { TY_VEC2 } else if callee[4] == '3' { TY_VEC3 } else { TY_VEC4 }
         out.push_str("((")
         out.push_str(type_code_hlsl(cty))
@@ -1072,7 +1176,7 @@ priv fn emit_call_expr(callee_tok: Token, mut ctx: EmitCtx, mut scratch: Transpi
     }
 
     // Count args for `atan(x)` vs `atan(y, x)` disambiguation
-    let is_atan = bytes_eq_str(callee, "atan")
+    let is_atan = clen == 4u64 && c0 == 'a' && bytes_eq_str(callee, "atan")
     let atan_args: u64 = 0u64
     if is_atan && e_peek_kind(ctx, scratch) != TK_RPAREN {
         atan_args = 1u64
@@ -1092,25 +1196,39 @@ priv fn emit_call_expr(callee_tok: Token, mut ctx: EmitCtx, mut scratch: Transpi
     }
 
     let ret_ty = TY_UNKNOWN
-    if bytes_eq_str(callee, "mix") {
-        out.push_str("lerp")
-    } else if bytes_eq_str(callee, "fract") {
-        out.push_str("frac")
-    } else if bytes_eq_str(callee, "inversesqrt") {
-        out.push_str("rsqrt")
-    } else if bytes_eq_str(callee, "mod") {
-        out.push_str("fmod")
-    } else if is_atan && atan_args == 2u64 {
-        out.push_str("atan2")
-        ret_ty = TY_FLOAT
-    } else if bytes_eq_str(callee, "dFdx") {
-        out.push_str("ddx")
-    } else if bytes_eq_str(callee, "dFdy") {
-        out.push_str("ddy")
-    } else if bytes_eq_str(callee, "dot") || bytes_eq_str(callee, "length") || bytes_eq_str(callee, "distance") {
-        out.push_bytes(callee)
-        ret_ty = TY_FLOAT
-    } else {
+    let mapped = false
+    match clen {
+        3u64 => {
+            if c0 == 'm' {
+                if bytes_eq_str(callee, "mix") { out.push_str("lerp"); mapped = true }
+                else if bytes_eq_str(callee, "mod") { out.push_str("fmod"); mapped = true }
+            } else if c0 == 'd' && bytes_eq_str(callee, "dot") {
+                out.push_bytes(callee); ret_ty = TY_FLOAT; mapped = true
+            }
+        }
+        4u64 => {
+            if is_atan && atan_args == 2u64 {
+                out.push_str("atan2"); ret_ty = TY_FLOAT; mapped = true
+            } else if c0 == 'd' {
+                if bytes_eq_str(callee, "dFdx") { out.push_str("ddx"); mapped = true }
+                else if bytes_eq_str(callee, "dFdy") { out.push_str("ddy"); mapped = true }
+            }
+        }
+        5u64 => {
+            if c0 == 'f' && bytes_eq_str(callee, "fract") { out.push_str("frac"); mapped = true }
+        }
+        6u64 => {
+            if c0 == 'l' && bytes_eq_str(callee, "length") { out.push_bytes(callee); ret_ty = TY_FLOAT; mapped = true }
+        }
+        8u64 => {
+            if c0 == 'd' && bytes_eq_str(callee, "distance") { out.push_bytes(callee); ret_ty = TY_FLOAT; mapped = true }
+        }
+        11u64 => {
+            if c0 == 'i' && bytes_eq_str(callee, "inversesqrt") { out.push_str("rsqrt"); mapped = true }
+        }
+        _ => {}
+    }
+    if !mapped {
         emit_ident_safe(callee, mut out)
     }
 

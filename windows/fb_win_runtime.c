@@ -43,7 +43,7 @@ typedef struct FbWinRuntimeInfo {
 
 #if defined(FB_ROLE_WORKER)
 static const FbWinShimEntry k_fb_win_shims[] = {
-    /* pkg/render/c/d3d12_renderer.c (17 symbols) */
+    /* pkg/render/c/d3d12_renderer.c (18 symbols) */
     FB_SHIM_ENTRY(fb_d3d12_shader_manifest),
     FB_SHIM_ENTRY(fb_d3d12_create),
     FB_SHIM_ENTRY(fb_d3d12_destroy),
@@ -61,6 +61,7 @@ static const FbWinShimEntry k_fb_win_shims[] = {
     FB_SHIM_ENTRY(fb_d3d12_resume_rebuild),
     FB_SHIM_ENTRY(fb_d3d12_wait_idle),
     FB_SHIM_ENTRY(fb_d3d12_get_stats),
+    FB_SHIM_ENTRY(fb_d3d12_query_vram_bytes),
 
     /* pkg/audio/c/wasapi_smtc.c (20 symbols) */
     FB_SHIM_ENTRY(fb_audio_ring_init),

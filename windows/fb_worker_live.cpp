@@ -6,6 +6,7 @@
 
 #include "fb_ui_shared.hpp"
 #include "desktop_win.h"
+#include "d3d12_renderer.h"
 
 #include <d2d1.h>
 #include <wincodec.h>
@@ -14,6 +15,8 @@
 #include <mfreadwrite.h>
 #include <mferror.h>
 #include <shellapi.h>
+#include <math.h>
+#include <stdio.h>
 
 namespace {
 
@@ -39,13 +42,17 @@ struct WorkerCtx {
     wchar_t                 state_file[MAX_PATH * 2] = {};
     wchar_t                 ready_event_name[256] = {};
     wchar_t                 temp_render_png[MAX_PATH * 2] = {};
+    wchar_t                 bench_gpu_out[MAX_PATH * 2] = {};
     RECT                    mon_rect = { 0, 0, 1920, 1080 };
     bool                    explicit_rect = false;
     bool                    no_pause = false;
     bool                    span_mode = false;
+    bool                    bench_gpu = false;
+    int                     bench_gpu_frames = 120;
     double                  max_seconds = 0.0;
     bool                    stop_requested = false;
     bool                    embedded_ok = false;
+    bool                    dirty_frame = true;
 
     fb::ActiveState         state;
     fb::WallpaperAdjust     applied_adj;
@@ -57,6 +64,7 @@ struct WorkerCtx {
     ID2D1HwndRenderTarget  *rt = nullptr;
     ID2D1SolidColorBrush   *brush = nullptr;
     ID2D1Bitmap            *bmp = nullptr;
+    bool                    bmp_opaque = false;
     IWICImagingFactory     *wic = nullptr;
 
     // Source image / GIF frames
@@ -66,6 +74,7 @@ struct WorkerCtx {
     uint32_t                src_w = 0, src_h = 0;
     uint8_t                *src_bgra = nullptr;
     uint8_t                *adj_bgra = nullptr;
+    size_t                  adj_cap = 0;
     GifFrame               *gif_frames = nullptr;
     uint32_t                gif_count = 0;
     uint32_t                gif_cap = 0;
@@ -171,19 +180,35 @@ void free_gif_frames(WorkerCtx &w) {
     w.gif_cap = 0;
 }
 
-bool upload_bgra_bitmap(WorkerCtx &w, const uint8_t *bgra, uint32_t bw, uint32_t bh) {
+bool upload_bgra_bitmap(WorkerCtx &w, const uint8_t *bgra, uint32_t bw, uint32_t bh,
+                        uint32_t stride_bytes = 0, bool opaque = false) {
     if (!w.rt || !bgra || bw == 0 || bh == 0) return false;
+    UINT32 pitch = (stride_bytes > 0) ? stride_bytes : (bw * 4u);
     if (w.bmp) {
         D2D1_SIZE_U sz = w.bmp->GetPixelSize();
-        if (sz.width == bw && sz.height == bh) {
+        if (sz.width == bw && sz.height == bh && w.bmp_opaque == opaque) {
             D2D1_RECT_U r = D2D1::RectU(0, 0, bw, bh);
-            return SUCCEEDED(w.bmp->CopyFromMemory(&r, bgra, bw * 4u));
+            return SUCCEEDED(w.bmp->CopyFromMemory(&r, bgra, pitch));
         }
         safe_release(w.bmp);
     }
+    D2D1_ALPHA_MODE alpha_mode = opaque ? D2D1_ALPHA_MODE_IGNORE : D2D1_ALPHA_MODE_PREMULTIPLIED;
     D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-    return SUCCEEDED(w.rt->CreateBitmap(D2D1::SizeU(bw, bh), bgra, bw * 4u, &props, &w.bmp));
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, alpha_mode));
+    if (SUCCEEDED(w.rt->CreateBitmap(D2D1::SizeU(bw, bh), bgra, pitch, &props, &w.bmp))) {
+        w.bmp_opaque = opaque;
+        return true;
+    }
+    return false;
+}
+
+bool ensure_adj_buffer(WorkerCtx &w, size_t bytes) {
+    if (w.adj_bgra && w.adj_cap >= bytes) return true;
+    uint8_t *next = (uint8_t *)realloc(w.adj_bgra, bytes);
+    if (!next) return false;
+    w.adj_bgra = next;
+    w.adj_cap = bytes;
+    return true;
 }
 
 bool decode_image_or_gif(WorkerCtx &w, const wchar_t *path) {
@@ -255,9 +280,7 @@ bool decode_image_or_gif(WorkerCtx &w, const wchar_t *path) {
                     w.gif_count++;
                 } else {
                     free(w.src_bgra);
-                    free(w.adj_bgra);
                     w.src_bgra = buf;
-                    w.adj_bgra = (uint8_t *)malloc(bytes);
                     w.src_w = tw;
                     w.src_h = th;
                 }
@@ -274,14 +297,13 @@ bool decode_image_or_gif(WorkerCtx &w, const wchar_t *path) {
     if (is_gif && w.gif_count > 0) {
         w.src_w = w.gif_frames[0].w;
         w.src_h = w.gif_frames[0].h;
-        size_t bytes = (size_t)w.src_w * (size_t)w.src_h * 4u;
-        free(w.adj_bgra);
-        w.adj_bgra = (uint8_t *)malloc(bytes);
         w.is_image = true;
+        w.dirty_frame = true;
         return true;
     }
     if (w.src_bgra) {
         w.is_image = true;
+        w.dirty_frame = true;
         return true;
     }
     return false;
@@ -331,14 +353,14 @@ bool open_video_mf(WorkerCtx &w, const wchar_t *path) {
     w.src_h = w.vid_h;
     size_t bytes = (size_t)w.vid_w * (size_t)w.vid_h * 4u;
     free(w.vid_bgra);
-    free(w.adj_bgra);
     w.vid_bgra = (uint8_t *)malloc(bytes);
-    w.adj_bgra = (uint8_t *)malloc(bytes);
     w.is_video = (w.vid_bgra != nullptr);
+    w.dirty_frame = true;
     return w.is_video;
 }
 
-bool read_video_frame_mf(WorkerCtx &w) {
+bool read_video_frame_mf(WorkerCtx &w, bool *out_uploaded_direct) {
+    if (out_uploaded_direct) *out_uploaded_direct = false;
     if (!w.mf_reader || !w.vid_bgra) return false;
     for (int tries = 0; tries < 4; ++tries) {
         DWORD stream_idx = 0, flags = 0;
@@ -368,14 +390,27 @@ bool read_video_frame_mf(WorkerCtx &w) {
                 UINT32 abs_stride = (UINT32)(bottom_up ? -stride : stride);
                 UINT32 row_bytes = w.vid_w * 4u;
                 if (abs_stride < row_bytes) abs_stride = row_bytes;
+                bool identity = fb::is_adjust_identity(w.state.adj);
+                if (!bottom_up && identity && (size_t)w.vid_h * abs_stride <= cur_len) {
+                    // Direct zero-copy GPU upload with D2D1_ALPHA_MODE_IGNORE (skips CPU memcpy & alpha loop).
+                    bool ok = upload_bgra_bitmap(w, data, w.vid_w, w.vid_h, abs_stride, true);
+                    mbuf->Unlock();
+                    safe_release(mbuf);
+                    safe_release(sample);
+                    if (out_uploaded_direct) *out_uploaded_direct = ok;
+                    w.applied_adj = w.state.adj;
+                    w.has_applied_adj = true;
+                    return ok;
+                }
                 for (UINT32 y = 0; y < w.vid_h; ++y) {
                     UINT32 sy = bottom_up ? (w.vid_h - 1u - y) : y;
                     if ((size_t)(sy + 1u) * abs_stride <= cur_len) {
                         uint8_t *dst_row = w.vid_bgra + (size_t)y * row_bytes;
                         const uint8_t *src_row = data + (size_t)sy * abs_stride;
                         memcpy(dst_row, src_row, row_bytes);
-                        // Force opaque alpha for Direct2D premultiplied bitmap.
-                        for (UINT32 x = 3; x < row_bytes; x += 4) dst_row[x] = 255u;
+                        if (!identity) {
+                            for (UINT32 x = 3; x < row_bytes; x += 4) dst_row[x] = 255u;
+                        }
                     }
                 }
                 mbuf->Unlock();
@@ -464,18 +499,19 @@ bool try_load_scene_preview(WorkerCtx &w, const wchar_t *dir) {
     return false;
 }
 
-void reload_media_adjust_if_needed(WorkerCtx &w, const uint8_t *raw_src) {
-    if (!raw_src || !w.adj_bgra || w.src_w == 0 || w.src_h == 0) return;
+void reload_media_adjust_if_needed(WorkerCtx &w, const uint8_t *raw_src, bool opaque = false) {
+    if (!raw_src || w.src_w == 0 || w.src_h == 0) return;
     size_t bytes = (size_t)w.src_w * (size_t)w.src_h * 4u;
     if (fb::is_adjust_identity(w.state.adj)) {
-        upload_bgra_bitmap(w, raw_src, w.src_w, w.src_h);
-    } else {
+        upload_bgra_bitmap(w, raw_src, w.src_w, w.src_h, 0, opaque);
+    } else if (ensure_adj_buffer(w, bytes)) {
         memcpy(w.adj_bgra, raw_src, bytes);
         fb::apply_color_adjust_bgra(w.adj_bgra, w.src_w, w.src_h, w.state.adj);
-        upload_bgra_bitmap(w, w.adj_bgra, w.src_w, w.src_h);
+        upload_bgra_bitmap(w, w.adj_bgra, w.src_w, w.src_h, 0, opaque);
     }
     w.applied_adj = w.state.adj;
     w.has_applied_adj = true;
+    w.dirty_frame = true;
 }
 
 void render_frame(WorkerCtx &w, double dt_s) {
@@ -487,8 +523,13 @@ void render_frame(WorkerCtx &w, double dt_s) {
         double frame_ms = 1000.0 / w.vid_fps;
         if (w.vid_accum_ms >= frame_ms || !w.bmp) {
             if (w.vid_accum_ms >= frame_ms) w.vid_accum_ms = fmod(w.vid_accum_ms, frame_ms);
-            if (read_video_frame_mf(w)) {
-                reload_media_adjust_if_needed(w, w.vid_bgra);
+            bool uploaded_direct = false;
+            if (read_video_frame_mf(w, &uploaded_direct)) {
+                if (uploaded_direct) {
+                    w.dirty_frame = true;
+                } else {
+                    reload_media_adjust_if_needed(w, w.vid_bgra, true);
+                }
             }
         }
     } else if (w.is_image && w.gif_count > 1) {
@@ -502,17 +543,22 @@ void render_frame(WorkerCtx &w, double dt_s) {
             GifFrame &gf = w.gif_frames[w.gif_idx];
             w.src_w = gf.w;
             w.src_h = gf.h;
-            reload_media_adjust_if_needed(w, gf.bgra);
+            reload_media_adjust_if_needed(w, gf.bgra, false);
         } else if (!w.has_applied_adj ||
                    memcmp(&w.applied_adj, &w.state.adj, sizeof(w.applied_adj)) != 0) {
-            reload_media_adjust_if_needed(w, w.gif_frames[w.gif_idx].bgra);
+            reload_media_adjust_if_needed(w, w.gif_frames[w.gif_idx].bgra, false);
         }
     } else if (w.is_image && w.src_bgra) {
         if (!w.bmp || !w.has_applied_adj ||
             memcmp(&w.applied_adj, &w.state.adj, sizeof(w.applied_adj)) != 0) {
-            reload_media_adjust_if_needed(w, w.src_bgra);
+            reload_media_adjust_if_needed(w, w.src_bgra, false);
         }
     }
+
+    if (!w.is_scene_or_ambient && !w.dirty_frame) {
+        return;
+    }
+    w.dirty_frame = false;
 
     D2D1_SIZE_F sz = w.rt->GetSize();
     w.rt->BeginDraw();
@@ -577,6 +623,7 @@ void render_frame(WorkerCtx &w, double dt_s) {
             D2D1_PRESENT_OPTIONS_IMMEDIATELY);
         if (SUCCEEDED(w.d2d_factory->CreateHwndRenderTarget(rtp, hp, &w.rt))) {
             w.rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &w.brush);
+            w.dirty_frame = true;
         }
     }
 }
@@ -588,6 +635,7 @@ void poll_state_file(WorkerCtx &w) {
     if (CompareFileTime(&fad.ftLastWriteTime, &w.last_state_mtime) != 0) {
         w.last_state_mtime = fad.ftLastWriteTime;
         fb::read_active_state(w.state_file, &w.state);
+        w.dirty_frame = true;
     }
 }
 
@@ -602,7 +650,10 @@ LRESULT CALLBACK worker_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_SIZE:
             if (w && w->rt) {
                 UINT nw = LOWORD(lp), nh = HIWORD(lp);
-                if (nw > 0 && nh > 0) w->rt->Resize(D2D1::SizeU(nw, nh));
+                if (nw > 0 && nh > 0) {
+                    w->rt->Resize(D2D1::SizeU(nw, nh));
+                    w->dirty_frame = true;
+                }
             }
             return 0;
         default:
@@ -650,10 +701,171 @@ void parse_worker_args(WorkerCtx &w, int argc, wchar_t **argv) {
             w.state.adj.muted = 1;
         } else if (wcscmp(a, L"--speed") == 0 && i + 1 < argc) {
             w.state.adj.speed = (float)_wtof(argv[++i]);
+        } else if (wcscmp(a, L"--bench-gpu") == 0) {
+            w.bench_gpu = true;
+            if (i + 1 < argc && argv[i + 1][0] >= L'0' && argv[i + 1][0] <= L'9') {
+                int n = _wtoi(argv[++i]);
+                if (n >= 10 && n <= 10000) w.bench_gpu_frames = n;
+            }
+        } else if (wcscmp(a, L"--bench-gpu-out") == 0 && i + 1 < argc) {
+            fb::wcopy(w.bench_gpu_out, MAX_PATH * 2, argv[++i]);
         } else if (a[0] != L'-') {
             fb::wcopy(w.target_path, MAX_PATH * 2, a);
         }
     }
+}
+
+void sort_doubles(double *arr, int n) {
+    for (int i = 1; i < n; ++i) {
+        double v = arr[i];
+        int j = i - 1;
+        while (j >= 0 && arr[j] > v) {
+            arr[j + 1] = arr[j];
+            --j;
+        }
+        arr[j + 1] = v;
+    }
+}
+
+double percentile_sorted(const double *arr, int n, double p) {
+    if (n <= 0) return 0.0;
+    int idx = (int)((p / 100.0) * (double)n + 0.999999) - 1;
+    if (idx < 0) idx = 0;
+    if (idx >= n) idx = n - 1;
+    return arr[idx];
+}
+
+int run_gpu_benchmark(const WorkerCtx &w) {
+    FbD3D12Config cfg = {};
+    cfg.hwnd = nullptr;
+    cfg.width = 1920u;
+    cfg.height = 1080u;
+    cfg.presentation = FB_PRESENT_FLIP_DISCARD;
+    cfg.use_dcomp = false;
+    cfg.prefer_high_perf = false;
+    cfg.prefer_warp = false;
+    cfg.enable_debug = false;
+    cfg.ring_slot_bytes = 0u;
+
+    FbD3D12Renderer *r = fb_d3d12_create(&cfg);
+    if (!r) {
+        cfg.prefer_warp = true;
+        r = fb_d3d12_create(&cfg);
+    }
+    if (!r) {
+        return 2;
+    }
+
+    (void)fb_d3d12_configure_shadow_atlas(r, 4u);
+    (void)fb_d3d12_configure_ssao(r, true);
+
+    const int warmup = 10;
+    for (int i = 0; i < warmup; ++i) {
+        uint64_t gpu_va = 0uLL;
+        (void)fb_d3d12_ring_alloc(r, 65536u, 256u, &gpu_va);
+        (void)fb_d3d12_begin_clear_present(r, 0.04f, 0.06f, 0.12f, 1.0f);
+    }
+    fb_d3d12_wait_idle(r);
+
+    int frames = w.bench_gpu_frames;
+    double *samples = (double *)malloc((size_t)frames * sizeof(double));
+    if (!samples) {
+        fb_d3d12_destroy(r);
+        return 3;
+    }
+
+    LARGE_INTEGER freq = {}, t0 = {}, t1 = {};
+    QueryPerformanceFrequency(&freq);
+    double sum_ms = 0.0;
+    int completed = 0;
+    for (int i = 0; i < frames; ++i) {
+        QueryPerformanceCounter(&t0);
+        uint64_t gpu_va = 0uLL;
+        uint8_t *ptr = fb_d3d12_ring_alloc(r, 65536u, 256u, &gpu_va);
+        if (ptr) {
+            ptr[0] = (uint8_t)(i & 0xFF);
+        }
+        bool ok = fb_d3d12_begin_clear_present(r, 0.04f, 0.06f, 0.12f, 1.0f);
+        QueryPerformanceCounter(&t1);
+        if (!ok) break;
+        double ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)freq.QuadPart;
+        samples[completed++] = ms;
+        sum_ms += ms;
+    }
+    fb_d3d12_wait_idle(r);
+
+    FbD3D12Stats active_stats = {};
+    fb_d3d12_get_stats(r, &active_stats);
+    uint64_t active_vram = fb_d3d12_query_vram_bytes(r);
+
+    fb_d3d12_pause_and_trim(r);
+    uint64_t paused_vram = fb_d3d12_query_vram_bytes(r);
+
+    sort_doubles(samples, completed);
+    double mean_ms = (completed > 0) ? (sum_ms / (double)completed) : 0.0;
+    double p50_ms = percentile_sorted(samples, completed, 50.0);
+    double p95_ms = percentile_sorted(samples, completed, 95.0);
+    double p99_ms = percentile_sorted(samples, completed, 99.0);
+    double fps = (mean_ms > 0.0) ? (1000.0 / mean_ms) : 0.0;
+
+    char json_buf[1024];
+    int n = snprintf(
+        json_buf, sizeof(json_buf),
+        "{\n"
+        "  \"width\": %u,\n"
+        "  \"height\": %u,\n"
+        "  \"frames\": %d,\n"
+        "  \"warmup\": %d,\n"
+        "  \"is_warp\": %s,\n"
+        "  \"adapter_vendor_id\": \"0x%04x\",\n"
+        "  \"adapter_device_id\": \"0x%04x\",\n"
+        "  \"frame_mean_ms\": %.4f,\n"
+        "  \"frame_p50_ms\": %.4f,\n"
+        "  \"frame_p95_ms\": %.4f,\n"
+        "  \"frame_p99_ms\": %.4f,\n"
+        "  \"fps\": %.2f,\n"
+        "  \"active_vram_bytes\": %llu,\n"
+        "  \"paused_vram_bytes\": %llu,\n"
+        "  \"active_vram_mb\": %.3f,\n"
+        "  \"paused_vram_mb\": %.3f,\n"
+        "  \"upload_ring_bytes\": %llu,\n"
+        "  \"shadow_atlas_dim\": %u,\n"
+        "  \"ssao_width\": %u,\n"
+        "  \"ssao_height\": %u,\n"
+        "  \"has_dxc\": %s,\n"
+        "  \"has_d3dcompiler\": %s,\n"
+        "  \"has_pso_library\": %s,\n"
+        "  \"device_lost\": %s\n"
+        "}\n",
+        cfg.width, cfg.height, completed, warmup,
+        active_stats.is_warp ? "true" : "false",
+        active_stats.adapter_vendor_id, active_stats.adapter_device_id,
+        mean_ms, p50_ms, p95_ms, p99_ms, fps,
+        (unsigned long long)active_vram, (unsigned long long)paused_vram,
+        (double)active_vram / (1024.0 * 1024.0), (double)paused_vram / (1024.0 * 1024.0),
+        (unsigned long long)active_stats.upload_ring_bytes,
+        active_stats.shadow_atlas_dim, active_stats.ssao_width, active_stats.ssao_height,
+        active_stats.has_dxc ? "true" : "false",
+        active_stats.has_d3dcompiler ? "true" : "false",
+        active_stats.has_pso_library ? "true" : "false",
+        active_stats.device_lost ? "true" : "false");
+
+    if (n > 0) {
+        if (w.bench_gpu_out[0]) {
+            FILE *fp = nullptr;
+            if (_wfopen_s(&fp, w.bench_gpu_out, L"wb") == 0 && fp) {
+                fwrite(json_buf, 1, (size_t)n, fp);
+                fclose(fp);
+            }
+        } else {
+            fwrite(json_buf, 1, (size_t)n, stdout);
+            fflush(stdout);
+        }
+    }
+
+    free(samples);
+    fb_d3d12_destroy(r);
+    return 0;
 }
 
 void cleanup_worker(WorkerCtx &w) {
@@ -687,6 +899,11 @@ extern "C" int fb_worker_run_live(HINSTANCE hinst, int argc, wchar_t **argv) {
     WorkerCtx w;
     w.hinst = hinst;
     parse_worker_args(w, argc, argv);
+    if (w.bench_gpu) {
+        int rc = run_gpu_benchmark(w);
+        CoUninitialize();
+        return rc;
+    }
     if (w.state_file[0]) fb::read_active_state(w.state_file, &w.state);
     init_particles(w);
 

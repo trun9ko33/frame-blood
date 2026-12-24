@@ -86,6 +86,72 @@ pub fn cos_f32(x: f32) -> f32 {
     sin_f32(x + HALF_PI)
 }
 
+/// Simultaneous range-reduced `(sin(x), cos(x))` with a single range reduction.
+@inline
+pub fn sin_cos_f32(x: f32) -> (f32, f32) {
+    let k = floor_f32(x * INV_TAU + 0.5)
+    let r = x - k * TAU
+    let flip = r > HALF_PI || r < -HALF_PI
+    let y = if r > HALF_PI {
+        PI - r
+    } else if r < -HALF_PI {
+        -PI - r
+    } else {
+        r
+    }
+    let y2 = y * y
+    let sp = ((((2.601903e-6 * y2 - 1.9807418e-4) * y2 + 8.3330255e-3) * y2 - 1.6666657e-1) * y2) + 1.0
+    let cp = ((((-2.6051615e-7 * y2 + 2.4760495e-5) * y2 - 1.3888397e-3) * y2 + 4.16666418e-2) * y2 - 0.5) * y2 + 1.0
+    let s = y * sp
+    let c = if flip { -cp } else { cp }
+    (s, c)
+}
+
+/// Scalar reciprocal square root `1.0 / sqrt(x)`.
+@inline
+pub fn inv_sqrt_f32(x: f32) -> f32 {
+    1.0 / std.f32.sqrt(x)
+}
+
+/// 8-wide SIMD floor via `std.f32.floor` (folds to `vroundps ymm, 9` on x86-64-v3).
+@inline
+pub fn floor_f32x8(v: simd<f32, 8>) -> simd<f32, 8> {
+    let a: [f32; 8] = std.simd.f32x8.to_array(v)
+    std.simd.f32x8.from_array([
+        std.f32.floor(a[0]), std.f32.floor(a[1]), std.f32.floor(a[2]), std.f32.floor(a[3]),
+        std.f32.floor(a[4]), std.f32.floor(a[5]), std.f32.floor(a[6]), std.f32.floor(a[7]),
+    ])
+}
+
+/// 8-wide AVX2 minimax `sin(x)` (~1e-7 accuracy on `[-PI, PI]`).
+@inline
+pub fn sin_f32x8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let v_inv_tau = std.simd.f32x8.splat(INV_TAU)
+    let v_half = std.simd.f32x8.splat(0.5)
+    let v_neg_tau = std.simd.f32x8.splat(-TAU)
+    let v_pi = std.simd.f32x8.splat(PI)
+    let v_neg_pi = std.simd.f32x8.splat(-PI)
+    let v_hpi = std.simd.f32x8.splat(HALF_PI)
+    let v_neg_hpi = std.simd.f32x8.splat(-HALF_PI)
+
+    let k = floor_f32x8(std.simd.f32x8.fma(x, v_inv_tau, v_half))
+    let r = std.simd.f32x8.fma(k, v_neg_tau, x)
+    let y0 = std.simd.f32x8.select(r > v_hpi, v_pi - r, r)
+    let y = std.simd.f32x8.select(r < v_neg_hpi, v_neg_pi - r, y0)
+    let y2 = y * y
+    let p0 = std.simd.f32x8.fma(y2, std.simd.f32x8.splat(2.601903e-6), std.simd.f32x8.splat(-1.9807418e-4))
+    let p1 = std.simd.f32x8.fma(y2, p0, std.simd.f32x8.splat(8.3330255e-3))
+    let p2 = std.simd.f32x8.fma(y2, p1, std.simd.f32x8.splat(-1.6666657e-1))
+    let p3 = std.simd.f32x8.fma(y2, p2, std.simd.f32x8.splat(1.0))
+    y * p3
+}
+
+/// 8-wide SIMD reciprocal square root `1.0 / sqrt(x)`.
+@inline
+pub fn inv_sqrt_f32x8(x: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.splat(1.0) / std.simd.f32x8.sqrt(x)
+}
+
 /// `tan(x)` = `sin(x) / cos(x)` (guarded against exact zero denominator).
 @inline
 pub fn tan_f32(x: f32) -> f32 {
@@ -628,13 +694,19 @@ pub fn Mat4.inverse(m: Mat4) -> Option<Mat4> {
 }
 
 /// Composes `T(pos) * Rz(rot.z) * Ry(rot.y) * Rx(rot.x) * S(scale)` (Wallpaper Engine puppet/scene TRS order).
+@inline
 pub fn mat4_from_trs(pos: Vec3, rot_rad: Vec3, scale: Vec3) -> Mat4 {
-    let t = Mat4.translation(pos.x, pos.y, pos.z)
-    let rz = Mat4.rotation_z(rot_rad.z)
-    let ry = Mat4.rotation_y(rot_rad.y)
-    let rx = Mat4.rotation_x(rot_rad.x)
-    let s = Mat4.scale(scale.x, scale.y, scale.z)
-    mul_mat4_mat4(t, mul_mat4_mat4(rz, mul_mat4_mat4(ry, mul_mat4_mat4(rx, s))))
+    let (sx, cx) = sin_cos_f32(rot_rad.x)
+    let (sy, cy) = sin_cos_f32(rot_rad.y)
+    let (sz, cz) = sin_cos_f32(rot_rad.z)
+    let cz_sy = cz * sy
+    let sz_sy = sz * sy
+    Mat4 {
+        c0: Vec4 { x: cz * cy * scale.x, y: sz * cy * scale.x, z: -sy * scale.x, w: 0.0 },
+        c1: Vec4 { x: (cz_sy * sx - sz * cx) * scale.y, y: (sz_sy * sx + cz * cx) * scale.y, z: cy * sx * scale.y, w: 0.0 },
+        c2: Vec4 { x: (cz_sy * cx + sz * sx) * scale.z, y: (sz_sy * cx - cz * sx) * scale.z, z: cy * cx * scale.z, w: 0.0 },
+        c3: Vec4 { x: pos.x, y: pos.y, z: pos.z, w: 1.0 },
+    }
 }
 
 /// Reads a column-major `Mat4` from 16 `f32` values.

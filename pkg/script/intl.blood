@@ -62,6 +62,25 @@ pub fn date_parts_from_ms(epoch_ms: f64, tz_offset_min: i32) -> DateParts {
     }
 }
 
+/// Exact cached civil calendar decomposition keyed on `(total_sec, tz_offset_min)`.
+@inline
+pub fn date_parts_cached(mut state: VmState, epoch_ms: f64, tz_offset_min: i32) -> DateParts {
+    let total_ms = std.f64.floor(epoch_ms).to_i64() + tz_offset_min.to_i64() * 60_000i64
+    let total_sec = floor_div_i64(total_ms, 1000i64)
+    let ms = rem_euclid_i64(total_ms, 1000i64).to_u16()
+    if state.cached_date_valid && state.cached_date_sec == total_sec && state.cached_date_tz == tz_offset_min {
+        let p = state.cached_date_parts
+        p.ms = ms
+        return p
+    }
+    let p = date_parts_from_ms(epoch_ms, tz_offset_min)
+    state.cached_date_valid = true
+    state.cached_date_sec = total_sec
+    state.cached_date_tz = tz_offset_min
+    state.cached_date_parts = p
+    p
+}
+
 priv fn ascii_lower_byte(b: u8) -> u8 {
     if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
 }
@@ -264,6 +283,21 @@ pub fn format_datetime_into(epoch_ms: f64, options: FmtOptions, mut out: core.Sc
         return
     }
     let p = date_parts_from_ms(epoch_ms, options.tz_offset_min)
+    format_datetime_parts_into(p, options, mut out)
+}
+
+/// Formats `epoch_ms` using cached per-second calendar decomposition directly into `state.out_buf`.
+pub fn format_datetime_cached_into(mut state: VmState, epoch_ms: f64, options: FmtOptions) {
+    state.out_buf.clear()
+    if epoch_ms != epoch_ms {
+        push_str_bytes(mut state.out_buf, "Invalid Date")
+        return
+    }
+    let p = date_parts_cached(mut state, epoch_ms, options.tz_offset_min)
+    format_datetime_parts_into(p, options, mut state.out_buf)
+}
+
+priv fn format_datetime_parts_into(p: DateParts, options: FmtOptions, mut out: core.ScratchBuf) {
     let loc = options.locale
     let has_date = options.weekday != FMT_NONE || options.year != FMT_NONE || options.month != FMT_NONE || options.day != FMT_NONE
     let has_time = options.hour != FMT_NONE || options.minute != FMT_NONE || options.second != FMT_NONE
