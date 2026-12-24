@@ -4,7 +4,7 @@ Package {
     name: "shader"
     src: "."
     caps: []
-    test_caps: [.Fs]
+    test_caps: [.Fs, .Env]
     deps: [Dep { name: "core" }]
     batches: [
         Batch { name: "shader", include: ["pkg/shader/*.blood"], exclude: ["pkg/shader/*_tests.blood"] }

@@ -478,7 +478,8 @@ pub fn parse_library_json(bytes: [u8]) -> LibraryModel fails { std.json.Bad } {
         let thumb_h: u32 = 0u32
         let updated_unix: u64 = 0u64
 
-        while (elem.next_field()?) is .Some(f) {
+        let elem_cur = elem
+        while (elem_cur.next_field()?) is .Some(f) {
             if f.key_eq("id") {
                 id = f.value.as_str()?
             } else if f.key_eq("title") {

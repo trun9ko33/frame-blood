@@ -267,7 +267,7 @@ test "Non-ASCII Unicode/CJK shader labels escape cleanly for DXC (#81)" {
 }
 
 test "Binary disk cache serialize/deserialize roundtrip, atomic FS write, and zero-alloc warm lookup" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let vs_src = std.sys.Fs.read_text("$FIXTURE_DIR/genericimage4.vert")?
         let vb: [u8] = vs_src
         let res = transpile(vb, TranspileOptions {
@@ -307,8 +307,8 @@ test "Binary disk cache serialize/deserialize roundtrip, atomic FS write, and ze
         }
         assert(failed)
 
-        // Atomic write/read via std.r#test.TempDir.new_in (needs only .Fs)
-        let tmp = std.r#test.TempDir.new_in("/tmp", "fb-shader-cache-")?
+        // Atomic write/read via std.r#test.TempDir.with_prefix (cross-platform TEMP/TMPDIR)
+        let tmp = std.r#test.TempDir.with_prefix("fb-shader-cache-")?
         defer { let _ = try tmp.close() }
         let fname = cache_filename(res.cache_key, .Vertex)
         assert(fname.starts_with("fb-hlsl-v1_vs_"))
