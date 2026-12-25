@@ -1,0 +1,18 @@
+{
+  "legacy": {
+    "cpu_ms_per_sec": 1130.86,
+    "ws_mb_p50": 167.16,
+    "priv_mb_p50": 243.71,
+    "peak_ws_mb": 206.5,
+    "gpu_pct_p50": 5.585,
+    "vram_mb_p50": 29.5
+  },
+  "optimized": {
+    "cpu_ms_per_sec": 25.39,
+    "ws_mb_p50": 11.43,
+    "priv_mb_p50": 177.38,
+    "peak_ws_mb": 57.42,
+    "gpu_pct_p50": 12.385,
+    "vram_mb_p50": 155.01
+  }
+}

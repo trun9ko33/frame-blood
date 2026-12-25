@@ -1,0 +1,123 @@
+{
+  "video": "clip_1080p30.mp4",
+  "fps": 30,
+  "samples": [
+    {
+      "label": "fb-r0",
+      "exe": "frame-blood-worker.exe",
+      "alive": true,
+      "cpu_ms_per_sec": 28.12,
+      "cpu_pct_1core": 2.81,
+      "ws_mb_p50": 11.17,
+      "priv_mb_p50": 175.97,
+      "peak_ws_mb": 56.79,
+      "gpu_pct_p50": 12.357,
+      "gpu_pct_max": 12.436,
+      "vram_mb_p50": 153.5,
+      "vram_mb_max": 155.01,
+      "gpu_samples": 3
+    },
+    {
+      "label": "fr-r0",
+      "exe": "frame-tools.exe",
+      "alive": true,
+      "cpu_ms_per_sec": 109.38,
+      "cpu_pct_1core": 10.94,
+      "ws_mb_p50": 18.63,
+      "priv_mb_p50": 274.07,
+      "peak_ws_mb": 211.62,
+      "gpu_pct_p50": 25.659,
+      "gpu_pct_max": 26.052,
+      "vram_mb_p50": 42.94,
+      "vram_mb_max": 42.94,
+      "gpu_samples": 2
+    },
+    {
+      "label": "fr-r1",
+      "exe": "frame-tools.exe",
+      "alive": true,
+      "cpu_ms_per_sec": 89.06,
+      "cpu_pct_1core": 8.91,
+      "ws_mb_p50": 18.7,
+      "priv_mb_p50": 273.45,
+      "peak_ws_mb": 210.54,
+      "gpu_pct_p50": 25.012,
+      "gpu_pct_max": 25.262,
+      "vram_mb_p50": 42.94,
+      "vram_mb_max": 42.94,
+      "gpu_samples": 2
+    },
+    {
+      "label": "fb-r1",
+      "exe": "frame-blood-worker.exe",
+      "alive": true,
+      "cpu_ms_per_sec": 25.0,
+      "cpu_pct_1core": 2.5,
+      "ws_mb_p50": 10.9,
+      "priv_mb_p50": 175.79,
+      "peak_ws_mb": 57.46,
+      "gpu_pct_p50": 12.258,
+      "gpu_pct_max": 12.287,
+      "vram_mb_p50": 153.5,
+      "vram_mb_max": 155.01,
+      "gpu_samples": 3
+    },
+    {
+      "label": "fb-r2",
+      "exe": "frame-blood-worker.exe",
+      "alive": true,
+      "cpu_ms_per_sec": 26.56,
+      "cpu_pct_1core": 2.66,
+      "ws_mb_p50": 11.0,
+      "priv_mb_p50": 175.02,
+      "peak_ws_mb": 57.29,
+      "gpu_pct_p50": 11.871,
+      "gpu_pct_max": 12.245,
+      "vram_mb_p50": 152.75,
+      "vram_mb_max": 155.01,
+      "gpu_samples": 3
+    },
+    {
+      "label": "fr-r2",
+      "exe": "frame-tools.exe",
+      "alive": true,
+      "cpu_ms_per_sec": 98.44,
+      "cpu_pct_1core": 9.84,
+      "ws_mb_p50": 18.57,
+      "priv_mb_p50": 274.37,
+      "peak_ws_mb": 211.67,
+      "gpu_pct_p50": 25.52,
+      "gpu_pct_max": 25.818,
+      "vram_mb_p50": 42.95,
+      "vram_mb_max": 42.95,
+      "gpu_samples": 2
+    }
+  ],
+  "summary": {
+    "cpu_ms_per_sec": {
+      "frame_blood": 26.56,
+      "frame_rust": 98.44,
+      "ratio_x": 3.71
+    },
+    "ws_mb_p50": {
+      "frame_blood": 11.0,
+      "frame_rust": 18.63,
+      "ratio_x": 1.69
+    },
+    "priv_mb_p50": {
+      "frame_blood": 175.79,
+      "frame_rust": 274.07,
+      "ratio_x": 1.56
+    },
+    "gpu_pct_p50": {
+      "frame_blood": 12.258,
+      "frame_rust": 25.52,
+      "ratio_x": 2.08
+    },
+    "vram_mb_p50": {
+      "frame_blood": 153.5,
+      "frame_rust": 42.94,
+      "ratio_x": 0.28
+    }
+  }
+}

@@ -22,6 +22,8 @@ __pycache__/
 *.pyc
 bench/results/*.raw
 bench/fixtures/data/*.png
+bench/fixtures/data/video/
+.codegraph/
 bench/blood-harness/blood-harness-*
 bench/blood-harness/pgo-profile/
 bench/blood-harness/pkg/

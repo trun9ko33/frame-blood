@@ -5,8 +5,10 @@
 // via hardware-accelerated Direct2D (-std=c++20 -fno-exceptions -fno-rtti, zero external DLLs).
 
 #include "fb_ui_shared.hpp"
+#include "fb_video_d3d11.hpp"
 #include "desktop_win.h"
 #include "d3d12_renderer.h"
+
 
 #include <d2d1.h>
 #include <wincodec.h>
@@ -16,6 +18,7 @@
 #include <mferror.h>
 #include <shellapi.h>
 #include <math.h>
+#include <timeapi.h>
 #include <stdio.h>
 
 namespace {
@@ -43,9 +46,11 @@ struct WorkerCtx {
     wchar_t                 ready_event_name[256] = {};
     wchar_t                 temp_render_png[MAX_PATH * 2] = {};
     wchar_t                 bench_gpu_out[MAX_PATH * 2] = {};
+    wchar_t                 video_diag_out[MAX_PATH * 2] = {};
     RECT                    mon_rect = { 0, 0, 1920, 1080 };
     bool                    explicit_rect = false;
     bool                    no_pause = false;
+    bool                    legacy_video = false;
     bool                    span_mode = false;
     bool                    bench_gpu = false;
     int                     bench_gpu_frames = 120;
@@ -53,6 +58,7 @@ struct WorkerCtx {
     bool                    stop_requested = false;
     bool                    embedded_ok = false;
     bool                    dirty_frame = true;
+    bool                    d2d_ready = false;
 
     fb::ActiveState         state;
     fb::WallpaperAdjust     applied_adj;
@@ -93,6 +99,9 @@ struct WorkerCtx {
     // Ambient live particles for Scene / Live2D / empty fallback
     AmbientParticle         particles[48] = {};
     double                  time_s = 0.0;
+
+    // Zero-copy D3D11VA hardware video path (preferred over MF RGB32 + D2D)
+    fb::D3d11Video          d3d_video;
 };
 
 bool is_shell_class(const wchar_t *cls) {
@@ -211,8 +220,26 @@ bool ensure_adj_buffer(WorkerCtx &w, size_t bytes) {
     return true;
 }
 
+bool ensure_d2d(WorkerCtx &w) {
+    if (w.d2d_ready) return true;
+    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &w.d2d_factory))) return false;
+    CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                     IID_PPV_ARGS(&w.wic));
+    RECT rc = {};
+    GetClientRect(w.hwnd, &rc);
+    UINT cw = rc.right > rc.left ? (UINT)(rc.right - rc.left) : 1920u;
+    UINT ch = rc.bottom > rc.top ? (UINT)(rc.bottom - rc.top) : 1080u;
+    D2D1_RENDER_TARGET_PROPERTIES rtp = D2D1::RenderTargetProperties();
+    D2D1_HWND_RENDER_TARGET_PROPERTIES hp = D2D1::HwndRenderTargetProperties(
+        w.hwnd, D2D1::SizeU(cw, ch), D2D1_PRESENT_OPTIONS_IMMEDIATELY);
+    if (FAILED(w.d2d_factory->CreateHwndRenderTarget(rtp, hp, &w.rt))) return false;
+    w.rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &w.brush);
+    w.d2d_ready = true;
+    return true;
+}
+
 bool decode_image_or_gif(WorkerCtx &w, const wchar_t *path) {
-    if (!w.wic || !fb::file_exists(path)) return false;
+    if (!ensure_d2d(w) || !w.wic || !fb::file_exists(path)) return false;
     IWICBitmapDecoder *dec = nullptr;
     if (FAILED(w.wic->CreateDecoderFromFilename(path, nullptr, GENERIC_READ,
                                                 WICDecodeMetadataCacheOnLoad, &dec))) {
@@ -515,6 +542,11 @@ void reload_media_adjust_if_needed(WorkerCtx &w, const uint8_t *raw_src, bool op
 }
 
 void render_frame(WorkerCtx &w, double dt_s) {
+    if (w.d3d_video.active()) {
+        (void)dt_s;
+        w.d3d_video.render_frame(w.state.adj);
+        return;
+    }
     if (!w.rt || !w.brush) return;
     w.time_s += dt_s * (double)fb::clampf(w.state.adj.speed, 0.1f, 4.0f);
 
@@ -648,10 +680,11 @@ LRESULT CALLBACK worker_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (w) w->stop_requested = true;
             return 0;
         case WM_SIZE:
-            if (w && w->rt) {
+            if (w) {
                 UINT nw = LOWORD(lp), nh = HIWORD(lp);
                 if (nw > 0 && nh > 0) {
-                    w->rt->Resize(D2D1::SizeU(nw, nh));
+                    if (w->rt) w->rt->Resize(D2D1::SizeU(nw, nh));
+                    if (w->d3d_video.active()) w->d3d_video.resize(nw, nh);
                     w->dirty_frame = true;
                 }
             }
@@ -670,6 +703,8 @@ void parse_worker_args(WorkerCtx &w, int argc, wchar_t **argv) {
             if (w.state.fps > 240) w.state.fps = 120;
         } else if (wcscmp(a, L"--no-pause") == 0) {
             w.no_pause = true;
+        } else if (wcscmp(a, L"--legacy-video") == 0) {
+            w.legacy_video = true; // MF RGB32 + D2D path (pre-optimization baseline)
         } else if (wcscmp(a, L"--no-tray") == 0) {
             // Accepted for parity.
         } else if (wcscmp(a, L"--span") == 0) {
@@ -709,6 +744,8 @@ void parse_worker_args(WorkerCtx &w, int argc, wchar_t **argv) {
             }
         } else if (wcscmp(a, L"--bench-gpu-out") == 0 && i + 1 < argc) {
             fb::wcopy(w.bench_gpu_out, MAX_PATH * 2, argv[++i]);
+        } else if (wcscmp(a, L"--video-diag") == 0 && i + 1 < argc) {
+            fb::wcopy(w.video_diag_out, MAX_PATH * 2, argv[++i]);
         } else if (a[0] != L'-') {
             fb::wcopy(w.target_path, MAX_PATH * 2, a);
         }
@@ -869,6 +906,28 @@ int run_gpu_benchmark(const WorkerCtx &w) {
 }
 
 void cleanup_worker(WorkerCtx &w) {
+    if (w.video_diag_out[0]) {
+        FILE *fp = nullptr;
+        if (_wfopen_s(&fp, w.video_diag_out, L"wb") == 0 && fp) {
+            fprintf(fp,
+                    "{\"d3d11_active\":%s,\"d3d11_hw\":%s,\"d3d11_error\":\"%s\","
+                    "\"frames\":%llu,\"decode_ms\":%.2f,\"process_ms\":%.2f,\"wait_ms\":%.2f,"
+                    "\"setup_ms\":%.2f,\"blt_ms\":%.2f,\"present_ms\":%.2f,"
+                    "\"out_view_creates\":%llu,\"in_view_creates\":%llu}\n",
+                    w.d3d_video.active() ? "true" : "false",
+                    w.d3d_video.hardware() ? "true" : "false",
+                    w.d3d_video.last_error(),
+                    (unsigned long long)w.d3d_video.frames(),
+                    w.d3d_video.decode_ms_total(), w.d3d_video.process_ms_total(),
+                    w.d3d_video.wait_ms_total(), w.d3d_video.setup_ms_total(),
+                    w.d3d_video.blt_ms_total(), w.d3d_video.present_ms_total(),
+                    (unsigned long long)w.d3d_video.out_view_creates(),
+                    (unsigned long long)w.d3d_video.in_view_creates());
+            fclose(fp);
+        }
+    }
+    w.d3d_video.close();
+    timeEndPeriod(1u);
     if (w.mf_reader) safe_release(w.mf_reader);
     if (w.mf_started) { MFShutdown(); w.mf_started = false; }
     safe_release(w.bmp);
@@ -894,6 +953,7 @@ void cleanup_worker(WorkerCtx &w) {
 extern "C" int fb_worker_run_live(HINSTANCE hinst, int argc, wchar_t **argv) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    timeBeginPeriod(1u);
     fb_process_set_load_priority();
 
     WorkerCtx w;
@@ -957,23 +1017,17 @@ extern "C" int fb_worker_run_live(HINSTANCE hinst, int argc, wchar_t **argv) {
                      width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
 
-    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &w.d2d_factory))) {
-        cleanup_worker(w);
-        return 1;
+    // Load media by type.    // Load media by type. Prefer zero-copy D3D11VA hardware video (no D2D/WIC needed).
+    bool d3d_video_ok = false;
+    if (!w.legacy_video && w.target_path[0] && !fb::dir_exists(w.target_path) &&
+        fb::detect_media_type(w.target_path) == fb::MediaType::Video) {
+        d3d_video_ok = w.d3d_video.open(w.hwnd, w.target_path, (uint32_t)width, (uint32_t)height,
+                                        (double)w.state.fps, w.state.adj);
     }
-    CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
-                     IID_PPV_ARGS(&w.wic));
-
-    D2D1_RENDER_TARGET_PROPERTIES rtp = D2D1::RenderTargetProperties();
-    D2D1_HWND_RENDER_TARGET_PROPERTIES hp = D2D1::HwndRenderTargetProperties(
-        w.hwnd, D2D1::SizeU((UINT)width, (UINT)height), D2D1_PRESENT_OPTIONS_IMMEDIATELY);
-    if (FAILED(w.d2d_factory->CreateHwndRenderTarget(rtp, hp, &w.rt))) {
-        cleanup_worker(w);
-        return 1;
-    }
-    w.rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &w.brush);
-
-    // Load media by type.
+    if (d3d_video_ok) {
+        w.dirty_frame = false;
+    } else {
+    (void)ensure_d2d(w);
     if (w.target_path[0]) {
         if (fb::dir_exists(w.target_path)) {
             w.is_scene_or_ambient = true;
@@ -994,6 +1048,7 @@ extern "C" int fb_worker_run_live(HINSTANCE hinst, int argc, wchar_t **argv) {
     } else {
         w.is_scene_or_ambient = true;
     }
+    } // !d3d_video_ok
 
     // Present frame 1 immediately and signal --ready-event for zero-gap overlap handoff!
     render_frame(w, 0.016);
@@ -1013,6 +1068,7 @@ extern "C" int fb_worker_run_live(HINSTANCE hinst, int argc, wchar_t **argv) {
     tprev = t0;
     DWORD last_poll = GetTickCount();
     bool was_paused = false;
+    bool cached_paused = false;
 
     while (!w.stop_requested) {
         MSG msg;
@@ -1030,10 +1086,11 @@ extern "C" int fb_worker_run_live(HINSTANCE hinst, int argc, wchar_t **argv) {
         DWORD now_ms = GetTickCount();
         if (now_ms - last_poll >= 200u) {
             poll_state_file(w);
+            cached_paused = should_auto_pause(w);
             last_poll = now_ms;
         }
 
-        bool paused = should_auto_pause(w);
+        bool paused = cached_paused;
         if (paused) {
             if (!was_paused) {
                 fb_process_trim_working_set();
@@ -1044,6 +1101,20 @@ extern "C" int fb_worker_run_live(HINSTANCE hinst, int argc, wchar_t **argv) {
             continue;
         }
         was_paused = false;
+
+        if (w.d3d_video.active()) {
+            double target_fps = (double)fb::clampf((float)w.state.fps, 5.0f, 120.0f);
+            if (!w.d3d_video.wait_for_next_frame(target_fps, w.stop_requested)) break;
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                if (msg.message == WM_QUIT) { w.stop_requested = true; break; }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            if (w.stop_requested) break;
+            QueryPerformanceCounter(&tprev);
+            w.d3d_video.render_frame(w.state.adj);
+            continue;
+        }
 
         double dt = (double)(tnow.QuadPart - tprev.QuadPart) / (double)freq.QuadPart;
         if (dt < 0.0) dt = 0.016;

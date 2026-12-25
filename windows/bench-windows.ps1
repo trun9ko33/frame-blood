@@ -116,7 +116,9 @@ function Measure-ProcessSample([string]$Label, [string]$Exe, [string[]]$CmdArgs,
     $pmProc = $null
 
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $p = Start-Process -FilePath $Exe -ArgumentList $CmdArgs -PassThru
+    $startParams = @{ FilePath = $Exe; PassThru = $true }
+    if ($CmdArgs -and $CmdArgs.Count -gt 0) { $startParams['ArgumentList'] = $CmdArgs }
+    $p = Start-Process @startParams
     $coldLoadMs = $null
 
     try {
@@ -139,7 +141,8 @@ function Measure-ProcessSample([string]$Label, [string]$Exe, [string[]]$CmdArgs,
             ) -PassThru -WindowStyle Hidden
         }
         $p.Refresh()
-        $cpuStart = $p.TotalProcessorTime.TotalMilliseconds
+        try { $cpuStart = [System.Diagnostics.Process]::GetProcessById($p.Id).TotalProcessorTime.TotalMilliseconds }
+        catch { $cpuStart = $p.TotalProcessorTime.TotalMilliseconds }
         $baselineWebviewPids = @(Get-Process -Name 'msedgewebview2' -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
         $endTime = (Get-Date).AddSeconds($Seconds)
         while ((Get-Date) -lt $endTime -and -not $p.HasExited) {
@@ -147,7 +150,7 @@ function Measure-ProcessSample([string]$Label, [string]$Exe, [string[]]$CmdArgs,
                 $p.Refresh()
                 $ws = $p.WorkingSet64 / 1MB
                 $priv = $p.PrivateMemorySize64 / 1MB
-                if ($Label -like 'fr-*') {
+                if ($Label -like 'fr-ui-*') {
                     $wvProcs = Get-Process -Name 'msedgewebview2' -ErrorAction SilentlyContinue | Where-Object { $baselineWebviewPids -notcontains $_.Id }
                     foreach ($wv in $wvProcs) {
                         try {
@@ -163,7 +166,8 @@ function Measure-ProcessSample([string]$Label, [string]$Exe, [string[]]$CmdArgs,
         }
         $cpuEnd = $cpuStart
         if (-not $p.HasExited) {
-            try { $p.Refresh(); $cpuEnd = $p.TotalProcessorTime.TotalMilliseconds } catch { }
+            try { $cpuEnd = [System.Diagnostics.Process]::GetProcessById($p.Id).TotalProcessorTime.TotalMilliseconds }
+            catch { try { $p.Refresh(); $cpuEnd = $p.TotalProcessorTime.TotalMilliseconds } catch { } }
         }
     } finally {
         if ($pmProc -and -not $pmProc.HasExited) {
@@ -240,6 +244,7 @@ $PkgPath = Join-Path $FixtureDir 'sample.pkg'
 $ScenePath = Join-Path $FixtureDir 'scene'
 $Moc3Path = Join-Path $FixtureDir 'live2d\sample.moc3'
 $LibPath = Join-Path $FixtureDir 'ui\library_500.json'
+$VideoPath = Join-Path $FixtureDir 'video\clip_1080p30.mp4'
 $TmpExtractFb = Join-Path $env:TEMP 'fb-bench-extract'
 $TmpExtractFr = Join-Path $env:TEMP 'fr-bench-extract'
 $TmpScenePng = Join-Path $env:TEMP 'fb-bench-scene.png'
@@ -287,13 +292,23 @@ if (Test-Path -LiteralPath $Moc3Path) {
 
 foreach ($fps in $TargetFps) {
     if ((Test-Path -LiteralPath $FbWorker) -and (Test-Path -LiteralPath $ScenePath)) {
-        $r = Measure-ProcessSample "fb-worker-${fps}fps" $FbWorker @($ScenePath, '--fps', "$fps", '--seconds', "$DurationSec", '--no-pause', '--no-tray') $DurationSec $fps
+        $r = Measure-ProcessSample "fb-worker-${fps}fps" $FbWorker @($ScenePath, '--fps', "$fps", '--seconds', '600', '--no-pause', '--no-tray') $DurationSec $fps
         if ($r) { $Results.runtime_benchmarks += $r }
     }
     if ($FrTools -and (Test-Path -LiteralPath $FrTools) -and (Test-Path -LiteralPath $ScenePath)) {
         $r2 = Measure-ProcessSample "fr-worker-${fps}fps" $FrTools @('run-scene', $ScenePath, '--fps', "$fps") $DurationSec $fps
         if ($r2) { $Results.runtime_benchmarks += $r2 }
     }
+}
+
+# Live video wallpaper: 1080p30 H.264, 1 monitor (frame-rust --synthetic pins 1x 1920x1080).
+if ((Test-Path -LiteralPath $FbWorker) -and (Test-Path -LiteralPath $VideoPath)) {
+    $r = Measure-ProcessSample "fb-video-30fps" $FbWorker @($VideoPath, '--fps', '30', '--seconds', '600', '--no-pause', '--no-tray') $DurationSec 30
+    if ($r) { $Results.runtime_benchmarks += $r }
+}
+if ($FrTools -and (Test-Path -LiteralPath $FrTools) -and (Test-Path -LiteralPath $VideoPath)) {
+    $r2 = Measure-ProcessSample "fr-video-30fps" $FrTools @('run-video', $VideoPath, '--fps', '30', '--seconds', '600', '--no-pause', '--synthetic') $DurationSec 30
+    if ($r2) { $Results.runtime_benchmarks += $r2 }
 }
 
 if ((Test-Path -LiteralPath $FbUi) -and (Test-Path -LiteralPath $LibPath)) {
@@ -340,6 +355,7 @@ foreach ($pair in @(
 foreach ($pair in @(
     @('worker-30fps', 'fb-worker-30fps', 'fr-worker-30fps'),
     @('worker-60fps', 'fb-worker-60fps', 'fr-worker-60fps'),
+    @('video-30fps', 'fb-video-30fps', 'fr-video-30fps'),
     @('ui-idle', 'fb-ui-idle', 'fr-ui-idle')
 )) {
     $a = Find-ByLabel $Results.runtime_benchmarks $pair[1]

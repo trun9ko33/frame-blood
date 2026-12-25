@@ -8,6 +8,8 @@ Wallpaper Engine, Live2D, or Steam assets). Zero third-party Python dependencies
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 import math
 import os
 import random
@@ -1425,6 +1427,24 @@ def main() -> None:
     assert len(pkg_entries) >= 64, f"expected >= 64 pkg entries, got {len(pkg_entries)}"
     assert len(pkg_bytes) >= 4 * 1024 * 1024, f"expected >= 4 MB pkg, got {len(pkg_bytes)}"
     write_file(DATA / "sample.pkg", pkg_bytes)
+
+    # 10. Video wallpaper fixtures (1080p30 / 1080p60 H.264 yuv420p) via ffmpeg when available.
+    ffmpeg = shutil.which("ffmpeg")
+    video_dir = DATA / "video"
+    video_dir.mkdir(parents=True, exist_ok=True)
+    for fps in (30, 60):
+        out_mp4 = video_dir / f"clip_1080p{fps}.mp4"
+        if ffmpeg and not out_mp4.exists():
+            cmd = [
+                ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=%d:duration=12" % fps,
+                "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+                "-f", "mp4", "-movflags", "+faststart", str(out_mp4),
+            ]
+            try:
+                subprocess.run(cmd, check=True, timeout=180)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                if out_mp4.exists(): out_mp4.unlink()
 
     # Summary report
     print(f"  sample.pkg: {len(pkg_entries)} entries, {len(pkg_bytes):,} bytes")

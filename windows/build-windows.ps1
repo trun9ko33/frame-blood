@@ -31,7 +31,8 @@ param(
     [string]$WorkerEntry = 'worker.main',
     [string]$UiEntry = 'manager.main',
     [string]$SignThumbprint = '',
-    [int]$Jobs = 0
+    [int]$Jobs = 0,
+    [switch]$WorkerOnly
 )
 
 Set-StrictMode -Version Latest
@@ -153,6 +154,7 @@ $UiHostObj      = Join-Path $ShimDir 'ui_win_host.obj'
 $RtWorkerObj    = Join-Path $ShimDir 'fb_win_runtime_worker.obj'
 $RtUiObj        = Join-Path $ShimDir 'fb_win_runtime_ui.obj'
 $WorkerLiveObj  = Join-Path $ShimDir 'fb_worker_live.obj'
+$VideoD3d11Obj  = Join-Path $ShimDir 'fb_video_d3d11.obj'
 $UiInterObj     = Join-Path $ShimDir 'fb_ui_interactive.obj'
 $EntryWorkerObj = Join-Path $ShimDir 'fb_win_entry_worker.obj'
 $EntryUiObj     = Join-Path $ShimDir 'fb_win_entry_ui.obj'
@@ -167,6 +169,7 @@ Invoke-C23Compile (Join-Path $RepoRoot 'pkg\ui\c\ui_win_host.c') $UiHostObj
 Invoke-C23Compile (Join-Path $ScriptDir 'fb_win_runtime.c') $RtWorkerObj @('-DFB_ROLE_WORKER=1')
 Invoke-C23Compile (Join-Path $ScriptDir 'fb_win_runtime.c') $RtUiObj @('-DFB_ROLE_UI=1')
 Invoke-Cpp20Compile (Join-Path $ScriptDir 'fb_worker_live.cpp') $WorkerLiveObj
+Invoke-Cpp20Compile (Join-Path $ScriptDir 'fb_video_d3d11.cpp') $VideoD3d11Obj
 Invoke-Cpp20Compile (Join-Path $ScriptDir 'fb_ui_interactive.cpp') $UiInterObj
 Invoke-Cpp20Compile (Join-Path $ScriptDir 'fb_win_entry.cpp') $EntryWorkerObj @('-DFB_ROLE_WORKER=1')
 Invoke-Cpp20Compile (Join-Path $ScriptDir 'fb_win_entry.cpp') $EntryUiObj @('-DFB_ROLE_UI=1')
@@ -260,20 +263,29 @@ function Build-Target(
     Write-Host ("    OK: {0} ({1:N0} bytes)" -f $ExeName, $Len)
 }
 
-Build-Target -Role 'tools' -Entry $CliEntry -ExeName 'frame-blood-tools.exe' -Subsystem 'CONSOLE' `
-    -ExtraObjs @() -ExtraLibs @()
+if (-not $WorkerOnly) {
+    Build-Target -Role 'tools' -Entry $CliEntry -ExeName 'frame-blood-tools.exe' -Subsystem 'CONSOLE' `
+        -ExtraObjs @() -ExtraLibs @()
+}
 
 Build-Target -Role 'worker' -Entry $WorkerEntry -ExeName 'frame-blood-worker.exe' -Subsystem 'WINDOWS' `
-    -ExtraObjs @($D3D12Obj, $WasapiObj, $VideoObj, $WebViewObj, $DesktopObj, $RtWorkerObj, $WorkerLiveObj, $EntryWorkerObj) `
-    -ExtraLibs @('user32.lib', 'gdi32.lib', 'shell32.lib', 'ole32.lib', 'oleaut32.lib', 'uuid.lib', 'advapi32.lib', 'd3d12.lib', 'dxgi.lib', 'dxguid.lib', 'd2d1.lib', 'windowscodecs.lib', 'mf.lib', 'mfplat.lib', 'mfreadwrite.lib', 'mfuuid.lib')
+    -ExtraObjs @($D3D12Obj, $WasapiObj, $VideoObj, $WebViewObj, $DesktopObj, $RtWorkerObj, $WorkerLiveObj, $VideoD3d11Obj, $EntryWorkerObj) `
+    -ExtraLibs @('user32.lib', 'gdi32.lib', 'winmm.lib', 'shell32.lib', 'ole32.lib', 'oleaut32.lib', 'uuid.lib', 'advapi32.lib', 'd3d11.lib', 'dcomp.lib', 'd3d12.lib', 'dxgi.lib', 'dxguid.lib', 'd2d1.lib', 'windowscodecs.lib', 'mf.lib', 'mfplat.lib', 'mfreadwrite.lib', 'mfuuid.lib')
 
-Build-Target -Role 'ui' -Entry $UiEntry -ExeName 'frame-blood-ui.exe' -Subsystem 'WINDOWS' `
-    -ExtraObjs @($DesktopObj, $WinHttpObj, $UiHostObj, $RtUiObj, $UiInterObj, $EntryUiObj) `
-    -ExtraLibs @('user32.lib', 'gdi32.lib', 'shell32.lib', 'ole32.lib', 'oleaut32.lib', 'uuid.lib', 'advapi32.lib', 'comdlg32.lib', 'dwmapi.lib', 'd3d12.lib', 'dxgi.lib', 'dxguid.lib', 'd2d1.lib', 'dwrite.lib', 'windowscodecs.lib', 'winhttp.lib')
+if (-not $WorkerOnly) {
+    Build-Target -Role 'ui' -Entry $UiEntry -ExeName 'frame-blood-ui.exe' -Subsystem 'WINDOWS' `
+        -ExtraObjs @($DesktopObj, $WinHttpObj, $UiHostObj, $RtUiObj, $UiInterObj, $EntryUiObj) `
+        -ExtraLibs @('user32.lib', 'gdi32.lib', 'winmm.lib', 'shell32.lib', 'ole32.lib', 'oleaut32.lib', 'uuid.lib', 'advapi32.lib', 'comdlg32.lib', 'dwmapi.lib', 'd3d12.lib', 'dxgi.lib', 'dxguid.lib', 'd2d1.lib', 'dwrite.lib', 'windowscodecs.lib', 'winhttp.lib')
+}
 
 Write-Host "==> Writing SHA256SUMS.txt"
 $SumLines = Get-ChildItem -LiteralPath $OutDir -Filter 'frame-blood-*.exe' | Sort-Object Name | ForEach-Object {
-    $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant()
+    $h = ''
+    if (Get-Command Get-FileHash -ErrorAction SilentlyContinue) {
+        $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant()
+    } else {
+        $h = ((certutil -hashfile $_.FullName SHA256 | Select-String '^[0-9a-fA-F]{64}$').Line).ToLowerInvariant()
+    }
     "$h  $($_.Name)"
 }
 [System.IO.File]::WriteAllText((Join-Path $OutDir 'SHA256SUMS.txt'), ($SumLines -join "`n") + "`n", (New-Object System.Text.UTF8Encoding($false)))

@@ -1,0 +1,93 @@
+{
+  "video": "clip_1080p60.mp4",
+  "fps": 60,
+  "samples": [
+    {
+      "label": "fb-r0",
+      "exe": "frame-blood-worker.exe",
+      "alive": true,
+      "cpu_ms_per_sec": 54.69,
+      "cpu_pct_1core": 5.47,
+      "ws_mb_p50": 11.95,
+      "priv_mb_p50": 176.53,
+      "peak_ws_mb": 59.35,
+      "gpu_pct_p50": 23.049,
+      "gpu_pct_max": 23.387,
+      "vram_mb_p50": 153.5,
+      "vram_mb_max": 155.01,
+      "gpu_samples": 3
+    },
+    {
+      "label": "fr-r0",
+      "exe": "frame-tools.exe",
+      "alive": true,
+      "cpu_ms_per_sec": 176.56,
+      "cpu_pct_1core": 17.66,
+      "ws_mb_p50": 19.34,
+      "priv_mb_p50": 276.91,
+      "peak_ws_mb": 212.54,
+      "gpu_pct_p50": 48.776,
+      "gpu_pct_max": 48.812,
+      "vram_mb_p50": 44.3,
+      "vram_mb_max": 44.34,
+      "gpu_samples": 2
+    },
+    {
+      "label": "fr-r1",
+      "exe": "frame-tools.exe",
+      "alive": true,
+      "cpu_ms_per_sec": 168.75,
+      "cpu_pct_1core": 16.88,
+      "ws_mb_p50": 19.65,
+      "priv_mb_p50": 275.65,
+      "peak_ws_mb": 211.84,
+      "gpu_pct_p50": 48.059,
+      "gpu_pct_max": 48.14,
+      "vram_mb_p50": 44.3,
+      "vram_mb_max": 44.33,
+      "gpu_samples": 2
+    },
+    {
+      "label": "fb-r1",
+      "exe": "frame-blood-worker.exe",
+      "alive": true,
+      "cpu_ms_per_sec": 56.25,
+      "cpu_pct_1core": 5.62,
+      "ws_mb_p50": 11.61,
+      "priv_mb_p50": 176.08,
+      "peak_ws_mb": 59.38,
+      "gpu_pct_p50": 22.718,
+      "gpu_pct_max": 23.023,
+      "vram_mb_p50": 152.75,
+      "vram_mb_max": 155.01,
+      "gpu_samples": 3
+    }
+  ],
+  "summary": {
+    "cpu_ms_per_sec": {
+      "frame_blood": 55.47,
+      "frame_rust": 172.655,
+      "ratio_x": 3.11
+    },
+    "ws_mb_p50": {
+      "frame_blood": 11.78,
+      "frame_rust": 19.494999999999997,
+      "ratio_x": 1.65
+    },
+    "priv_mb_p50": {
+      "frame_blood": 176.305,
+      "frame_rust": 276.28,
+      "ratio_x": 1.57
+    },
+    "gpu_pct_p50": {
+      "frame_blood": 22.883499999999998,
+      "frame_rust": 48.417500000000004,
+      "ratio_x": 2.12
+    },
+    "vram_mb_p50": {
+      "frame_blood": 153.125,
+      "frame_rust": 44.3,
+      "ratio_x": 0.29
+    }
+  }
+}
