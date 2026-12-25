@@ -155,6 +155,7 @@ $RtWorkerObj    = Join-Path $ShimDir 'fb_win_runtime_worker.obj'
 $RtUiObj        = Join-Path $ShimDir 'fb_win_runtime_ui.obj'
 $WorkerLiveObj  = Join-Path $ShimDir 'fb_worker_live.obj'
 $VideoD3d11Obj  = Join-Path $ShimDir 'fb_video_d3d11.obj'
+$DiscoverObj    = Join-Path $ShimDir 'fb_discover.obj'
 $UiInterObj     = Join-Path $ShimDir 'fb_ui_interactive.obj'
 $EntryWorkerObj = Join-Path $ShimDir 'fb_win_entry_worker.obj'
 $EntryUiObj     = Join-Path $ShimDir 'fb_win_entry_ui.obj'
@@ -170,6 +171,7 @@ Invoke-C23Compile (Join-Path $ScriptDir 'fb_win_runtime.c') $RtWorkerObj @('-DFB
 Invoke-C23Compile (Join-Path $ScriptDir 'fb_win_runtime.c') $RtUiObj @('-DFB_ROLE_UI=1')
 Invoke-Cpp20Compile (Join-Path $ScriptDir 'fb_worker_live.cpp') $WorkerLiveObj
 Invoke-Cpp20Compile (Join-Path $ScriptDir 'fb_video_d3d11.cpp') $VideoD3d11Obj
+Invoke-Cpp20Compile (Join-Path $ScriptDir 'fb_discover.cpp') $DiscoverObj
 Invoke-Cpp20Compile (Join-Path $ScriptDir 'fb_ui_interactive.cpp') $UiInterObj
 Invoke-Cpp20Compile (Join-Path $ScriptDir 'fb_win_entry.cpp') $EntryWorkerObj @('-DFB_ROLE_WORKER=1')
 Invoke-Cpp20Compile (Join-Path $ScriptDir 'fb_win_entry.cpp') $EntryUiObj @('-DFB_ROLE_UI=1')
@@ -274,7 +276,7 @@ Build-Target -Role 'worker' -Entry $WorkerEntry -ExeName 'frame-blood-worker.exe
 
 if (-not $WorkerOnly) {
     Build-Target -Role 'ui' -Entry $UiEntry -ExeName 'frame-blood-ui.exe' -Subsystem 'WINDOWS' `
-        -ExtraObjs @($DesktopObj, $WinHttpObj, $UiHostObj, $RtUiObj, $UiInterObj, $EntryUiObj) `
+        -ExtraObjs @($DesktopObj, $WinHttpObj, $UiHostObj, $RtUiObj, $UiInterObj, $DiscoverObj, $EntryUiObj) `
         -ExtraLibs @('user32.lib', 'gdi32.lib', 'winmm.lib', 'shell32.lib', 'ole32.lib', 'oleaut32.lib', 'uuid.lib', 'advapi32.lib', 'comdlg32.lib', 'dwmapi.lib', 'd3d12.lib', 'dxgi.lib', 'dxguid.lib', 'd2d1.lib', 'dwrite.lib', 'windowscodecs.lib', 'winhttp.lib')
 }
 

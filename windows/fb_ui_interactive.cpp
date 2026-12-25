@@ -1,11 +1,16 @@
-// frame-blood v0.2.0 native Windows interactive Manager UI.
+// frame-blood v0.3.2 native Windows interactive Manager UI.
 // Zero WebView2 / zero Chromium — pure Direct2D + DirectWrite + WIC + Win32 + WinHTTP.
 // Matches frame-rust's 3-pane modern dark workflow (Sidebar, Search/Filter Grid, Right Inspector,
 // Discover, Now Playing, Displays, Settings, Try 60s, Tray + Close-to-Tray, Ctrl+Alt+P/M/N).
 
 #include "fb_ui_shared.hpp"
+#include "fb_discover.hpp"
 #include "desktop_win.h"
 #include "winhttp_win.h"
+
+#include <algorithm>
+#include <string>
+#include <vector>
 
 #include <d2d1.h>
 #include <dwrite.h>
@@ -16,6 +21,10 @@
 #include <shlobj.h>
 
 namespace {
+
+constexpr UINT WM_FB_DISC_THUMB = WM_APP + 6;
+
+static LONG g_ready_seq = 0;
 
 template <typename T>
 inline void safe_release(T *&p) {
@@ -70,10 +79,19 @@ enum HitKind : int {
     HIT_INSP_REMOVE,
     HIT_INSP_ALIGN_BASE = 220, // +0..3
     HIT_SLIDER_BASE = 240,     // +0..6
-    HIT_DISC_PROV_BASE = 260,  // +0..2
+    HIT_DISC_PROV_BASE = 260,  // +0..4 providers
     HIT_DISC_SEARCH_BOX = 270,
     HIT_DISC_SEARCH_BTN,
-    HIT_DISC_DL_BASE = 2000,   // +discover item index
+    HIT_DISC_SORT,
+    HIT_DISC_RES,
+    HIT_DISC_HIDE_ANIME,
+    HIT_DISC_PREV,
+    HIT_DISC_NEXT,
+    HIT_DISC_RETRY,
+    HIT_DISC_INSP_ACTION,
+    HIT_DISC_INSP_SOURCE,
+    HIT_DISC_DL_BASE = 2000,   // +discover item index (card quick download)
+    HIT_DISC_CARD_BASE = 2200, // +discover item index (card select)
     HIT_NP_PAUSE = 300,
     HIT_NP_MUTE,
     HIT_NP_NEXT,
@@ -114,13 +132,61 @@ struct LibItem {
     bool          has_accent = false;
 };
 
-struct DiscItem {
-    wchar_t       id[64] = {};
-    wchar_t       title[160] = {};
-    wchar_t       url[512] = {};
-    wchar_t       meta[96] = {};
-    int           provider = 0; // 0=Wallhaven, 1=NASA, 2=Wikimedia
+struct DiscUiItem {
+    wchar_t       id[80] = {};
+    wchar_t       source[24] = {};
+    wchar_t       title[200] = {};
+    wchar_t       description[420] = {};
+    wchar_t       preview_url[1024] = {};
+    wchar_t       download_url[1024] = {};
+    wchar_t       source_url[1024] = {};
+    wchar_t       author[96] = {};
+    wchar_t       license[96] = {};
+    wchar_t       wtype[16] = {};
+    wchar_t       resolution[32] = {};
+    wchar_t       tags[256] = {};
+    uint64_t      file_size_bytes = 0;
+    bool          installed = false;
+    bool          video = false;
+    ID2D1Bitmap  *bmp = nullptr;
+    int           thumb_state = 0; // 0 none, 1 fetching, 2 ready, 3 failed
+    uint32_t      thumb_gen = 0;
 };
+
+struct DiscProvState {
+    wchar_t       query[128] = {};
+    int           sort_idx = 0;
+    int           res_idx = 0;
+    bool          hide_anime = false;
+    int           page = 1;
+    int           total_pages = 1;
+    uint64_t      total_count = 0;
+    bool          loading = false;
+    bool          loaded = false;
+    wchar_t       error[256] = {};
+    DiscUiItem   *items = nullptr;
+    int           count = 0;
+    uint32_t      gen = 0;
+    float         scroll_y = 0.0f;
+    float         max_scroll_y = 0.0f;
+};
+
+struct DiscDlShared {
+    LONG          refs = 1;
+    LONG          active = 0;
+    LONG          stage = 0;    // 0 connecting, 1 downloading, 2 saving
+    LONG          percent = 0;
+    LONG64        downloaded = 0;
+    LONG64        total = 0;
+    wchar_t       id[80] = {};
+    wchar_t       title[200] = {};
+};
+
+void disc_dl_addref(DiscDlShared *s) { if (s) InterlockedIncrement(&s->refs); }
+void disc_dl_release(DiscDlShared *s) {
+    if (!s) return;
+    if (InterlockedDecrement(&s->refs) == 0) delete s;
+}
 
 struct MonInfo {
     RECT    rc = {};
@@ -237,7 +303,9 @@ struct UiApp {
     FbTrayHost             *tray = nullptr;
     FbHotkeyHost           *hotkeys = nullptr;
     FbJobObject            *job = nullptr;
-    ActiveWorker            worker = {};
+    ActiveWorker            workers[8] = {};
+    int                     worker_count = 0;
+    wchar_t                 active_path[MAX_PATH * 2] = {};
 
     // App state
     Theme                   theme;
@@ -246,7 +314,6 @@ struct UiApp {
     Screen                  screen = Screen::Library;
     fb::MediaType           filter = fb::MediaType::All;
     wchar_t                 search[128] = {};
-    wchar_t                 disc_query[128] = L"nature";
     int                     focus_box = 0; // 0=none, 1=search, 2=discover query
     int                     disc_provider = 0;
     wchar_t                 status_msg[192] = {};
@@ -274,10 +341,13 @@ struct UiApp {
     DWORD                   trial_end_ms = 0;
     wchar_t                 trial_prev_path[MAX_PATH * 2] = {};
 
-    // Discover items & async state
-    DiscItem               *disc_items = nullptr;
-    int                     disc_count = 0;
-    bool                    disc_loading = false;
+    // Discover: 5 external providers (Wallhaven/NASA/Wikimedia/MotionBGs/Wallsflow)
+    DiscProvState           disc[5] = {};
+    int                     disc_sel = -1;
+    int                     disc_pending_select = -1;
+    int                     disc_pending_download = -1;
+    DiscDlShared           *disc_dl = nullptr;
+    IDWriteTextFormat      *fmt_wrap = nullptr;
 
     // Monitors
     MonInfo                 monitors[16] = {};
@@ -521,11 +591,47 @@ void scan_folder_recursive(UiApp &app, const wchar_t *dir, const wchar_t *source
             wchar_t proj[MAX_PATH * 2];
             swprintf(proj, MAX_PATH * 2, L"%s\\project.json", full);
             if (fb::file_exists(proj)) {
-                wchar_t prev[MAX_PATH * 2] = {};
-                swprintf(prev, MAX_PATH * 2, L"%s\\preview.jpg", full);
-                if (!fb::file_exists(prev)) swprintf(prev, MAX_PATH * 2, L"%s\\preview.png", full);
-                if (!fb::file_exists(prev)) prev[0] = L'\0';
-                add_library_item(app, full, fd.cFileName, prev, source, fb::MediaType::Scene);
+                size_t plen = 0;
+                uint8_t *praw = fb::read_file_all(proj, &plen, 262144);
+                char title8[260] = {}, type8[32] = {}, file8[260] = {}, prev8[260] = {};
+                if (praw) {
+                    fb::json_get_string((const char *)praw, "title", title8, sizeof(title8));
+                    fb::json_get_string((const char *)praw, "type", type8, sizeof(type8));
+                    fb::json_get_string((const char *)praw, "file", file8, sizeof(file8));
+                    fb::json_get_string((const char *)praw, "preview", prev8, sizeof(prev8));
+                    free(praw);
+                }
+                wchar_t titlew[200] = {}, prevw[MAX_PATH * 2] = {};
+                if (title8[0]) fb::utf8_to_w(title8, titlew, 200);
+                if (prev8[0]) {
+                    wchar_t pw[MAX_PATH] = {};
+                    fb::utf8_to_w(prev8, pw, MAX_PATH);
+                    swprintf(prevw, MAX_PATH * 2, L"%s\\%s", full, pw);
+                    if (!fb::file_exists(prevw)) prevw[0] = L'\0';
+                }
+                if (!prevw[0]) {
+                    swprintf(prevw, MAX_PATH * 2, L"%s\\preview.jpg", full);
+                    if (!fb::file_exists(prevw)) {
+                        swprintf(prevw, MAX_PATH * 2, L"%s\\preview.png", full);
+                        if (!fb::file_exists(prevw)) prevw[0] = L'\0';
+                    }
+                }
+                bool added_media = false;
+                if (file8[0]) {
+                    wchar_t fw[260] = {}, media[MAX_PATH * 2] = {};
+                    fb::utf8_to_w(file8, fw, 260);
+                    swprintf(media, MAX_PATH * 2, L"%s\\%s", full, fw);
+                    if (fb::file_exists(media)) {
+                        fb::MediaType mt = (strcmp(type8, "image") == 0)
+                                               ? fb::MediaType::Image
+                                               : fb::detect_media_type(media);
+                        add_library_item(app, media, titlew[0] ? titlew : fd.cFileName, prevw, source, mt);
+                        added_media = true;
+                    }
+                }
+                if (!added_media) {
+                    add_library_item(app, full, titlew[0] ? titlew : fd.cFileName, prevw, source, fb::MediaType::Scene);
+                }
             } else {
                 scan_folder_recursive(app, full, source, depth + 1);
             }
@@ -608,22 +714,62 @@ void refresh_monitors(UiApp &app) {
 }
 
 void stop_worker(UiApp &app) {
-    if (app.worker.proc) {
-        if (app.worker.hwnd) PostMessageW(app.worker.hwnd, fb::WM_FB_STOP, 0, 0);
-        if (WaitForSingleObject(app.worker.proc, 400) == WAIT_TIMEOUT) {
-            TerminateProcess(app.worker.proc, 0);
+    for (int i = 0; i < app.worker_count; ++i) {
+        ActiveWorker &w = app.workers[i];
+        if (w.proc) {
+            if (w.hwnd) PostMessageW(w.hwnd, fb::WM_FB_STOP, 0, 0);
+            if (WaitForSingleObject(w.proc, 400) == WAIT_TIMEOUT) {
+                TerminateProcess(w.proc, 0);
+            }
+            CloseHandle(w.proc);
+            w.proc = nullptr;
         }
-        CloseHandle(app.worker.proc);
-        app.worker.proc = nullptr;
+        w.pid = 0;
+        w.hwnd = nullptr;
+        w.path[0] = L'\0';
     }
-    app.worker.pid = 0;
-    app.worker.hwnd = nullptr;
-    app.worker.path[0] = L'\0';
+    app.worker_count = 0;
+    app.active_path[0] = L'\0';
     app.active_idx = -1;
 }
 
 void sync_state_file(const UiApp &app) {
     fb::write_active_state(app.state_path, app.active_state);
+}
+
+static bool spawn_worker_process(UiApp &app, const wchar_t *worker_exe, const wchar_t *path,
+                                 const wchar_t *mon_arg, ActiveWorker &out) {
+    wchar_t ev_name[128];
+    swprintf(ev_name, 128, L"Local\\fb-ready-%lu-%lu-%ld",
+             (unsigned long)GetCurrentProcessId(), (unsigned long)GetTickCount(),
+             (long)InterlockedIncrement(&g_ready_seq));
+    void *ev = fb_ready_event_create(ev_name);
+
+    wchar_t cmd[MAX_PATH * 6];
+    swprintf(cmd, MAX_PATH * 6,
+             L"\"%s\" \"%s\" --fps %d %s --state-file \"%s\" --ready-event \"%s\"",
+             worker_exe, path, app.settings.fps, mon_arg, app.state_path, ev_name);
+
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi = {};
+    if (!CreateProcessW(worker_exe, cmd, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        if (ev) fb_ready_event_close(ev);
+        return false;
+    }
+    if (app.job) fb_job_assign_process(app.job, pi.hProcess);
+    CloseHandle(pi.hThread);
+
+    // Zero-gap overlap handoff: keep the previous worker(s) visible until frame 1 is presented.
+    if (ev) {
+        fb_ready_event_wait(ev, 5000u);
+        fb_ready_event_close(ev);
+    }
+    out.pid = pi.dwProcessId;
+    out.proc = pi.hProcess;
+    out.hwnd = nullptr;
+    fb::wcopy(out.path, MAX_PATH * 2, path);
+    return true;
 }
 
 bool launch_worker(UiApp &app, const wchar_t *path, bool is_trial) {
@@ -637,56 +783,64 @@ bool launch_worker(UiApp &app, const wchar_t *path, bool is_trial) {
 
     sync_state_file(app);
 
-    wchar_t ev_name[128];
-    swprintf(ev_name, 128, L"Local\\fb-ready-%lu-%lu",
-             (unsigned long)GetCurrentProcessId(), (unsigned long)GetTickCount());
-    void *ev = fb_ready_event_create(ev_name);
-
-    wchar_t mon_arg[128] = {};
-    if (app.settings.span_mode == 2) {
-        fb::wcopy(mon_arg, 128, L"--span");
-    } else if (app.mon_count > 0) {
-        const RECT &r = app.monitors[app.selected_mon].rc;
-        swprintf(mon_arg, 128, L"--monitor %ld,%ld,%ld,%ld",
-                 r.left, r.top, r.right - r.left, r.bottom - r.top);
+    // Display modes: 0 = Per-Display (selected monitor), 1 = Both Screens (one worker per
+    // monitor, each fitted to its own resolution), 2 = Span (one window over the desktop).
+    const bool span = (app.settings.span_mode == 2) || app.mon_count == 0;
+    RECT targets[8] = {};
+    int target_count = 0;
+    if (!span) {
+        if (app.settings.span_mode == 1) {
+            for (int i = 0; i < app.mon_count && target_count < 8; ++i) {
+                targets[target_count++] = app.monitors[i].rc;
+            }
+        } else {
+            int sel = app.selected_mon;
+            if (sel < 0 || sel >= app.mon_count) sel = 0;
+            targets[target_count++] = app.monitors[sel].rc;
+        }
     }
 
-    wchar_t cmd[MAX_PATH * 6];
-    swprintf(cmd, MAX_PATH * 6,
-             L"\"%s\" \"%s\" --fps %d %s --state-file \"%s\" --ready-event \"%s\"",
-             worker_exe, path, app.settings.fps, mon_arg, app.state_path, ev_name);
-
-    STARTUPINFOW si = {};
-    si.cb = sizeof(si);
-    PROCESS_INFORMATION pi = {};
-    if (!CreateProcessW(worker_exe, cmd, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
-        if (ev) fb_ready_event_close(ev);
+    ActiveWorker fresh[8] = {};
+    int fresh_count = 0;
+    if (span) {
+        if (spawn_worker_process(app, worker_exe, path, L"--span", fresh[0])) fresh_count = 1;
+    } else {
+        for (int i = 0; i < target_count; ++i) {
+            wchar_t mon_arg[128];
+            const RECT &r = targets[i];
+            swprintf(mon_arg, 128, L"--monitor %ld,%ld,%ld,%ld",
+                     r.left, r.top, r.right - r.left, r.bottom - r.top);
+            if (spawn_worker_process(app, worker_exe, path, mon_arg, fresh[fresh_count])) ++fresh_count;
+        }
+    }
+    if (fresh_count == 0) {
         set_status(app, L"Failed to launch frame-blood-worker.exe");
         return false;
     }
-    if (app.job) fb_job_assign_process(app.job, pi.hProcess);
-    CloseHandle(pi.hThread);
 
-    // Zero-gap overlap handoff: keep previous worker visible until frame 1 signals!
-    if (ev) {
-        fb_ready_event_wait(ev, 5000u);
-        fb_ready_event_close(ev);
+    // All new workers already rendered frame 1: retire the previous set (zero-gap handoff).
+    for (int i = 0; i < app.worker_count; ++i) {
+        if (app.workers[i].proc) {
+            TerminateProcess(app.workers[i].proc, 0);
+            CloseHandle(app.workers[i].proc);
+        }
     }
-
-    ActiveWorker old_w = app.worker;
-    app.worker.pid = pi.dwProcessId;
-    app.worker.proc = pi.hProcess;
-    app.worker.hwnd = nullptr;
-    fb::wcopy(app.worker.path, MAX_PATH * 2, path);
-
-    if (old_w.proc) {
-        TerminateProcess(old_w.proc, 0);
-        CloseHandle(old_w.proc);
-    }
+    app.worker_count = fresh_count;
+    for (int i = 0; i < fresh_count; ++i) app.workers[i] = fresh[i];
+    fb::wcopy(app.active_path, MAX_PATH * 2, path);
 
     if (app.settings.sync_static_wp && fb::detect_media_type(path) == fb::MediaType::Image) {
-        const RECT &r = app.monitors[app.selected_mon].rc;
-        fb_desktop_set_monitor_wallpaper(r.left, r.top, r.right, r.bottom, path, app.settings.span_mode == 2);
+        if (span || app.settings.span_mode == 1) {
+            for (int i = 0; i < app.mon_count; ++i) {
+                const RECT &r = app.monitors[i].rc;
+                fb_desktop_set_monitor_wallpaper(r.left, r.top, r.right, r.bottom, path, span);
+            }
+        } else {
+            int sel = app.selected_mon;
+            if (sel < 0 || sel >= app.mon_count) sel = 0;
+            const RECT &r = app.monitors[sel].rc;
+            fb_desktop_set_monitor_wallpaper(r.left, r.top, r.right, r.bottom, path, false);
+        }
     }
 
     if (!is_trial) {
@@ -772,6 +926,12 @@ void release_all_bitmaps(UiApp &app) {
         safe_release(app.items[i].bmp);
         app.items[i].thumb_tried = false;
     }
+    for (int p = 0; p < 5; ++p) {
+        for (int i = 0; i < app.disc[p].count; ++i) {
+            safe_release(app.disc[p].items[i].bmp);
+            app.disc[p].items[i].thumb_state = 0;
+        }
+    }
 }
 
 void release_render_resources(UiApp &app) {
@@ -780,15 +940,19 @@ void release_render_resources(UiApp &app) {
     safe_release(app.rt);
 }
 
+UINT ui_px_to_dip(const UiApp &app, int px) {
+    float d = (float)px / (app.dpi_scale > 0.0f ? app.dpi_scale : 1.0f);
+    UINT v = (UINT)(d + 0.4999f);
+    return v > 0 ? v : 1u;
+}
+
 bool ensure_render_resources(UiApp &app) {
     if (app.rt && app.brush) return true;
     if (!app.d2d_factory || !app.hwnd) return false;
     RECT rc = {};
     GetClientRect(app.hwnd, &rc);
-    UINT w = (UINT)(rc.right - rc.left);
-    UINT h = (UINT)(rc.bottom - rc.top);
-    if (w == 0) w = 1;
-    if (h == 0) h = 1;
+    UINT w = ui_px_to_dip(app, rc.right - rc.left);
+    UINT h = ui_px_to_dip(app, rc.bottom - rc.top);
     D2D1_RENDER_TARGET_PROPERTIES rtp = D2D1::RenderTargetProperties();
     rtp.dpiX = 96.0f * app.dpi_scale;
     rtp.dpiY = 96.0f * app.dpi_scale;
@@ -860,155 +1024,744 @@ void draw_slider(UiApp &app, float x, float y, float w, const wchar_t *label,
     push_hit(app, hit, HIT_SLIDER_BASE + slider_idx);
 }
 
-void draw_discover_thread_result(UiApp &app, const char *json, int prov) {
-    free(app.disc_items);
-    app.disc_items = nullptr;
-    app.disc_count = 0;
-    if (!json) { app.disc_loading = false; set_status(app, L"Network request failed"); return; }
+// ---- Discover: 5 keyless external sources (ported from frame-rust sources.rs) ----
 
-    DiscItem *buf = (DiscItem *)calloc(24, sizeof(DiscItem));
-    if (!buf) { app.disc_loading = false; return; }
-    int n = 0;
-    const char *p = json;
-    if (prov == 0) {
-        // Wallhaven JSON objects containing "id" and "path"
-        while (n < 24 && (p = strstr(p, "\"path\"")) != nullptr) {
-            const char *colon = strchr(p, ':');
-            if (!colon) break;
-            const char *q1 = strchr(colon, '"');
-            if (!q1) break;
-            const char *q2 = strchr(q1 + 1, '"');
-            if (!q2) break;
-            char url8[512] = {};
-            size_t ul = (size_t)(q2 - q1 - 1);
-            if (ul >= sizeof(url8)) ul = sizeof(url8) - 1;
-            memcpy(url8, q1 + 1, ul);
-            for (size_t k = 0; url8[k]; ++k) {
-                if (url8[k] == '\\' && url8[k + 1] == '/') memmove(url8 + k, url8 + k + 1, strlen(url8 + k));
-            }
-            if (strncmp(url8, "https://w.wallhaven.cc/", 23) == 0) {
-                const char *slash = strrchr(url8, '/');
-                swprintf(buf[n].title, 160, L"Wallhaven #%d", n + 1);
-                fb::utf8_to_w(url8, buf[n].url, 512);
-                fb::utf8_to_w(slash ? slash + 1 : "wallhaven.jpg", buf[n].id, 64);
-                fb::wcopy(buf[n].meta, 96, L"Wallhaven · SFW");
-                buf[n].provider = 0;
-                ++n;
-            }
-            p = q2 + 1;
-        }
-    } else if (prov == 1) {
-        // NASA images API
-        while (n < 24 && (p = strstr(p, "\"nasa_id\"")) != nullptr) {
-            char id8[64] = {}, t8[160] = {};
-            fb::json_get_string(p - 2, "nasa_id", id8, sizeof(id8));
-            fb::json_get_string(p - 2, "title", t8, sizeof(t8));
-            if (id8[0]) {
-                fb::utf8_to_w(id8, buf[n].id, 64);
-                fb::utf8_to_w(t8[0] ? t8 : id8, buf[n].title, 160);
-                swprintf(buf[n].url, 512, L"https://images-assets.nasa.gov/image/%s/%s~medium.jpg", buf[n].id, buf[n].id);
-                fb::wcopy(buf[n].meta, 96, L"NASA · Public Domain");
-                buf[n].provider = 1;
-                ++n;
-            }
-            p += 9;
-        }
-    } else {
-        // Wikimedia Commons
-        while (n < 24 && (p = strstr(p, "\"title\"")) != nullptr) {
-            char t8[160] = {};
-            if (fb::json_get_string(p - 1, "title", t8, sizeof(t8)) && strncmp(t8, "File:", 5) == 0) {
-                fb::utf8_to_w(t8 + 5, buf[n].title, 160);
-                swprintf(buf[n].id, 64, L"wm-%d", n + 1);
-                fb::wcopy(buf[n].meta, 96, L"Wikimedia Commons");
-                buf[n].provider = 2;
-                ++n;
-            }
-            p += 7;
-        }
-    }
-    app.disc_items = buf;
-    app.disc_count = n;
-    app.disc_loading = false;
-    wchar_t msg[128];
-    swprintf(msg, 128, L"Discover: %d items found", n);
-    set_status(app, msg);
+const wchar_t *const kDiscSortKeys[5]   = { L"toplist", L"views", L"favorites", L"date_added", L"random" };
+const wchar_t *const kDiscSortLabels[5] = { L"Top List", L"Most Views", L"Most Favorited", L"Latest", L"Random" };
+const wchar_t *const kDiscResValues[4]  = { L"", L"1920x1080", L"2560x1440", L"3840x2160" };
+const wchar_t *const kDiscResLabels[4]  = { L"Any", L"1080p+", L"1440p+", L"4K+" };
+
+void disc_free_items(DiscProvState &st) {
+    for (int i = 0; i < st.count; ++i) safe_release(st.items[i].bmp);
+    free(st.items);
+    st.items = nullptr;
+    st.count = 0;
+    st.scroll_y = 0.0f;
+    st.max_scroll_y = 0.0f;
 }
 
-struct DiscoverReq {
-    HWND hwnd;
-    int prov;
-    wchar_t query[128];
+std::wstring disc_safe_name(const wchar_t *s) {
+    std::wstring out;
+    for (size_t i = 0; s && s[i] && out.size() < 64; ++i) {
+        wchar_t c = s[i];
+        if ((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9') ||
+            c == L'-' || c == L'_') {
+            out.push_back(c);
+        } else {
+            out.push_back(L'-');
+        }
+    }
+    return out;
+}
+
+// Decodes an image file (JPEG/PNG/WebP/GIF/BMP) into a D2D bitmap scaled to fit max_w x max_h.
+ID2D1Bitmap *load_bitmap_from_file(UiApp &app, const wchar_t *path, uint32_t max_w, uint32_t max_h) {
+    if (!app.wic || !app.rt || !path || !path[0]) return nullptr;
+    IWICBitmapDecoder *dec = nullptr;
+    if (FAILED(app.wic->CreateDecoderFromFilename(path, nullptr, GENERIC_READ,
+                                                  WICDecodeMetadataCacheOnDemand, &dec)) || !dec) {
+        return nullptr;
+    }
+    ID2D1Bitmap *out = nullptr;
+    IWICBitmapFrameDecode *frame = nullptr;
+    if (SUCCEEDED(dec->GetFrame(0, &frame)) && frame) {
+        UINT fw = 0, fh = 0;
+        frame->GetSize(&fw, &fh);
+        if (fw > 0 && fh > 0) {
+            UINT tw = max_w, th = max_h;
+            if ((uint64_t)fw * th > (uint64_t)fh * tw) th = (UINT)((uint64_t)fh * tw / fw);
+            else tw = (UINT)((uint64_t)fw * th / fh);
+            if (tw < 1) tw = 1;
+            if (th < 1) th = 1;
+            IWICBitmapScaler *scaler = nullptr;
+            IWICFormatConverter *conv = nullptr;
+            if (SUCCEEDED(app.wic->CreateBitmapScaler(&scaler)) &&
+                SUCCEEDED(scaler->Initialize(frame, tw, th, WICBitmapInterpolationModeFant)) &&
+                SUCCEEDED(app.wic->CreateFormatConverter(&conv)) &&
+                SUCCEEDED(conv->Initialize(scaler, GUID_WICPixelFormat32bppPBGRA,
+                                           WICBitmapDitherTypeNone, nullptr, 0.0,
+                                           WICBitmapPaletteTypeMedianCut))) {
+                size_t bytes = (size_t)tw * (size_t)th * 4u;
+                uint8_t *buf = (uint8_t *)malloc(bytes);
+                if (buf && SUCCEEDED(conv->CopyPixels(nullptr, tw * 4u, (UINT)bytes, buf))) {
+                    D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
+                        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+                    app.rt->CreateBitmap(D2D1::SizeU(tw, th), buf, tw * 4u, &props, &out);
+                }
+                free(buf);
+            }
+            safe_release(conv);
+            safe_release(scaler);
+        }
+        safe_release(frame);
+    }
+    safe_release(dec);
+    return out;
+}
+
+struct DiscFetchReq {
+    HWND hwnd = nullptr;
+    int provider = 0;
+    uint32_t gen = 0;
+    fb::disc::Query query;
+    std::wstring downloads_root;
 };
 
-DWORD WINAPI discover_worker_proc(LPVOID param) {
-    DiscoverReq *req = (DiscoverReq *)param;
-    wchar_t url_w[512] = {};
-    if (req->prov == 0) {
-        swprintf(url_w, 512, L"https://wallhaven.cc/api/v1/search?q=%s&purity=100&sorting=toplist",
-                 req->query[0] ? req->query : L"nature");
-    } else if (req->prov == 1) {
-        swprintf(url_w, 512, L"https://images-api.nasa.gov/search?q=%s&media_type=image&page_size=18",
-                 req->query[0] ? req->query : L"nebula");
-    } else {
-        swprintf(url_w, 512, L"https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrsearch=%s&gsrnamespace=6&gsrlimit=18&format=json",
-                 req->query[0] ? req->query : L"landscape");
-    }
-    char url_u8[1024] = {};
-    fb::w_to_utf8(url_w, url_u8, sizeof(url_u8));
-    FbHttpResponse resp = {};
-    char *copy = nullptr;
-    if (fb_http_get_https(url_u8, L"application/json", 4u * 1024u * 1024u, 12000u, &resp) &&
-        resp.status_code == 200u && resp.body && resp.body_len > 0) {
-        copy = (char *)malloc(resp.body_len + 1);
-        if (copy) { memcpy(copy, resp.body, resp.body_len); copy[resp.body_len] = '\0'; }
-    }
-    fb_http_response_free(&resp);
-    PostMessageW(req->hwnd, fb::WM_FB_DISCOVER, (WPARAM)req->prov, (LPARAM)copy);
-    free(req);
+struct DiscFetchReply {
+    int provider = 0;
+    uint32_t gen = 0;
+    fb::disc::PageResult page;
+};
+
+DWORD WINAPI disc_fetch_worker(LPVOID param) {
+    DiscFetchReq *req = (DiscFetchReq *)param;
+    DiscFetchReply *rep = new DiscFetchReply();
+    rep->provider = req->provider;
+    rep->gen = req->gen;
+    std::vector<std::string> installed = fb::disc::list_installed(req->downloads_root);
+    rep->page = fb::disc::fetch_page(req->query, installed);
+    if (!PostMessageW(req->hwnd, fb::WM_FB_DISCOVER, (WPARAM)req->provider, (LPARAM)rep)) delete rep;
+    delete req;
     return 0;
 }
 
-struct DownloadReq {
-    HWND hwnd;
-    wchar_t url[512];
-    wchar_t out_path[MAX_PATH * 2];
-    wchar_t title[160];
+struct DiscThumbReq {
+    HWND hwnd = nullptr;
+    int provider = 0;
+    uint32_t gen = 0;
+    int index = 0;
+    std::string url;
+    std::wstring cache_path;
 };
 
-DWORD WINAPI download_worker_proc(LPVOID param) {
-    DownloadReq *req = (DownloadReq *)param;
-    char url_u8[1024] = {};
-    fb::w_to_utf8(req->url, url_u8, sizeof(url_u8));
-    FbHttpResponse resp = {};
+struct DiscThumbReply {
+    int provider = 0;
+    uint32_t gen = 0;
+    int index = 0;
     bool ok = false;
-    if (fb_http_get_https(url_u8, L"*/*", 40u * 1024u * 1024u, 25000u, &resp) &&
-        resp.status_code == 200u && resp.body && resp.body_len > 0) {
-        ok = fb::write_file_atomic(req->out_path, resp.body, resp.body_len);
+    std::wstring cache_path;
+};
+
+DWORD WINAPI disc_thumb_worker(LPVOID param) {
+    DiscThumbReq *req = (DiscThumbReq *)param;
+    bool ok = false;
+    if (fb::file_exists(req->cache_path.c_str())) {
+        ok = true;
+    } else if (!req->url.empty()) {
+        FbHttpResponse resp = {};
+        if (fb_http_get_https(req->url.c_str(), L"Accept: image/*", 2u * 1024u * 1024u,
+                              15000u, &resp) &&
+            resp.status_code == 200u && resp.body && resp.body_len > 0) {
+            ok = fb::write_file_atomic(req->cache_path.c_str(), resp.body, resp.body_len);
+        }
+        fb_http_response_free(&resp);
     }
-    fb_http_response_free(&resp);
-    wchar_t *msg_path = nullptr;
-    if (ok) {
-        msg_path = (wchar_t *)calloc(MAX_PATH * 2, sizeof(wchar_t));
-        if (msg_path) fb::wcopy(msg_path, MAX_PATH * 2, req->out_path);
-    }
-    PostMessageW(req->hwnd, fb::WM_FB_DOWNLOAD, ok ? 1 : 0, (LPARAM)msg_path);
-    free(req);
+    DiscThumbReply *rep = new DiscThumbReply();
+    rep->provider = req->provider;
+    rep->gen = req->gen;
+    rep->index = req->index;
+    rep->ok = ok;
+    rep->cache_path = req->cache_path;
+    if (!PostMessageW(req->hwnd, WM_FB_DISC_THUMB, 0, (LPARAM)rep)) delete rep;
+    delete req;
     return 0;
 }
 
-void trigger_discover(UiApp &app) {
-    if (app.disc_loading) return;
-    DiscoverReq *req = (DiscoverReq *)calloc(1, sizeof(DiscoverReq));
-    if (!req) return;
+void disc_request_thumb(UiApp &app, int provider, int index) {
+    if (provider < 0 || provider >= 5) return;
+    DiscProvState &st = app.disc[provider];
+    if (index < 0 || index >= st.count) return;
+    DiscUiItem &it = st.items[index];
+    if (it.thumb_state != 0 || !it.preview_url[0]) return;
+    it.thumb_state = 1;
+
+    wchar_t dir[MAX_PATH * 2];
+    swprintf(dir, MAX_PATH * 2, L"%s\\cache\\thumbs", app.local_dir);
+    fb::ensure_dir_recursive(dir);
+    std::wstring safe = disc_safe_name(it.id);
+    wchar_t cache[MAX_PATH * 2];
+    swprintf(cache, MAX_PATH * 2, L"%s\\%s.img", dir, safe.c_str());
+
+    DiscThumbReq *req = new DiscThumbReq();
     req->hwnd = app.hwnd;
-    req->prov = app.disc_provider;
-    fb::wcopy(req->query, 128, app.disc_query);
-    app.disc_loading = true;
-    set_status(app, L"Fetching Discover catalog...");
-    HANDLE th = CreateThread(nullptr, 0, discover_worker_proc, req, 0, nullptr);
+    req->provider = provider;
+    req->gen = st.gen;
+    req->index = index;
+    req->url = fb::disc::narrow(it.preview_url);
+    req->cache_path = cache;
+    HANDLE th = CreateThread(nullptr, 0, disc_thumb_worker, req, 0, nullptr);
     if (th) CloseHandle(th);
-    else { free(req); app.disc_loading = false; }
+    else { delete req; it.thumb_state = 3; }
+}
+
+void disc_trigger_fetch(UiApp &app) {
+    if (app.disc_provider < 0 || app.disc_provider >= 5) return;
+    DiscProvState &st = app.disc[app.disc_provider];
+    if (st.loading) return;
+    st.loading = true;
+    st.error[0] = L'\0';
+    st.gen++;
+
+    fb::disc::Query q;
+    q.provider = app.disc_provider;
+    std::string sq = fb::disc::narrow(st.query);
+    q.search = sq;
+    if (q.provider == fb::disc::Wallhaven) {
+        q.sort = fb::disc::narrow(kDiscSortKeys[st.sort_idx % 5]);
+        q.resolution = fb::disc::narrow(kDiscResValues[st.res_idx % 4]);
+        q.hide_anime = st.hide_anime;
+    }
+    q.page = st.page < 1 ? 1 : st.page;
+    q.request = st.gen;
+
+    DiscFetchReq *req = new DiscFetchReq();
+    req->hwnd = app.hwnd;
+    req->provider = app.disc_provider;
+    req->gen = st.gen;
+    req->query = q;
+    req->downloads_root = app.downloads_dir;
+    HANDLE th = CreateThread(nullptr, 0, disc_fetch_worker, req, 0, nullptr);
+    if (th) CloseHandle(th);
+    else { delete req; st.loading = false; }
+
+    wchar_t msg[128];
+    swprintf(msg, 128, L"Fetching %s...", fb::disc::provider_label(app.disc_provider));
+    set_status(app, msg);
+    app.dirty = true;
+}
+
+void disc_primary_action(UiApp &app, int prov, int idx);
+
+void disc_apply_page(UiApp &app, DiscFetchReply *rep) {
+    if (!rep) return;
+    if (rep->provider < 0 || rep->provider >= 5) { delete rep; return; }
+    DiscProvState &st = app.disc[rep->provider];
+    if (rep->gen != st.gen) { delete rep; return; } // answer to an older request
+
+    disc_free_items(st);
+    st.loading = false;
+    st.loaded = true;
+    st.page = rep->page.page < 1 ? 1 : rep->page.page;
+    st.total_pages = rep->page.total_pages < 1 ? 1 : rep->page.total_pages;
+    st.total_count = rep->page.total_count;
+    std::wstring errw = fb::disc::widen(rep->page.error);
+    fb::wcopy(st.error, 256, errw.c_str());
+
+    int n = (int)rep->page.items.size();
+    if (n > 60) n = 60;
+    if (n > 0) {
+        st.items = (DiscUiItem *)calloc((size_t)n, sizeof(DiscUiItem));
+        if (st.items) {
+            auto setw = [](wchar_t *dst, size_t cap, const std::string &src) {
+                std::wstring w = fb::disc::widen(src);
+                fb::wcopy(dst, cap, w.c_str());
+            };
+            for (int i = 0; i < n; ++i) {
+                const fb::disc::Item &src = rep->page.items[(size_t)i];
+                DiscUiItem &dst = st.items[st.count++];
+                setw(dst.id, 80, src.id);
+                setw(dst.source, 24, src.source);
+                setw(dst.title, 200, src.title);
+                setw(dst.description, 420, src.description);
+                setw(dst.preview_url, 1024, src.preview_url);
+                setw(dst.download_url, 1024, src.download_url);
+                setw(dst.source_url, 1024, src.source_url);
+                setw(dst.author, 96, src.author);
+                setw(dst.license, 96, src.license);
+                setw(dst.wtype, 16, src.wallpaper_type);
+                setw(dst.resolution, 32, src.resolution);
+                dst.file_size_bytes = src.file_size_bytes;
+                dst.installed = src.installed;
+                dst.video = _wcsicmp(dst.wtype, L"Video") == 0;
+                dst.thumb_state = 0;
+                std::wstring joined;
+                for (size_t t = 0; t < src.tags.size() && joined.size() < 110; ++t) {
+                    if (t) joined += L"|";
+                    joined += fb::disc::widen(src.tags[t]);
+                }
+                fb::wcopy(dst.tags, 256, joined.c_str());
+            }
+        }
+    }
+    if (rep->provider == app.disc_provider) {
+        app.disc_sel = -1;
+        wchar_t msg[160];
+        if (st.error[0]) swprintf(msg, 160, L"Discover: %s", st.error);
+        else swprintf(msg, 160, L"Discover: %d item(s), page %d/%d", st.count, st.page, st.total_pages);
+        set_status(app, msg);
+        if (app.disc_pending_select >= 0 && app.disc_pending_select < st.count) {
+            app.disc_sel = app.disc_pending_select;
+        }
+        int want_dl = app.disc_pending_download;
+        app.disc_pending_select = -1;
+        app.disc_pending_download = -1;
+        if (want_dl >= 0 && want_dl < st.count) {
+            app.disc_sel = want_dl;
+            disc_primary_action(app, app.disc_provider, want_dl);
+        }
+    }
+    delete rep;
+    app.dirty = true;
+}
+
+bool disc_find_installed_media(const UiApp &app, const wchar_t *id, wchar_t *out_media, wchar_t *out_title) {
+    if (!id || !id[0]) return false;
+    std::wstring folder = fb::disc::item_folder(app.downloads_dir, fb::disc::narrow(id));
+    wchar_t proj[MAX_PATH * 2];
+    swprintf(proj, MAX_PATH * 2, L"%s\\project.json", folder.c_str());
+    size_t len = 0;
+    uint8_t *raw = fb::read_file_all(proj, &len, 65536);
+    if (!raw) return false;
+    char file8[260] = {}, title8[260] = {};
+    fb::json_get_string((const char *)raw, "file", file8, sizeof(file8));
+    fb::json_get_string((const char *)raw, "title", title8, sizeof(title8));
+    free(raw);
+    if (!file8[0]) return false;
+    wchar_t fw[260] = {}, tw[200] = {};
+    fb::utf8_to_w(file8, fw, 260);
+    fb::utf8_to_w(title8, tw, 200);
+    swprintf(out_media, MAX_PATH * 2, L"%s\\%s", folder.c_str(), fw);
+    if (out_title) fb::wcopy(out_title, 200, tw[0] ? tw : id);
+    return fb::file_exists(out_media);
+}
+
+void disc_progress_bridge(const fb::disc::Progress &p, void *user) {
+    DiscDlShared *s = (DiscDlShared *)user;
+    if (!s) return;
+    LONG stage = 0;
+    if (p.stage == "downloading") stage = 1;
+    else if (p.stage == "saving") stage = 2;
+    InterlockedExchange(&s->stage, stage);
+    InterlockedExchange(&s->percent, p.percent);
+    InterlockedExchange64(&s->downloaded, (LONG64)p.downloaded);
+    InterlockedExchange64(&s->total, (LONG64)p.total);
+}
+
+struct DiscDownloadReq {
+    HWND hwnd = nullptr;
+    fb::disc::Item item;
+    std::wstring downloads_root;
+    DiscDlShared *shared = nullptr;
+};
+
+struct DiscDownloadReply {
+    fb::disc::DownloadResult result;
+    fb::disc::Item item;
+};
+
+DWORD WINAPI disc_download_worker(LPVOID param) {
+    DiscDownloadReq *req = (DiscDownloadReq *)param;
+    DiscDownloadReply *rep = new DiscDownloadReply();
+    rep->item = req->item;
+    fb::disc::download_item(req->item, req->downloads_root, rep->result,
+                            disc_progress_bridge, req->shared);
+    InterlockedExchange(&req->shared->active, 0);
+    if (!PostMessageW(req->hwnd, fb::WM_FB_DOWNLOAD, 0, (LPARAM)rep)) delete rep;
+    disc_dl_release(req->shared);
+    delete req;
+    return 0;
+}
+
+void disc_start_download(UiApp &app, int prov, int idx) {
+    if (prov < 0 || prov >= 5) return;
+    DiscProvState &st = app.disc[prov];
+    if (idx < 0 || idx >= st.count) return;
+    DiscUiItem &ui = st.items[idx];
+    if (ui.installed) return;
+
+    if (!app.disc_dl) app.disc_dl = new DiscDlShared();
+    DiscDlShared *sh = app.disc_dl;
+    if (InterlockedCompareExchange(&sh->active, 1, 0) != 0) {
+        set_status(app, L"A download is already running, please wait...");
+        return;
+    }
+    InterlockedExchange(&sh->stage, 0);
+    InterlockedExchange(&sh->percent, 0);
+    InterlockedExchange64(&sh->downloaded, 0);
+    InterlockedExchange64(&sh->total, (LONG64)ui.file_size_bytes);
+    fb::wcopy(sh->id, 80, ui.id);
+    fb::wcopy(sh->title, 200, ui.title);
+
+    fb::disc::Item item;
+    item.id = fb::disc::narrow(ui.id);
+    item.source = fb::disc::narrow(ui.source);
+    item.title = fb::disc::narrow(ui.title);
+    item.description = fb::disc::narrow(ui.description);
+    item.preview_url = fb::disc::narrow(ui.preview_url);
+    item.download_url = fb::disc::narrow(ui.download_url);
+    item.source_url = fb::disc::narrow(ui.source_url);
+    item.author = fb::disc::narrow(ui.author);
+    item.license = fb::disc::narrow(ui.license);
+    item.wallpaper_type = fb::disc::narrow(ui.wtype);
+    item.resolution = fb::disc::narrow(ui.resolution);
+    item.file_size_bytes = ui.file_size_bytes;
+    {
+        std::wstring tags = ui.tags;
+        size_t start = 0;
+        while (start <= tags.size()) {
+            size_t bar = tags.find(L'|', start);
+            std::wstring one = tags.substr(start, bar == std::wstring::npos ? std::wstring::npos : bar - start);
+            if (!one.empty()) item.tags.push_back(fb::disc::narrow(one));
+            if (bar == std::wstring::npos) break;
+            start = bar + 1;
+        }
+    }
+
+    DiscDownloadReq *req = new DiscDownloadReq();
+    req->hwnd = app.hwnd;
+    req->item = item;
+    req->downloads_root = app.downloads_dir;
+    req->shared = sh;
+    disc_dl_addref(sh);
+    HANDLE th = CreateThread(nullptr, 0, disc_download_worker, req, 0, nullptr);
+    if (th) {
+        CloseHandle(th);
+    } else {
+        disc_dl_release(sh);
+        InterlockedExchange(&sh->active, 0);
+        delete req;
+        set_status(app, L"Failed to start download");
+        return;
+    }
+    wchar_t msg[128];
+    swprintf(msg, 128, L"Downloading: %s", ui.title);
+    set_status(app, msg);
+    app.dirty = true;
+}
+
+void disc_primary_action(UiApp &app, int prov, int idx) {
+    if (prov < 0 || prov >= 5) return;
+    DiscProvState &st = app.disc[prov];
+    if (idx < 0 || idx >= st.count) return;
+    DiscUiItem &ui = st.items[idx];
+    if (_wcsicmp(ui.source, L"wallsflow") == 0) {
+        if (ui.source_url[0]) ShellExecuteW(app.hwnd, L"open", ui.source_url, nullptr, nullptr, SW_SHOWNORMAL);
+        return;
+    }
+    wchar_t media[MAX_PATH * 2] = {}, title[200] = {};
+    if (disc_find_installed_media(app, ui.id, media, title)) {
+        ui.installed = true;
+        launch_worker(app, media, false);
+        set_status(app, L"Applied installed wallpaper!");
+        return;
+    }
+    disc_start_download(app, prov, idx);
+}
+
+void disc_on_enter(UiApp &app) {
+    if (app.disc_provider < 0 || app.disc_provider >= 5) app.disc_provider = 0;
+    DiscProvState &st = app.disc[app.disc_provider];
+    if (!st.loaded && !st.loading) disc_trigger_fetch(app);
+}
+
+bool disc_is_same_downloading(const UiApp &app, const DiscUiItem &it) {
+    return app.disc_dl && app.disc_dl->active && _wcsicmp(app.disc_dl->id, it.id) == 0;
+}
+
+void paint_discover(UiApp &app, float main_x, float main_w, float top_h, float H) {
+    if (app.disc_provider < 0 || app.disc_provider >= 5) app.disc_provider = 0;
+    DiscProvState &st = app.disc[app.disc_provider];
+    const float px = main_x + 18.0f;
+    const float py = top_h + 12.0f;
+    const float content_w = main_w - 36.0f;
+
+    // Provider tabs
+    const float gap = 6.0f;
+    float pw = (content_w - gap * 4.0f) / 5.0f;
+    if (pw > 150.0f) pw = 150.0f;
+    if (pw < 80.0f) pw = 80.0f;
+    for (int i = 0; i < 5; ++i) {
+        bool on = (app.disc_provider == i);
+        draw_button(app, D2D1::RectF(px + i * (pw + gap), py, px + i * (pw + gap) + pw, py + 30.0f),
+                    fb::disc::provider_label(i), HIT_DISC_PROV_BASE + i,
+                    on ? app.theme.accent : app.theme.card,
+                    on ? D2D1::ColorF(0xffffff) : app.theme.muted, !on, 7.0f);
+    }
+
+    // Search / filter row
+    const float ry = py + 40.0f;
+    const bool wallsflow = (app.disc_provider == fb::disc::Wallsflow);
+    if (!wallsflow) {
+        D2D1_RECT_F dq = D2D1::RectF(px, ry, px + 280.0f, ry + 32.0f);
+        draw_round_rect(app, dq, 8.0f, app.theme.card, true,
+                        (app.focus_box == 2) ? app.theme.accent : app.theme.border);
+        static const wchar_t *kHints[5] = {
+            L"Search Wallhaven (empty = top list)...", L"Search NASA videos (timelapse)...",
+            L"Search Wikimedia videos (empty = curated loops)...", L"Search MotionBGs...", L""
+        };
+        const wchar_t *hint = kHints[app.disc_provider];
+        draw_text(app, st.query[0] ? st.query : hint, app.fmt_small,
+                  D2D1::RectF(px + 12.0f, ry, px + 270.0f, ry + 32.0f),
+                  st.query[0] ? app.theme.text : app.theme.muted);
+        push_hit(app, dq, HIT_DISC_SEARCH_BOX);
+        draw_button(app, D2D1::RectF(px + 288.0f, ry, px + 384.0f, ry + 32.0f),
+                    st.loading ? L"..." : L"Search", HIT_DISC_SEARCH_BTN,
+                    app.theme.accent, D2D1::ColorF(0xffffff), false, 7.0f);
+        if (app.disc_provider == fb::disc::Wallhaven) {
+            float ox = px + 394.0f;
+            wchar_t sort_lbl[64];
+            swprintf(sort_lbl, 64, L"Sort: %s", kDiscSortLabels[st.sort_idx % 5]);
+            draw_button(app, D2D1::RectF(ox, ry, ox + 178.0f, ry + 32.0f), sort_lbl, HIT_DISC_SORT,
+                        app.theme.card, app.theme.text, true, 7.0f);
+            ox += 186.0f;
+            wchar_t res_lbl[64];
+            swprintf(res_lbl, 64, L"Min: %s", kDiscResLabels[st.res_idx % 4]);
+            draw_button(app, D2D1::RectF(ox, ry, ox + 112.0f, ry + 32.0f), res_lbl, HIT_DISC_RES,
+                        app.theme.card, app.theme.text, true, 7.0f);
+            ox += 120.0f;
+            if (ox + 110.0f < px + content_w) {
+                draw_button(app, D2D1::RectF(ox, ry, ox + 106.0f, ry + 32.0f), L"Hide Anime", HIT_DISC_HIDE_ANIME,
+                            st.hide_anime ? app.theme.accent : app.theme.card,
+                            st.hide_anime ? D2D1::ColorF(0xffffff) : app.theme.muted, !st.hide_anime, 7.0f);
+            }
+        }
+    } else {
+        draw_text(app, L"Wallsflow is browse-only: pick a wallpaper card and open its page to download it there.",
+                  app.fmt_small, D2D1::RectF(px, ry, px + content_w, ry + 32.0f), app.theme.muted);
+    }
+
+    // Info line + pager
+    const float ny = ry + 40.0f;
+    draw_text(app, st.loading ? L"Loading..." : (st.error[0] ? st.error : fb::disc::provider_note(app.disc_provider)),
+              app.fmt_small, D2D1::RectF(px, ny, px + content_w - 340.0f, ny + 22.0f),
+              st.error[0] ? app.theme.danger : app.theme.muted);
+    if (st.loaded) {
+        float nx = px + content_w - 332.0f;
+        draw_button(app, D2D1::RectF(nx, ny, nx + 56.0f, ny + 22.0f), L"< Prev", HIT_DISC_PREV,
+                    app.theme.card, st.page > 1 ? app.theme.text : app.theme.muted, true, 6.0f);
+        wchar_t page_lbl[80];
+        swprintf(page_lbl, 80, L"Page %d / %d", st.page, st.total_pages < 1 ? 1 : st.total_pages);
+        draw_text(app, page_lbl, app.fmt_small, D2D1::RectF(nx + 62.0f, ny, nx + 174.0f, ny + 22.0f), app.theme.text);
+        draw_button(app, D2D1::RectF(nx + 180.0f, ny, nx + 248.0f, ny + 22.0f), L"Next >", HIT_DISC_NEXT,
+                    app.theme.card, st.page < st.total_pages ? app.theme.text : app.theme.muted, true, 6.0f);
+        wchar_t cnt_lbl[80];
+        if (st.total_count > 0) swprintf(cnt_lbl, 80, L"%llu found", (unsigned long long)st.total_count);
+        else swprintf(cnt_lbl, 80, L"%d on page", st.count);
+        draw_text(app, cnt_lbl, app.fmt_small, D2D1::RectF(nx + 254.0f, ny, px + content_w, ny + 22.0f), app.theme.muted);
+    }
+
+    const float gy = ny + 30.0f;
+    app.rt->PushAxisAlignedClip(D2D1::RectF(main_x, gy, main_x + main_w, H), D2D1_ANTIALIAS_MODE_ALIASED);
+
+    if (st.loaded && st.count == 0) {
+        draw_text(app, st.error[0] ? L"Could not load this source" : L"No wallpapers found", app.fmt_head,
+                  D2D1::RectF(px, gy + 20.0f, px + content_w, gy + 48.0f), app.theme.text);
+        draw_button(app, D2D1::RectF(px, gy + 58.0f, px + 100.0f, gy + 90.0f), L"Retry", HIT_DISC_RETRY,
+                    app.theme.accent, D2D1::ColorF(0xffffff), false, 7.0f);
+    } else if (st.count > 0) {
+        const float ggap = 12.0f;
+        const float avail = content_w - 6.0f;
+        int cols = (int)((avail + ggap) / 214.0f);
+        if (cols < 2) cols = 2;
+        if (cols > 5) cols = 5;
+        const float cw = (avail - ggap * (float)(cols - 1)) / (float)cols;
+        const float thumb_h = cw * 0.5625f;
+        const float ch = thumb_h + 86.0f;
+        const int rows = (st.count + cols - 1) / cols;
+        const float total_h = rows * (ch + ggap) + 8.0f;
+        const float view_h = H - gy - 8.0f;
+        st.max_scroll_y = total_h > view_h ? total_h - view_h : 0.0f;
+        if (st.scroll_y > st.max_scroll_y) st.scroll_y = st.max_scroll_y;
+        if (st.scroll_y < 0.0f) st.scroll_y = 0.0f;
+
+        for (int i = 0; i < st.count; ++i) {
+            DiscUiItem &it = st.items[i];
+            int col = i % cols, row = i / cols;
+            float x = px + col * (cw + ggap);
+            float y = gy + 4.0f + row * (ch + ggap) - st.scroll_y;
+            if (y + ch < gy + 4.0f || y > H) continue;
+
+            if (!it.bmp && it.thumb_state == 0 && it.preview_url[0]) {
+                int inflight = 0;
+                for (int k = 0; k < st.count; ++k) if (st.items[k].thumb_state == 1) ++inflight;
+                if (inflight < 4) disc_request_thumb(app, app.disc_provider, i);
+            }
+
+            bool sel = (app.disc_sel == i);
+            bool hov = (app.hovered_hit == HIT_DISC_CARD_BASE + i);
+            D2D1_RECT_F cr = D2D1::RectF(x, y, x + cw, y + ch);
+            draw_round_rect(app, cr, 10.0f, hov ? app.theme.card_hov : app.theme.card, true,
+                            sel ? app.theme.accent : app.theme.border, sel ? 2.0f : 1.0f);
+            push_hit(app, cr, HIT_DISC_CARD_BASE + i);
+
+            D2D1_RECT_F trc = D2D1::RectF(x + 6.0f, y + 6.0f, x + cw - 6.0f, y + 6.0f + thumb_h);
+            if (it.bmp) {
+                app.rt->DrawBitmap(it.bmp, trc, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            } else {
+                draw_round_rect(app, trc, 7.0f, D2D1::ColorF(0.09f, 0.13f, 0.22f, 1.0f));
+                const wchar_t *ph = it.thumb_state == 1 ? L"..." : (it.video ? L"VIDEO" : L"IMAGE");
+                draw_text(app, ph, app.fmt_center, trc, app.theme.accent);
+            }
+            draw_round_rect(app, D2D1::RectF(trc.left + 6.0f, trc.top + 6.0f, trc.left + 52.0f, trc.top + 22.0f),
+                            8.0f, D2D1::ColorF(0, 0, 0, 0.62f));
+            draw_text(app, it.video ? L"Video" : L"Image", app.fmt_small,
+                      D2D1::RectF(trc.left + 11.0f, trc.top + 6.0f, trc.left + 52.0f, trc.top + 22.0f),
+                      D2D1::ColorF(0xffffff));
+            if (it.installed) {
+                draw_round_rect(app, D2D1::RectF(trc.right - 68.0f, trc.top + 6.0f, trc.right - 6.0f, trc.top + 22.0f),
+                                8.0f, D2D1::ColorF(0.05f, 0.28f, 0.15f, 0.92f));
+                draw_text(app, L"Installed", app.fmt_small,
+                          D2D1::RectF(trc.right - 64.0f, trc.top + 6.0f, trc.right - 8.0f, trc.top + 22.0f),
+                          D2D1::ColorF(0xa7f3d0));
+            }
+
+            draw_text(app, it.title, app.fmt_body,
+                      D2D1::RectF(x + 10.0f, y + thumb_h + 10.0f, x + cw - 10.0f, y + thumb_h + 28.0f),
+                      app.theme.text);
+            wchar_t meta[160];
+            if (it.resolution[0]) swprintf(meta, 160, L"%s  \u00B7  %s", it.author, it.resolution);
+            else swprintf(meta, 160, L"%s", it.author);
+            draw_text(app, meta, app.fmt_small,
+                      D2D1::RectF(x + 10.0f, y + thumb_h + 28.0f, x + cw - 10.0f, y + thumb_h + 44.0f),
+                      app.theme.muted);
+
+            const bool downloading = disc_is_same_downloading(app, it);
+            const wchar_t *act = downloading ? L"..." :
+                                 (it.installed ? L"Apply" : (_wcsicmp(it.source, L"wallsflow") == 0 ? L"Open Page" : L"Download"));
+            draw_button(app, D2D1::RectF(x + 10.0f, y + ch - 32.0f, x + 104.0f, y + ch - 8.0f), act,
+                        HIT_DISC_DL_BASE + i,
+                        it.installed ? app.theme.ok : app.theme.accent,
+                        it.installed ? D2D1::ColorF(0x0b0e14) : D2D1::ColorF(0xffffff), false, 6.0f);
+            wchar_t size_lbl[48] = {};
+            if (it.file_size_bytes > 0) {
+                swprintf(size_lbl, 48, L"%.1f MB", (double)it.file_size_bytes / (1024.0 * 1024.0));
+            } else if (wcslen(it.license) <= (size_t)((cw - 124.0f) / 6.6f)) {
+                fb::wcopy(size_lbl, 48, it.license);
+            }
+            if (size_lbl[0]) {
+                draw_text(app, size_lbl, app.fmt_small,
+                          D2D1::RectF(x + 110.0f, y + ch - 30.0f, x + cw - 8.0f, y + ch - 10.0f),
+                          app.theme.muted);
+            }
+        }
+    }
+    app.rt->PopAxisAlignedClip();
+}
+
+void paint_disc_inspector(UiApp &app, float W, float H, float insp_w) {
+    DiscProvState &st = app.disc[app.disc_provider];
+    if (app.disc_sel < 0 || app.disc_sel >= st.count) return;
+    DiscUiItem &it = st.items[app.disc_sel];
+
+    const float ix = W - insp_w;
+    app.brush->SetColor(app.theme.panel);
+    app.rt->FillRectangle(D2D1::RectF(ix, 0, W, H), app.brush);
+    app.brush->SetColor(app.theme.border);
+    app.rt->FillRectangle(D2D1::RectF(ix, 0, ix + 1, H), app.brush);
+
+    const float pad = 16.0f, bw = insp_w - pad * 2.0f;
+    D2D1_RECT_F prev = D2D1::RectF(ix + pad, 16, ix + pad + bw, 16 + bw * 0.5625f);
+    draw_round_rect(app, prev, 10.0f, app.theme.bg, true, app.theme.border);
+    if (!it.bmp && it.preview_url[0] && it.thumb_state == 0) {
+        // Selected while its card was scrolled off-screen: request the thumbnail now.
+        int inflight = 0;
+        for (int k = 0; k < st.count; ++k) if (st.items[k].thumb_state == 1) ++inflight;
+        if (inflight < 4) disc_request_thumb(app, app.disc_provider, app.disc_sel);
+    }
+    if (it.bmp) {
+        app.rt->DrawBitmap(it.bmp, prev, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    } else {
+        draw_text(app, it.video ? L"VIDEO" : L"IMAGE", app.fmt_center, prev, app.theme.accent);
+    }
+
+    float y = prev.bottom + 10.0f;
+    draw_text(app, it.title, app.fmt_head, D2D1::RectF(ix + pad, y, W - pad, y + 24), app.theme.text);
+    y += 24.0f;
+
+    // Chips: type, resolution, size
+    {
+        wchar_t chips[200] = {};
+        swprintf(chips, 200, L"%s%s%s%s%s", it.video ? L"Video" : L"Image",
+                 it.resolution[0] ? L"  \u00B7  " : L"", it.resolution,
+                 it.file_size_bytes > 0 ? L"  \u00B7  " : L"", L"");
+        if (it.file_size_bytes > 0) {
+            wchar_t sz[48];
+            swprintf(sz, 48, L"%.1f MB", (double)it.file_size_bytes / (1024.0 * 1024.0));
+            wcscat_s(chips, 200, sz);
+        }
+        draw_text(app, chips, app.fmt_small, D2D1::RectF(ix + pad, y, W - pad, y + 18), app.theme.muted);
+        y += 20.0f;
+    }
+    {
+        wchar_t sub[300];
+        swprintf(sub, 300, L"%s  \u00B7  %s", it.author, it.license);
+        draw_text(app, sub, app.fmt_small, D2D1::RectF(ix + pad, y, W - pad, y + 18), app.theme.muted);
+        y += 20.0f;
+    }
+    if (it.description[0]) {
+        D2D1_RECT_F dr = D2D1::RectF(ix + pad, y, W - pad, y + 86.0f);
+        app.brush->SetColor(app.theme.text);
+        app.rt->DrawTextW(it.description, (UINT32)wcslen(it.description), app.fmt_wrap, &dr, app.brush,
+                          D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        y += 92.0f;
+    }
+
+    // Primary action + source buttons
+    const bool downloading = disc_is_same_downloading(app, it);
+    const wchar_t *primary = downloading ? L"Downloading..." :
+        (it.installed ? L"Apply Installed Wallpaper" :
+         (_wcsicmp(it.source, L"wallsflow") == 0 ? L"Open on Wallsflow" : L"Download & Apply"));
+    draw_button(app, D2D1::RectF(ix + pad, y, W - pad, y + 36.0f), primary, HIT_DISC_INSP_ACTION,
+                it.installed ? app.theme.ok : app.theme.accent,
+                it.installed ? D2D1::ColorF(0x0b0e14) : D2D1::ColorF(0xffffff), false, 8.0f);
+    y += 44.0f;
+    if (it.source_url[0]) {
+        draw_button(app, D2D1::RectF(ix + pad, y, ix + pad + bw * 0.5f - 4.0f, y + 30.0f), L"Open Source Page",
+                    HIT_DISC_INSP_SOURCE, app.theme.card, app.theme.text, true, 7.0f);
+    }
+    {
+        wchar_t idlbl[140];
+        swprintf(idlbl, 140, L"ID: %s", it.id);
+        draw_text(app, idlbl, app.fmt_small, D2D1::RectF(ix + pad + bw * 0.5f + 4.0f, y, W - pad, y + 30.0f),
+                  app.theme.muted);
+    }
+    y += 40.0f;
+
+    // Download progress
+    if (downloading && app.disc_dl) {
+        LONG stage = app.disc_dl->stage;
+        LONG pct = app.disc_dl->percent;
+        LONG64 got = InterlockedCompareExchange64(&app.disc_dl->downloaded, 0, 0);
+        LONG64 total = InterlockedCompareExchange64(&app.disc_dl->total, 0, 0);
+        const wchar_t *stext = stage == 0 ? L"Connecting..." :
+                               stage == 1 ? L"Downloading wallpaper..." : L"Finalizing & launching...";
+        draw_text(app, stext, app.fmt_small, D2D1::RectF(ix + pad, y, W - pad, y + 18), app.theme.text);
+        y += 20.0f;
+        draw_round_rect(app, D2D1::RectF(ix + pad, y, W - pad, y + 8.0f), 4.0f, app.theme.border);
+        float frac = (total > 0) ? (float)((double)got / (double)total) : 0.0f;
+        if (frac > 1.0f) frac = 1.0f;
+        if (frac > 0.01f) {
+            draw_round_rect(app, D2D1::RectF(ix + pad, y, ix + pad + bw * frac, y + 8.0f), 4.0f, app.theme.accent);
+        }
+        y += 14.0f;
+        wchar_t bytes[96];
+        if (total > 0) swprintf(bytes, 96, L"%d%%  \u00B7  %.1f / %.1f MB", (int)pct,
+                                (double)got / (1024.0 * 1024.0), (double)total / (1024.0 * 1024.0));
+        else swprintf(bytes, 96, L"%.1f MB downloaded", (double)got / (1024.0 * 1024.0));
+        draw_text(app, bytes, app.fmt_small, D2D1::RectF(ix + pad, y, W - pad, y + 18), app.theme.muted);
+        y += 24.0f;
+    }
+
+    // Tags
+    wchar_t tags[256];
+    fb::wcopy(tags, 256, it.tags);
+    size_t s0 = 0;
+    float tx = ix + pad;
+    for (int k = 0; k < 8 && s0 < wcslen(tags); ++k) {
+        wchar_t *bar = wcschr(tags + s0, L'|');
+        if (bar) *bar = L'\0';
+        const wchar_t *tag = tags + s0;
+        if (tag[0]) {
+            float tw = 26.0f + 7.0f * (float)wcslen(tag);
+            if (tw > 150.0f) tw = 150.0f;
+            if (tx + tw > W - pad) break;
+            draw_round_rect(app, D2D1::RectF(tx, y, tx + tw, y + 22.0f), 11.0f, app.theme.card, true, app.theme.border);
+            draw_text(app, tag, app.fmt_small, D2D1::RectF(tx + 8.0f, y, tx + tw - 4.0f, y + 22.0f), app.theme.muted);
+            tx += tw + 6.0f;
+        }
+        if (!bar) break;
+        s0 = (size_t)(bar - tags) + 1;
+    }
 }
 
 void apply_slider_value(UiApp &app, int idx, float norm) {
@@ -1040,7 +1793,9 @@ void paint_app(UiApp &app) {
     app.rt->Clear(app.theme.bg);
 
     float side_w = 210.0f;
-    float insp_w = (app.selected_idx >= 0 && app.screen == Screen::Library) ? 296.0f : 0.0f;
+    const bool disc_has_sel = (app.screen == Screen::Discover && app.disc_sel >= 0 &&
+                               app.disc_sel < app.disc[app.disc_provider].count);
+    float insp_w = ((app.selected_idx >= 0 && app.screen == Screen::Library) || disc_has_sel) ? 296.0f : 0.0f;
     float top_h  = 60.0f;
     float main_x = side_w;
     float main_w = W - side_w - insp_w;
@@ -1056,7 +1811,7 @@ void paint_app(UiApp &app) {
     draw_round_rect(app, D2D1::RectF(16, 16, 46, 46), 8.0f, app.theme.accent);
     draw_text(app, L"FB", app.fmt_center, D2D1::RectF(16, 16, 46, 46), D2D1::ColorF(0xffffff));
     draw_text(app, L"frame-blood", app.fmt_head, D2D1::RectF(56, 14, side_w - 10, 34), app.theme.text);
-    draw_text(app, L"v0.2.0 · Native GPU", app.fmt_small, D2D1::RectF(56, 33, side_w - 10, 49), app.theme.muted);
+    draw_text(app, L"v0.3.2 · Native GPU", app.fmt_small, D2D1::RectF(56, 33, side_w - 10, 49), app.theme.muted);
 
     const wchar_t *nav_labels[5] = { tr.nav_lib, tr.nav_disc, tr.nav_np, tr.nav_disp, tr.nav_set };
     for (int i = 0; i < 5; ++i) {
@@ -1084,9 +1839,9 @@ void paint_app(UiApp &app) {
     D2D1_RECT_F mini = D2D1::RectF(12, H - 96, side_w - 12, H - 12);
     draw_round_rect(app, mini, 9.0f, app.theme.card, true, app.theme.border);
     const wchar_t *mtitle = (app.active_idx >= 0) ? app.items[app.active_idx].title : L"Idle";
-    const wchar_t *mstat = app.worker.proc ? (app.active_state.paused ? L"Paused" : L"Playing") : L"No wallpaper";
+    const wchar_t *mstat = app.worker_count > 0 ? (app.active_state.paused ? L"Paused" : L"Playing") : L"No wallpaper";
     draw_text(app, mstat, app.fmt_small, D2D1::RectF(22, H - 88, side_w - 22, H - 70),
-              app.worker.proc ? (app.active_state.paused ? app.theme.muted : app.theme.ok) : app.theme.muted);
+              app.worker_count > 0 ? (app.active_state.paused ? app.theme.muted : app.theme.ok) : app.theme.muted);
     draw_text(app, mtitle, app.fmt_body, D2D1::RectF(22, H - 71, side_w - 22, H - 51), app.theme.text);
     draw_button(app, D2D1::RectF(20, H - 46, 100, H - 20),
                 app.active_state.paused ? tr.resume : tr.pause, HIT_MINI_PAUSE,
@@ -1213,38 +1968,7 @@ void paint_app(UiApp &app) {
             }
         }
     } else if (app.screen == Screen::Discover) {
-        float px = main_x + 20, py = top_h + 18;
-        const wchar_t *pnames[3] = { L"Wallhaven 4K", L"NASA Live", L"Wikimedia" };
-        for (int i = 0; i < 3; ++i) {
-            bool on = (app.disc_provider == i);
-            draw_button(app, D2D1::RectF(px + i * 124, py, px + i * 124 + 116, py + 32), pnames[i],
-                        HIT_DISC_PROV_BASE + i, on ? app.theme.accent : app.theme.card,
-                        on ? D2D1::ColorF(0xffffff) : app.theme.muted, !on);
-        }
-        D2D1_RECT_F dq = D2D1::RectF(px, py + 44, px + 300, py + 76);
-        draw_round_rect(app, dq, 8.0f, app.theme.card, true,
-                        (app.focus_box == 2) ? app.theme.accent : app.theme.border);
-        draw_text(app, app.disc_query, app.fmt_body, D2D1::RectF(px + 12, py + 44, px + 292, py + 76), app.theme.text);
-        push_hit(app, dq, HIT_DISC_SEARCH_BOX);
-        draw_button(app, D2D1::RectF(px + 312, py + 44, px + 420, py + 76),
-                    app.disc_loading ? L"..." : L"Search", HIT_DISC_SEARCH_BTN,
-                    app.theme.accent, D2D1::ColorF(0xffffff));
-
-        float gy = py + 94;
-        for (int i = 0; i < app.disc_count && i < 12; ++i) {
-            int col = i % 3, row = i / 3;
-            float cw = (main_w - 68) / 3.0f;
-            float x = px + col * (cw + 14);
-            float y = gy + row * 92.0f;
-            if (y + 82 > H) break;
-            draw_round_rect(app, D2D1::RectF(x, y, x + cw, y + 80), 9.0f, app.theme.card, true, app.theme.border);
-            draw_text(app, app.disc_items[i].title, app.fmt_body, D2D1::RectF(x + 12, y + 10, x + cw - 12, y + 32), app.theme.text);
-            draw_text(app, app.disc_items[i].meta, app.fmt_small, D2D1::RectF(x + 12, y + 30, x + cw - 12, y + 46), app.theme.muted);
-            if (app.disc_items[i].url[0]) {
-                draw_button(app, D2D1::RectF(x + 12, y + 48, x + 112, y + 72), L"Download",
-                            HIT_DISC_DL_BASE + i, app.theme.accent, D2D1::ColorF(0xffffff), false, 6.0f);
-            }
-        }
+        paint_discover(app, main_x, main_w, top_h, H);
     } else if (app.screen == Screen::NowPlaying) {
         float cx = main_x + main_w * 0.5f;
         float cy = top_h + 150;
@@ -1275,14 +1999,19 @@ void paint_app(UiApp &app) {
     } else if (app.screen == Screen::Displays) {
         float px = main_x + 24, py = top_h + 22;
         draw_text(app, tr.nav_disp, app.fmt_title, D2D1::RectF(px, py, px + 300, py + 34), app.theme.text);
-        const wchar_t *modes[3] = { L"Per-Display", L"Clone", L"Span" };
+        const wchar_t *modes[3] = { L"Per-Display", L"Both Screens", L"Span" };
         for (int i = 0; i < 3; ++i) {
             bool on = (app.settings.span_mode == i);
-            draw_button(app, D2D1::RectF(px + i * 124, py + 44, px + i * 124 + 114, py + 76), modes[i],
+            draw_button(app, D2D1::RectF(px + i * 148, py + 44, px + i * 148 + 140, py + 76), modes[i],
                         HIT_DISP_MODE_BASE + i, on ? app.theme.accent : app.theme.card,
                         on ? D2D1::ColorF(0xffffff) : app.theme.muted, !on);
         }
-        float my = py + 96;
+        const wchar_t *mode_desc =
+            (app.settings.span_mode == 1) ? L"Both Screens: every connected display plays this wallpaper at its own resolution." :
+            (app.settings.span_mode == 2) ? L"Span: one wallpaper window stretched across all displays." :
+                                            L"Per-Display: apply the wallpaper to the selected display only.";
+        draw_text(app, mode_desc, app.fmt_small, D2D1::RectF(px, py + 82, main_x + main_w - 24, py + 100), app.theme.muted);
+        float my = py + 108;
         for (int i = 0; i < app.mon_count; ++i) {
             const MonInfo &m = app.monitors[i];
             bool sel = (i == app.selected_mon);
@@ -1336,8 +2065,10 @@ void paint_app(UiApp &app) {
 
     app.rt->PopAxisAlignedClip();
 
-    // 4. Right Inspector Panel (when Library item selected)
-    if (insp_w > 0.0f && app.selected_idx >= 0) {
+    // 4. Right Inspector Panel (Library item or Discover source item selected)
+    if (insp_w > 0.0f && app.screen == Screen::Discover) {
+        paint_disc_inspector(app, W, H, insp_w);
+    } else if (insp_w > 0.0f && app.selected_idx >= 0) {
         LibItem &it = app.items[app.selected_idx];
         float ix = W - insp_w;
         app.brush->SetColor(app.theme.panel);
@@ -1524,7 +2255,7 @@ void handle_click(UiApp &app, int id, float x, const D2D1_RECT_F &rc) {
         app.screen = (Screen)(id - HIT_NAV_BASE);
         app.scroll_y = 0.0f;
         if (app.screen == Screen::Displays) refresh_monitors(app);
-        if (app.screen == Screen::Discover && app.disc_count == 0 && !app.disc_loading) trigger_discover(app);
+        if (app.screen == Screen::Discover) { app.disc_sel = -1; disc_on_enter(app); }
         app.dirty = true;
         return;
     }
@@ -1604,7 +2335,7 @@ void handle_click(UiApp &app, int id, float x, const D2D1_RECT_F &rc) {
         return;
     }
     if (id == HIT_INSP_TRY60 && app.selected_idx >= 0) {
-        fb::wcopy(app.trial_prev_path, MAX_PATH * 2, app.worker.path);
+        fb::wcopy(app.trial_prev_path, MAX_PATH * 2, app.active_path);
         if (launch_worker(app, app.items[app.selected_idx].path, true)) {
             app.trial_active = true;
             app.trial_end_ms = GetTickCount() + 60000u;
@@ -1613,7 +2344,7 @@ void handle_click(UiApp &app, int id, float x, const D2D1_RECT_F &rc) {
     }
     if (id == HIT_KEEP_TRIAL) {
         app.trial_active = false;
-        fb::wcopy(app.settings.last_wallpaper, MAX_PATH * 2, app.worker.path);
+        fb::wcopy(app.settings.last_wallpaper, MAX_PATH * 2, app.active_path);
         fb::save_settings(app.settings_path, app.settings);
         set_status(app, L"Wallpaper kept!");
         return;
@@ -1641,34 +2372,80 @@ void handle_click(UiApp &app, int id, float x, const D2D1_RECT_F &rc) {
         set_status(app, L"Removed from library");
         return;
     }
-    if (id >= HIT_DISC_PROV_BASE && id < HIT_DISC_PROV_BASE + 3) {
+    if (id >= HIT_DISC_PROV_BASE && id < HIT_DISC_PROV_BASE + 5) {
         app.disc_provider = id - HIT_DISC_PROV_BASE;
-        trigger_discover(app);
+        app.disc_sel = -1;
+        disc_on_enter(app);
+        app.dirty = true;
         return;
     }
-    if (id == HIT_DISC_SEARCH_BTN) { trigger_discover(app); return; }
-    if (id >= HIT_DISC_DL_BASE && id < HIT_DISC_DL_BASE + app.disc_count) {
-        const DiscItem &di = app.disc_items[id - HIT_DISC_DL_BASE];
-        if (!di.url[0]) return;
-        DownloadReq *dr = (DownloadReq *)calloc(1, sizeof(DownloadReq));
-        if (!dr) return;
-        dr->hwnd = app.hwnd;
-        fb::wcopy(dr->url, 512, di.url);
-        fb::wcopy(dr->title, 160, di.title);
-        fb::ensure_dir_recursive(app.downloads_dir);
-        swprintf(dr->out_path, MAX_PATH * 2, L"%s\\%s", app.downloads_dir, di.id);
-        if (!fb::w_ends_with_ci(dr->out_path, L".jpg") && !fb::w_ends_with_ci(dr->out_path, L".png")) {
-            wcscat_s(dr->out_path, MAX_PATH * 2, L".jpg");
+    if (id == HIT_DISC_SEARCH_BTN) {
+        if (app.disc_provider >= 0 && app.disc_provider < 5) app.disc[app.disc_provider].page = 1;
+        disc_trigger_fetch(app);
+        return;
+    }
+    if (id == HIT_DISC_RETRY) {
+        disc_trigger_fetch(app);
+        return;
+    }
+    if (id == HIT_DISC_SORT) {
+        DiscProvState &st = app.disc[app.disc_provider];
+        st.sort_idx = (st.sort_idx + 1) % 5;
+        st.page = 1;
+        disc_trigger_fetch(app);
+        return;
+    }
+    if (id == HIT_DISC_RES) {
+        DiscProvState &st = app.disc[app.disc_provider];
+        st.res_idx = (st.res_idx + 1) % 4;
+        st.page = 1;
+        disc_trigger_fetch(app);
+        return;
+    }
+    if (id == HIT_DISC_HIDE_ANIME) {
+        DiscProvState &st = app.disc[app.disc_provider];
+        st.hide_anime = !st.hide_anime;
+        st.page = 1;
+        disc_trigger_fetch(app);
+        return;
+    }
+    if (id == HIT_DISC_PREV || id == HIT_DISC_NEXT) {
+        DiscProvState &st = app.disc[app.disc_provider];
+        if (id == HIT_DISC_PREV && st.page > 1) { st.page--; st.scroll_y = 0.0f; app.disc_sel = -1; disc_trigger_fetch(app); }
+        else if (id == HIT_DISC_NEXT && st.page < st.total_pages) { st.page++; st.scroll_y = 0.0f; app.disc_sel = -1; disc_trigger_fetch(app); }
+        return;
+    }
+    if (id == HIT_DISC_INSP_ACTION) {
+        disc_primary_action(app, app.disc_provider, app.disc_sel);
+        return;
+    }
+    if (id == HIT_DISC_INSP_SOURCE) {
+        DiscProvState &st = app.disc[app.disc_provider];
+        if (app.disc_sel >= 0 && app.disc_sel < st.count && st.items[app.disc_sel].source_url[0]) {
+            ShellExecuteW(app.hwnd, L"open", st.items[app.disc_sel].source_url, nullptr, nullptr, SW_SHOWNORMAL);
         }
-        set_status(app, L"Downloading wallpaper...");
-        HANDLE th = CreateThread(nullptr, 0, download_worker_proc, dr, 0, nullptr);
-        if (th) CloseHandle(th);
-        else free(dr);
+        return;
+    }
+    if (id >= HIT_DISC_CARD_BASE && id < HIT_DISC_CARD_BASE + app.disc[app.disc_provider].count) {
+        int idx = id - HIT_DISC_CARD_BASE;
+        app.disc_sel = (app.disc_sel == idx) ? -1 : idx;
+        app.dirty = true;
+        return;
+    }
+    if (id >= HIT_DISC_DL_BASE && id < HIT_DISC_DL_BASE + app.disc[app.disc_provider].count) {
+        disc_primary_action(app, app.disc_provider, id - HIT_DISC_DL_BASE);
         return;
     }
     if (id >= HIT_DISP_MODE_BASE && id < HIT_DISP_MODE_BASE + 3) {
-        app.settings.span_mode = id - HIT_DISP_MODE_BASE;
-        fb::save_settings(app.settings_path, app.settings);
+        int mode = id - HIT_DISP_MODE_BASE;
+        if (app.settings.span_mode != mode) {
+            app.settings.span_mode = mode;
+            fb::save_settings(app.settings_path, app.settings);
+            // Re-launch the active wallpaper with the new display mode right away.
+            if (app.active_path[0] && fb::file_exists(app.active_path)) {
+                launch_worker(app, app.active_path, false);
+            }
+        }
         app.dirty = true;
         return;
     }
@@ -1757,35 +2534,92 @@ LRESULT CALLBACK ui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             restore_from_tray(*app);
             return 0;
         case fb::WM_FB_DISCOVER:
-            draw_discover_thread_result(*app, (const char *)lp, (int)wp);
-            free((char *)lp);
+            disc_apply_page(*app, (DiscFetchReply *)lp);
             return 0;
-        case fb::WM_FB_DOWNLOAD:
-            if (wp == 1 && lp) {
-                wchar_t *p = (wchar_t *)lp;
-                add_library_item(*app, p, nullptr, p, L"Discover", fb::detect_media_type(p));
+        case WM_FB_DISC_THUMB: {
+            DiscThumbReply *rep = (DiscThumbReply *)lp;
+            if (rep) {
+                if (rep->provider >= 0 && rep->provider < 5) {
+                    DiscProvState &st = app->disc[rep->provider];
+                    if (rep->gen == st.gen && rep->index >= 0 && rep->index < st.count) {
+                        DiscUiItem &it = st.items[rep->index];
+                        if (it.thumb_state == 1) {
+                            if (rep->ok) {
+                                it.bmp = load_bitmap_from_file(*app, rep->cache_path.c_str(), 360, 240);
+                                it.thumb_state = it.bmp ? 2 : 3;
+                            } else {
+                                it.thumb_state = 3;
+                            }
+                        }
+                    }
+                }
+                delete rep;
+                app->dirty = true;
+            }
+            return 0;
+        }
+        case fb::WM_FB_DOWNLOAD: {
+            DiscDownloadReply *rep = (DiscDownloadReply *)lp;
+            if (!rep) return 0;
+            if (rep->result.ok) {
+                wchar_t title[200] = {};
+                fb::utf8_to_w(rep->item.title.c_str(), title, 200);
+                wchar_t preview[MAX_PATH * 2] = {};
+                if (!rep->result.preview_path.empty()) {
+                    fb::wcopy(preview, MAX_PATH * 2, rep->result.preview_path.c_str());
+                }
+                add_library_item(*app, rep->result.media_path.c_str(), title[0] ? title : nullptr,
+                                 preview[0] ? preview : nullptr, L"Discover",
+                                 rep->item.wallpaper_type == "Image" ? fb::MediaType::Image
+                                                                     : fb::MediaType::Video);
                 save_library_json(*app);
                 rebuild_filter(*app);
-                set_status(*app, L"Downloaded & added to Library!");
+                std::wstring idw = fb::disc::widen(rep->item.id);
+                for (int p = 0; p < 5; ++p) {
+                    for (int i = 0; i < app->disc[p].count; ++i) {
+                        if (_wcsicmp(app->disc[p].items[i].id, idw.c_str()) == 0) {
+                            app->disc[p].items[i].installed = true;
+                        }
+                    }
+                }
+                launch_worker(*app, rep->result.media_path.c_str(), false);
+                set_status(*app, L"Downloaded & applied to desktop!");
+            } else if (rep->result.browse_only) {
+                std::wstring url = fb::disc::widen(rep->item.source_url);
+                if (!url.empty()) ShellExecuteW(app->hwnd, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             } else {
-                set_status(*app, L"Download failed");
+                std::wstring ew = fb::disc::widen(rep->result.error);
+                wchar_t msg[256];
+                swprintf(msg, 256, L"Download failed: %s", ew.c_str());
+                set_status(*app, msg, 6000);
             }
-            free((void *)lp);
+            delete rep;
+            app->dirty = true;
             return 0;
+        }
         case WM_DPICHANGED: {
             UINT dpi = HIWORD(wp);
             app->dpi_scale = (float)dpi / 96.0f;
             RECT *nr = (RECT *)lp;
             SetWindowPos(hwnd, nullptr, nr->left, nr->top, nr->right - nr->left, nr->bottom - nr->top,
                          SWP_NOZORDER | SWP_NOACTIVATE);
-            if (app->rt) app->rt->SetDpi((float)dpi, (float)dpi);
+            if (app->rt) {
+                app->rt->SetDpi((float)dpi, (float)dpi);
+                RECT crc = {};
+                GetClientRect(hwnd, &crc);
+                app->rt->Resize(D2D1::SizeU(ui_px_to_dip(*app, crc.right - crc.left),
+                                            ui_px_to_dip(*app, crc.bottom - crc.top)));
+            }
             app->dirty = true;
             return 0;
         }
         case WM_SIZE:
             if (app->rt && wp != SIZE_MINIMIZED) {
                 UINT nw = LOWORD(lp), nh = HIWORD(lp);
-                if (nw > 0 && nh > 0) app->rt->Resize(D2D1::SizeU(nw, nh));
+                if (nw > 0 && nh > 0) {
+                    // HwndRenderTarget dimensions are DIPs; client rect is physical pixels.
+                    app->rt->Resize(D2D1::SizeU(ui_px_to_dip(*app, (int)nw), ui_px_to_dip(*app, (int)nh)));
+                }
                 app->dirty = true;
             }
             return 0;
@@ -1849,15 +2683,23 @@ LRESULT CALLBACK ui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_MOUSEWHEEL: {
             short delta = (short)HIWORD(wp);
-            app->scroll_y -= (float)delta * 0.45f;
-            if (app->scroll_y < 0.0f) app->scroll_y = 0.0f;
-            if (app->scroll_y > app->max_scroll_y) app->scroll_y = app->max_scroll_y;
+            if (app->screen == Screen::Discover) {
+                DiscProvState &st = app->disc[app->disc_provider];
+                st.scroll_y -= (float)delta * 0.45f;
+                if (st.scroll_y < 0.0f) st.scroll_y = 0.0f;
+                if (st.scroll_y > st.max_scroll_y) st.scroll_y = st.max_scroll_y;
+            } else {
+                app->scroll_y -= (float)delta * 0.45f;
+                if (app->scroll_y < 0.0f) app->scroll_y = 0.0f;
+                if (app->scroll_y > app->max_scroll_y) app->scroll_y = app->max_scroll_y;
+            }
             app->dirty = true;
             return 0;
         }
         case WM_CHAR: {
             if (app->focus_box == 0) return 0;
-            wchar_t *buf = (app->focus_box == 1) ? app->search : app->disc_query;
+            DiscProvState &cst = app->disc[app->disc_provider];
+            wchar_t *buf = (app->focus_box == 1) ? app->search : cst.query;
             size_t len = wcslen(buf);
             if (wp == 8) { // Backspace
                 if (len > 0) buf[len - 1] = L'\0';
@@ -1865,7 +2707,7 @@ LRESULT CALLBACK ui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (app->focus_box == 1) buf[0] = L'\0';
                 app->focus_box = 0;
             } else if (wp == 13) { // Enter
-                if (app->focus_box == 2) trigger_discover(*app);
+                if (app->focus_box == 2) { cst.page = 1; disc_trigger_fetch(*app); }
                 app->focus_box = 0;
             } else if (wp == 22) { // Ctrl+V
                 if (OpenClipboard(hwnd)) {
@@ -1881,6 +2723,7 @@ LRESULT CALLBACK ui_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 buf[len + 1] = L'\0';
             }
             if (app->focus_box == 1) { app->scroll_y = 0.0f; rebuild_filter(*app); }
+            if (app->focus_box == 2) { cst.scroll_y = 0.0f; }
             app->dirty = true;
             return 0;
         }
@@ -1914,6 +2757,12 @@ bool init_dwrite_formats(UiApp &app) {
                                  DWRITE_FONT_STRETCH_NORMAL, 11.5f, L"", &app.fmt_small);
     app.dwrite->CreateTextFormat(font, nullptr, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_STYLE_NORMAL,
                                  DWRITE_FONT_STRETCH_NORMAL, 12.5f, L"", &app.fmt_center);
+    app.dwrite->CreateTextFormat(font, nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+                                 DWRITE_FONT_STRETCH_NORMAL, 12.5f, L"", &app.fmt_wrap);
+    if (app.fmt_wrap) {
+        app.fmt_wrap->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        app.fmt_wrap->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    }
 
     IDWriteTextFormat *all[5] = { app.fmt_title, app.fmt_head, app.fmt_body, app.fmt_small, app.fmt_center };
     for (int i = 0; i < 5; ++i) {
@@ -1932,6 +2781,7 @@ void cleanup_app(UiApp &app) {
     if (app.tray) { fb_tray_destroy(app.tray); app.tray = nullptr; }
     if (app.job) { fb_job_destroy(app.job); app.job = nullptr; }
     release_render_resources(app);
+    safe_release(app.fmt_wrap);
     safe_release(app.fmt_center);
     safe_release(app.fmt_small);
     safe_release(app.fmt_body);
@@ -1942,7 +2792,9 @@ void cleanup_app(UiApp &app) {
     safe_release(app.d2d_factory);
     free(app.items);
     free(app.visible);
-    free(app.disc_items);
+    for (int p = 0; p < 5; ++p) disc_free_items(app.disc[p]);
+    disc_dl_release(app.disc_dl);
+    app.disc_dl = nullptr;
     free(app.hits);
     if (app.hwnd) { DestroyWindow(app.hwnd); app.hwnd = nullptr; }
     CoUninitialize();
@@ -1960,15 +2812,53 @@ extern "C" int fb_ui_run_interactive(HINSTANCE hinst, int argc, wchar_t **argv) 
 
     bool start_tray = false;
     wchar_t cli_lib[MAX_PATH * 2] = {};
+    wchar_t apply_test_path[MAX_PATH * 2] = {};
+    wchar_t apply_test_out[MAX_PATH * 2] = {};
+    int apply_test_sec = 4;
+    int cli_mode_override = -1;
+    int cli_screen = -1;
+    int cli_provider = -1;
+    int cli_disc_select = -1;
+    int cli_disc_autodl = -1;
+    int gui_hold_sec = 0;
+    wchar_t gui_hold_out[MAX_PATH * 2] = {};
+    int win_pos_x = -99999, win_pos_y = -99999;
+    int probe_provider = -1;
+    wchar_t probe_out[MAX_PATH * 2] = {};
+    std::string probe_search, probe_sort, probe_res;
+    bool probe_hide_anime = false;
+    int probe_page = 1;
     for (int i = 1; i < argc; ++i) {
         if (wcscmp(argv[i], L"--gui-smoke") == 0) app.gui_smoke = true;
         else if (wcscmp(argv[i], L"--tray") == 0 || wcscmp(argv[i], L"--minimized") == 0) start_tray = true;
         else if (wcscmp(argv[i], L"--library") == 0 && i + 1 < argc) fb::wcopy(cli_lib, MAX_PATH * 2, argv[++i]);
+        else if (wcscmp(argv[i], L"--apply-test") == 0 && i + 1 < argc) fb::wcopy(apply_test_path, MAX_PATH * 2, argv[++i]);
+        else if (wcscmp(argv[i], L"--apply-test-out") == 0 && i + 1 < argc) fb::wcopy(apply_test_out, MAX_PATH * 2, argv[++i]);
+        else if (wcscmp(argv[i], L"--apply-test-sec") == 0 && i + 1 < argc) apply_test_sec = _wtoi(argv[++i]);
+        else if (wcscmp(argv[i], L"--display-mode") == 0 && i + 1 < argc) cli_mode_override = _wtoi(argv[++i]);
+        else if (wcscmp(argv[i], L"--start-screen") == 0 && i + 1 < argc) cli_screen = _wtoi(argv[++i]);
+        else if (wcscmp(argv[i], L"--start-provider") == 0 && i + 1 < argc) cli_provider = _wtoi(argv[++i]);
+        else if (wcscmp(argv[i], L"--discover-select") == 0 && i + 1 < argc) cli_disc_select = _wtoi(argv[++i]);
+        else if (wcscmp(argv[i], L"--discover-autodl") == 0 && i + 1 < argc) cli_disc_autodl = _wtoi(argv[++i]);
+        else if (wcscmp(argv[i], L"--gui-hold") == 0 && i + 1 < argc) gui_hold_sec = _wtoi(argv[++i]);
+        else if (wcscmp(argv[i], L"--gui-hold-out") == 0 && i + 1 < argc) fb::wcopy(gui_hold_out, MAX_PATH * 2, argv[++i]);
+        else if (wcscmp(argv[i], L"--window-pos") == 0 && i + 1 < argc) {
+            long px2 = 0, py2 = 0;
+            if (swscanf_s(argv[++i], L"%ld,%ld", &px2, &py2) == 2) { win_pos_x = (int)px2; win_pos_y = (int)py2; }
+        }
+        else if (wcscmp(argv[i], L"--probe-discover") == 0 && i + 1 < argc) probe_provider = _wtoi(argv[++i]);
+        else if (wcscmp(argv[i], L"--probe-out") == 0 && i + 1 < argc) fb::wcopy(probe_out, MAX_PATH * 2, argv[++i]);
+        else if (wcscmp(argv[i], L"--search") == 0 && i + 1 < argc) probe_search = fb::disc::narrow(argv[++i]);
+        else if (wcscmp(argv[i], L"--sort") == 0 && i + 1 < argc) probe_sort = fb::disc::narrow(argv[++i]);
+        else if (wcscmp(argv[i], L"--res") == 0 && i + 1 < argc) probe_res = fb::disc::narrow(argv[++i]);
+        else if (wcscmp(argv[i], L"--hide-anime") == 0) probe_hide_anime = true;
+        else if (wcscmp(argv[i], L"--page") == 0 && i + 1 < argc) probe_page = _wtoi(argv[++i]);
     }
+    const bool test_mode = apply_test_path[0] != 0 || probe_provider >= 0;
 
-    // Single-instance check (skipped during --gui-smoke).
+    // Single-instance check (skipped during --gui-smoke / headless test modes).
     HANDLE single_mtx = nullptr;
-    if (!app.gui_smoke) {
+    if (!app.gui_smoke && !test_mode) {
         single_mtx = CreateMutexW(nullptr, FALSE, L"Local\\frame-blood-ui-singleton");
         if (single_mtx && GetLastError() == ERROR_ALREADY_EXISTS) {
             HWND existing = FindWindowW(L"FrameBloodManagerWnd", nullptr);
@@ -1993,6 +2883,66 @@ extern "C" int fb_ui_run_interactive(HINSTANCE hinst, int argc, wchar_t **argv) 
     app.active_state.pause_maximized = app.settings.pause_maximized;
     app.active_state.pause_battery = app.settings.pause_battery;
     refresh_monitors(app);
+    if (cli_mode_override >= 0 && cli_mode_override <= 2) app.settings.span_mode = cli_mode_override;
+
+    // Headless: probe one Discover provider and write a text report (parser smoke test).
+    if (probe_provider >= 0) {
+        fb::disc::Query q;
+        q.provider = probe_provider;
+        q.search = probe_search;
+        q.sort = probe_sort;
+        q.resolution = probe_res;
+        q.hide_anime = probe_hide_anime;
+        q.page = probe_page < 1 ? 1 : probe_page;
+        std::vector<std::string> installed = fb::disc::list_installed(app.downloads_dir);
+        fb::disc::PageResult page = fb::disc::fetch_page(q, installed);
+        FILE *fp = nullptr;
+        bool have_file = probe_out[0] && _wfopen_s(&fp, probe_out, L"wb") == 0 && fp;
+        if (have_file) {
+            fprintf(fp, "source=%s page=%d total_pages=%d total_count=%llu items=%zu error=%s\n",
+                    page.source.c_str(), page.page, page.total_pages,
+                    (unsigned long long)page.total_count, page.items.size(), page.error.c_str());
+            for (size_t i = 0; i < page.items.size() && i < 6; ++i) {
+                const fb::disc::Item &it = page.items[i];
+                fprintf(fp, "  [%zu] id=%s | %s | %s | %s | %s | %s\n", i, it.id.c_str(),
+                        it.title.c_str(), it.wallpaper_type.c_str(), it.resolution.c_str(),
+                        it.license.c_str(), it.download_url.c_str());
+            }
+            fclose(fp);
+        }
+        if (single_mtx) CloseHandle(single_mtx);
+        CoUninitialize();
+        return page.error.empty() ? 0 : 1;
+    }
+
+    // Headless: apply a wallpaper through the real launch_worker path for N seconds and
+    // report how many workers / which monitor rects were spawned (display mode smoke test).
+    if (apply_test_path[0]) {
+        app.job = fb_job_create_kill_on_close();
+        bool ok = launch_worker(app, apply_test_path, true); // trial launch: never overwrites settings
+        Sleep((DWORD)(apply_test_sec < 1 ? 1 : apply_test_sec) * 1000u);
+        FILE *fp = nullptr;
+        if (apply_test_out[0] && _wfopen_s(&fp, apply_test_out, L"wb") == 0 && fp) {
+            fprintf(fp, "{\"ok\":%s,\"display_mode\":%d,\"monitors\":%d,\"workers\":%d,\"pids\":[",
+                    ok ? "true" : "false", app.settings.span_mode, app.mon_count, app.worker_count);
+            for (int i = 0; i < app.worker_count; ++i) {
+                fprintf(fp, "%s%lu", i ? "," : "", (unsigned long)app.workers[i].pid);
+            }
+            fprintf(fp, "],\"monitor_rects\":[");
+            for (int i = 0; i < app.mon_count; ++i) {
+                const RECT &r = app.monitors[i].rc;
+                fprintf(fp, "%s\"%ld,%ld,%ld,%ld\"", i ? "," : "", r.left, r.top,
+                        r.right - r.left, r.bottom - r.top);
+            }
+            fprintf(fp, "]}\n");
+            fclose(fp);
+        }
+        stop_worker(app);
+        if (app.job) { fb_job_destroy(app.job); app.job = nullptr; }
+        if (single_mtx) CloseHandle(single_mtx);
+        CoUninitialize();
+        return ok ? 0 : 1;
+    }
 
     // Initialize Direct2D + DirectWrite + WIC
     if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &app.d2d_factory)) ||
@@ -2013,6 +2963,7 @@ extern "C" int fb_ui_run_interactive(HINSTANCE hinst, int argc, wchar_t **argv) 
     int win_w = 1280, win_h = 760;
     int sx = (GetSystemMetrics(SM_CXSCREEN) - win_w) / 2;
     int sy = (GetSystemMetrics(SM_CYSCREEN) - win_h) / 2;
+    if (win_pos_x != -99999) { sx = win_pos_x; sy = win_pos_y; }
     if (sx < 0) sx = 40;
     if (sy < 0) sy = 40;
 
@@ -2053,6 +3004,12 @@ extern "C" int fb_ui_run_interactive(HINSTANCE hinst, int argc, wchar_t **argv) 
         load_library(app);
     }
 
+    if (cli_screen >= 0 && cli_screen <= 4) app.screen = (Screen)cli_screen;
+    if (cli_provider >= 0 && cli_provider < 5) app.disc_provider = cli_provider;
+    app.disc_pending_select = cli_disc_select;
+    app.disc_pending_download = cli_disc_autodl;
+    if (app.screen == Screen::Discover) disc_on_enter(app);
+
     if (!start_tray) {
         ShowWindow(app.hwnd, SW_SHOW);
         UpdateWindow(app.hwnd);
@@ -2067,6 +3024,7 @@ extern "C" int fb_ui_run_interactive(HINSTANCE hinst, int argc, wchar_t **argv) 
     }
 
     int smoke_frames = 0;
+    DWORD hold_start = GetTickCount();
     while (!app.quit_requested) {
         MSG msg;
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
@@ -2114,7 +3072,27 @@ extern "C" int fb_ui_run_interactive(HINSTANCE hinst, int argc, wchar_t **argv) 
         }
         if (app.gui_smoke) {
             ++smoke_frames;
-            if (smoke_frames >= 3) break;
+            if (gui_hold_sec > 0) {
+                if (GetTickCount() - hold_start >= (DWORD)gui_hold_sec * 1000u) {
+                    if (gui_hold_out[0]) {
+                        FILE *fp = nullptr;
+                        if (_wfopen_s(&fp, gui_hold_out, L"wb") == 0 && fp) {
+                            D2D1_SIZE_F sz = app.rt ? app.rt->GetSize() : D2D1::SizeF(0, 0);
+                            RECT cr = {}, wr = {};
+                            GetClientRect(app.hwnd, &cr);
+                            GetWindowRect(app.hwnd, &wr);
+                            fprintf(fp, "dpi_scale=%.3f dpi=%u rt=%.1fx%.1f client_px=%ldx%ld win_px=%ldx%ld\n",
+                                    app.dpi_scale, GetDpiForWindow(app.hwnd), sz.width, sz.height,
+                                    cr.right - cr.left, cr.bottom - cr.top,
+                                    wr.right - wr.left, wr.bottom - wr.top);
+                            fclose(fp);
+                        }
+                    }
+                    break;
+                }
+            } else if (smoke_frames >= 3) {
+                break;
+            }
         }
         Sleep(app.window_hidden ? 50u : 16u);
     }

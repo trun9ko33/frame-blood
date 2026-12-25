@@ -40,6 +40,14 @@ bool fb_http_get_https(const char *url, const wchar_t *accept_hdr,
                        FbHttpResponse *out_resp);
 void fb_http_response_free(FbHttpResponse *resp);
 
+// Streaming HTTPS download straight to `out_path` (UTF-16), following validated redirects
+// (absolute or site-relative Location headers). Reports byte progress and the final MIME type.
+typedef void (*FbHttpProgressFn)(uint64_t downloaded, uint64_t total, void *user);
+bool fb_http_download_to_file_https(const char *url, const wchar_t *out_path,
+                                    size_t max_bytes, uint32_t timeout_ms,
+                                    char *out_content_type, size_t ct_cap,
+                                    FbHttpProgressFn on_progress, void *user);
+
 #ifdef __cplusplus
 }
 #endif

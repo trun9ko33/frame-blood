@@ -303,6 +303,69 @@ static bool fb_wide_to_utf8(const wchar_t *src, char *dst, size_t cap) {
     return n > 0;
 }
 
+// Resolves a Location header (absolute, scheme-relative, root-relative or path-relative)
+// against the current URL. Non-HTTPS absolute redirects are upgraded to HTTPS so the
+// allow-list + certificate checks still apply.
+static bool fb_http_resolve_redirect(const char *base_url, const char *location,
+                                     char *out, size_t cap) {
+    if (!base_url || !location || !out || cap == 0u) return false;
+    while (*location == ' ' || *location == '\t' || *location == '\r' || *location == '\n') location++;
+    size_t loc_len = strlen(location);
+    while (loc_len > 0u && (location[loc_len - 1u] == ' ' || location[loc_len - 1u] == '\r' ||
+                            location[loc_len - 1u] == '\n' || location[loc_len - 1u] == '\t')) {
+        loc_len--;
+    }
+    if (loc_len == 0u) return false;
+    const char *scheme_end = strstr(base_url, "://");
+    if (!scheme_end) return false;
+    size_t origin_len = (size_t)(scheme_end - base_url) + 3u;
+    const char *host_start = scheme_end + 3u;
+    const char *host_end = strchr(host_start, '/');
+    if (!host_end) host_end = host_start + strlen(host_start);
+    size_t host_len = (size_t)(host_end - host_start);
+
+    char joined[2048];
+    if (loc_len >= 8u && (strncmp(location, "https://", 8u) == 0 ||
+                          strncmp(location, "HTTPS://", 8u) == 0)) {
+        if (loc_len >= sizeof(joined)) return false;
+        memcpy(joined, location, loc_len);
+        joined[loc_len] = '\0';
+    } else if (loc_len >= 7u && (strncmp(location, "http://", 7u) == 0 ||
+                                 strncmp(location, "HTTP://", 7u) == 0)) {
+        if (loc_len - 7u + 8u >= sizeof(joined)) return false;
+        memcpy(joined, "https://", 8u);
+        memcpy(joined + 8u, location + 7u, loc_len - 7u);
+        joined[loc_len + 1u] = '\0';
+    } else if (loc_len >= 2u && location[0] == '/' && location[1] == '/') {
+        if (5u + loc_len >= sizeof(joined)) return false;
+        memcpy(joined, "https:", 6u);
+        memcpy(joined + 6u, location, loc_len);
+        joined[6u + loc_len] = '\0';
+    } else if (location[0] == '/') {
+        if (origin_len + host_len + loc_len >= sizeof(joined)) return false;
+        memcpy(joined, base_url, origin_len + host_len);
+        memcpy(joined + origin_len + host_len, location, loc_len);
+        joined[origin_len + host_len + loc_len] = '\0';
+    } else {
+        // Path-relative: base up to the last '/' before any query.
+        const char *query = strchr(base_url, '?');
+        size_t base_len = query ? (size_t)(query - base_url) : strlen(base_url);
+        const char *slash = NULL;
+        for (size_t i = base_len; i > origin_len + host_len; i--) {
+            if (base_url[i - 1u] == '/') { slash = base_url + i - 1u; break; }
+        }
+        size_t dir_len = slash ? (size_t)(slash - base_url + 1u) : (origin_len + host_len + 1u);
+        if (dir_len + loc_len >= sizeof(joined)) return false;
+        memcpy(joined, base_url, dir_len);
+        if (!slash && joined[dir_len - 1u] != '/') joined[dir_len++] = '/';
+        memcpy(joined + dir_len, location, loc_len);
+        joined[dir_len + loc_len] = '\0';
+    }
+    if (strlen(joined) >= cap) return false;
+    fb_ccopy(out, cap, joined, strlen(joined));
+    return true;
+}
+
 void fb_http_response_free(FbHttpResponse *resp) {
     if (!resp) return;
     free(resp->body);
@@ -326,6 +389,12 @@ bool fb_http_get_https(const char *url, const wchar_t *accept_hdr,
                                     WINHTTP_NO_PROXY_BYPASS, 0u);
     if (!session) return false;
     WinHttpSetTimeouts(session, (int)timeout_ms, (int)timeout_ms, (int)timeout_ms, (int)timeout_ms);
+    /* WinHTTP's default protocol mask omits TLS 1.3; Cloudflare-fronted hosts (e.g.
+       cloud.wallsflow.com) only negotiate TLS 1.3, so enable TLS 1.2 + TLS 1.3 explicitly. */
+    {
+        DWORD secure_protos = (DWORD)WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | 0x00002000u; /* TLS1.3 */
+        WinHttpSetOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &secure_protos, (DWORD)sizeof(secure_protos));
+    }
 
     bool ok = false;
     for (uint32_t hop = 0u; hop <= FB_HTTP_MAX_REDIRECTS; hop++) {
@@ -384,7 +453,11 @@ bool fb_http_get_https(const char *url, const wchar_t *accept_hdr,
             WinHttpCloseHandle(conn);
             if (!got || hop == FB_HTTP_MAX_REDIRECTS) break;
             size_t trimmed = fb_http_trim_header_w(loc_w, sizeof(loc_w) / sizeof(loc_w[0]));
-            if (trimmed == 0u || !fb_wide_to_utf8(loc_w, cur_url, sizeof(cur_url))) break;
+            char loc_u8[1024] = {};
+            if (trimmed == 0u || !fb_wide_to_utf8(loc_w, loc_u8, sizeof(loc_u8))) break;
+            char next_url[2048] = {};
+            if (!fb_http_resolve_redirect(cur_url, loc_u8, next_url, sizeof(next_url))) break;
+            fb_ccopy(cur_url, sizeof(cur_url), next_url, strlen(next_url));
             continue;
         }
 
@@ -434,6 +507,154 @@ bool fb_http_get_https(const char *url, const wchar_t *accept_hdr,
         break;
     }
 
+    WinHttpCloseHandle(session);
+    return ok;
+}
+
+// -----------------------------------------------------------------------------
+// Streaming HTTPS download with validated redirects + byte progress
+// -----------------------------------------------------------------------------
+bool fb_http_download_to_file_https(const char *url, const wchar_t *out_path,
+                                    size_t max_bytes, uint32_t timeout_ms,
+                                    char *out_content_type, size_t ct_cap,
+                                    FbHttpProgressFn on_progress, void *user) {
+    if (!url || !out_path || out_path[0] == L'\0') return false;
+    if (out_content_type && ct_cap > 0u) out_content_type[0] = '\0';
+    if (max_bytes == 0u) max_bytes = FB_HTTP_MAX_DOWNLOAD_BYTES;
+    if (timeout_ms == 0u) timeout_ms = 30000u;
+
+    char cur_url[2048];
+    fb_ccopy(cur_url, sizeof(cur_url), url, strlen(url));
+
+    HINTERNET session = WinHttpOpen(L"frame-blood/1.0",
+                                    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                    WINHTTP_NO_PROXY_NAME,
+                                    WINHTTP_NO_PROXY_BYPASS, 0u);
+    if (!session) return false;
+    WinHttpSetTimeouts(session, (int)timeout_ms, (int)timeout_ms, (int)timeout_ms, (int)timeout_ms);
+    {
+        DWORD secure_protos = (DWORD)WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | 0x00002000u; /* TLS1.3 */
+        WinHttpSetOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &secure_protos, (DWORD)sizeof(secure_protos));
+    }
+
+    bool ok = false;
+    HANDLE hf = INVALID_HANDLE_VALUE;
+    for (uint32_t hop = 0u; hop <= FB_HTTP_MAX_REDIRECTS; hop++) {
+        char host[256];
+        char path[1792];
+        if (!fb_http_validate_https_url(cur_url, host, sizeof(host), path, sizeof(path))) break;
+        wchar_t whost[256];
+        wchar_t wpath[1792];
+        if (!fb_utf8_to_wide(host, whost, 256u) || !fb_utf8_to_wide(path, wpath, 1792u)) break;
+
+        HINTERNET conn = WinHttpConnect(session, whost, INTERNET_DEFAULT_HTTPS_PORT, 0u);
+        if (!conn) break;
+        HINTERNET req = WinHttpOpenRequest(conn, L"GET", wpath, NULL,
+                                           WINHTTP_NO_REFERER,
+                                           WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                           WINHTTP_FLAG_SECURE);
+        if (!req) { WinHttpCloseHandle(conn); break; }
+        DWORD redir_policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &redir_policy, (DWORD)sizeof(redir_policy));
+        WinHttpAddRequestHeaders(req, L"Accept: */*", (DWORD)-1, WINHTTP_ADDREQ_FLAG_ADD);
+
+        if (!WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0u,
+                                WINHTTP_NO_REQUEST_DATA, 0u, 0u, 0u) ||
+            !WinHttpReceiveResponse(req, NULL)) {
+            WinHttpCloseHandle(req);
+            WinHttpCloseHandle(conn);
+            break;
+        }
+
+        DWORD status = 0u;
+        DWORD status_sz = (DWORD)sizeof(status);
+        WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_sz, WINHTTP_NO_HEADER_INDEX);
+        if (status == 301u || status == 302u || status == 303u || status == 307u || status == 308u) {
+            wchar_t loc_w[2048];
+            DWORD loc_bytes = (DWORD)sizeof(loc_w);
+            memset(loc_w, 0, sizeof(loc_w));
+            BOOL got = WinHttpQueryHeaders(req, WINHTTP_QUERY_LOCATION,
+                                           WINHTTP_HEADER_NAME_BY_INDEX, loc_w, &loc_bytes,
+                                           WINHTTP_NO_HEADER_INDEX);
+            WinHttpCloseHandle(req);
+            WinHttpCloseHandle(conn);
+            if (!got || hop == FB_HTTP_MAX_REDIRECTS) break;
+            size_t trimmed = fb_http_trim_header_w(loc_w, sizeof(loc_w) / sizeof(loc_w[0]));
+            char loc_u8[1024] = {};
+            char next_url[2048] = {};
+            if (trimmed == 0u || !fb_wide_to_utf8(loc_w, loc_u8, sizeof(loc_u8))) break;
+            if (!fb_http_resolve_redirect(cur_url, loc_u8, next_url, sizeof(next_url))) break;
+            fb_ccopy(cur_url, sizeof(cur_url), next_url, strlen(next_url));
+            continue;
+        }
+        if (status != 200u) {
+            WinHttpCloseHandle(req);
+            WinHttpCloseHandle(conn);
+            break;
+        }
+
+        if (out_content_type && ct_cap > 0u) {
+            wchar_t ct_w[128];
+            DWORD ct_bytes = (DWORD)sizeof(ct_w);
+            memset(ct_w, 0, sizeof(ct_w));
+            if (WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_TYPE, WINHTTP_HEADER_NAME_BY_INDEX,
+                                    ct_w, &ct_bytes, WINHTTP_NO_HEADER_INDEX)) {
+                fb_http_trim_header_w(ct_w, sizeof(ct_w) / sizeof(ct_w[0]));
+                fb_wide_to_utf8(ct_w, out_content_type, ct_cap);
+            }
+        }
+        uint64_t total = 0u;
+        {
+            wchar_t len_w[64];
+            DWORD len_bytes = (DWORD)sizeof(len_w);
+            memset(len_w, 0, sizeof(len_w));
+            if (WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX,
+                                    len_w, &len_bytes, WINHTTP_NO_HEADER_INDEX)) {
+                fb_http_trim_header_w(len_w, sizeof(len_w) / sizeof(len_w[0]));
+                for (size_t i = 0u; len_w[i] != L'\0'; i++) {
+                    if (len_w[i] < L'0' || len_w[i] > L'9') { total = 0u; break; }
+                    total = total * 10u + (uint64_t)(len_w[i] - L'0');
+                }
+            }
+        }
+
+        hf = CreateFileW(out_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf == INVALID_HANDLE_VALUE) {
+            WinHttpCloseHandle(req);
+            WinHttpCloseHandle(conn);
+            break;
+        }
+        uint64_t downloaded = 0u;
+        bool write_ok = true;
+        if (on_progress) on_progress(0u, total, user);
+        uint8_t chunk[65536];
+        for (;;) {
+            DWORD avail = 0u;
+            if (!WinHttpQueryDataAvailable(req, &avail)) { write_ok = false; break; }
+            if (avail == 0u) break;
+            DWORD want = avail > (DWORD)sizeof(chunk) ? (DWORD)sizeof(chunk) : avail;
+            DWORD got = 0u;
+            if (!WinHttpReadData(req, chunk, want, &got)) { write_ok = false; break; }
+            if (got == 0u) break;
+            if (downloaded + got > (uint64_t)max_bytes) { write_ok = false; break; }
+            DWORD wrote = 0u;
+            if (!WriteFile(hf, chunk, got, &wrote, NULL) || wrote != got) { write_ok = false; break; }
+            downloaded += got;
+            if (on_progress) on_progress(downloaded, total, user);
+        }
+        CloseHandle(hf);
+        hf = INVALID_HANDLE_VALUE;
+        WinHttpCloseHandle(req);
+        WinHttpCloseHandle(conn);
+        if (write_ok) {
+            ok = true;
+        } else {
+            DeleteFileW(out_path);
+        }
+        break;
+    }
+    if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
     WinHttpCloseHandle(session);
     return ok;
 }
