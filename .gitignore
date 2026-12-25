@@ -23,6 +23,7 @@ __pycache__/
 bench/results/*.raw
 bench/fixtures/data/*.png
 bench/fixtures/data/video/
+/wallpaper.mp4
 .codegraph/
 bench/blood-harness/blood-harness-*
 bench/blood-harness/pgo-profile/

@@ -911,18 +911,25 @@ void cleanup_worker(WorkerCtx &w) {
         if (_wfopen_s(&fp, w.video_diag_out, L"wb") == 0 && fp) {
             fprintf(fp,
                     "{\"d3d11_active\":%s,\"d3d11_hw\":%s,\"d3d11_error\":\"%s\","
-                    "\"frames\":%llu,\"decode_ms\":%.2f,\"process_ms\":%.2f,\"wait_ms\":%.2f,"
+                    "\"frames\":%llu,\"decode_ms\":%.2f,\"process_ms\":%.2f,"
                     "\"setup_ms\":%.2f,\"blt_ms\":%.2f,\"present_ms\":%.2f,"
-                    "\"out_view_creates\":%llu,\"in_view_creates\":%llu}\n",
+                    "\"out_view_creates\":%llu,\"in_view_creates\":%llu,"
+                    "\"swapchain_frames\":%llu,\"adjust_frames\":%llu,"
+                    "\"rotation_deg\":%u,\"stream_cs\":%u,\"output_cs\":%u}\n",
                     w.d3d_video.active() ? "true" : "false",
                     w.d3d_video.hardware() ? "true" : "false",
                     w.d3d_video.last_error(),
                     (unsigned long long)w.d3d_video.frames(),
                     w.d3d_video.decode_ms_total(), w.d3d_video.process_ms_total(),
-                    w.d3d_video.wait_ms_total(), w.d3d_video.setup_ms_total(),
-                    w.d3d_video.blt_ms_total(), w.d3d_video.present_ms_total(),
+                    w.d3d_video.setup_ms_total(), w.d3d_video.blt_ms_total(),
+                    w.d3d_video.present_ms_total(),
                     (unsigned long long)w.d3d_video.out_view_creates(),
-                    (unsigned long long)w.d3d_video.in_view_creates());
+                    (unsigned long long)w.d3d_video.in_view_creates(),
+                    (unsigned long long)w.d3d_video.swapchain_frames(),
+                    (unsigned long long)w.d3d_video.adjust_frames(),
+                    (unsigned)w.d3d_video.rotation_deg(),
+                    (unsigned)w.d3d_video.stream_colorspace(),
+                    (unsigned)w.d3d_video.output_colorspace());
             fclose(fp);
         }
     }
@@ -1003,13 +1010,21 @@ extern "C" int fb_worker_run_live(HINSTANCE hinst, int argc, wchar_t **argv) {
     }
     SetWindowLongPtrW(w.hwnd, GWLP_USERDATA, (LONG_PTR)(uintptr_t)&w);
 
+    // A video wallpaper takes the zero-copy D3D11VA + DirectComposition path, which
+    // needs a WS_EX_NOREDIRECTIONBITMAP child (layered GDI windows cannot host DComp
+    // or flip-model presentation). Everything else keeps the GDI/D2D layered host.
+    const bool want_d3d_video =
+        !w.legacy_video && w.target_path[0] && !fb::dir_exists(w.target_path) &&
+        fb::detect_media_type(w.target_path) == fb::MediaType::Video;
+
     // Attach behind Windows 10/11 (incl. 24H2) desktop icons.
     FbEmbedTarget target = {};
-    if (fb_desktop_probe_embed(&target)) {
+    bool have_target = fb_desktop_probe_embed(&target);
+    if (have_target) {
         w.embedded_ok = fb_desktop_attach_window(
             w.hwnd, &target,
             (int32_t)w.mon_rect.left, (int32_t)w.mon_rect.top, width, height,
-            false, true);
+            want_d3d_video, true);
     }
     if (!w.embedded_ok) {
         // Fallback for non-Explorer sessions / minimal environments.
@@ -1017,12 +1032,18 @@ extern "C" int fb_worker_run_live(HINSTANCE hinst, int argc, wchar_t **argv) {
                      width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
 
-    // Load media by type.    // Load media by type. Prefer zero-copy D3D11VA hardware video (no D2D/WIC needed).
+    // Load media by type. Prefer zero-copy D3D11VA hardware video (no D2D/WIC needed).
     bool d3d_video_ok = false;
-    if (!w.legacy_video && w.target_path[0] && !fb::dir_exists(w.target_path) &&
-        fb::detect_media_type(w.target_path) == fb::MediaType::Video) {
+    if (want_d3d_video) {
         d3d_video_ok = w.d3d_video.open(w.hwnd, w.target_path, (uint32_t)width, (uint32_t)height,
                                         (double)w.state.fps, w.state.adj);
+        if (!d3d_video_ok && have_target) {
+            // Software path needs the layered GDI redirection surface back.
+            fb_desktop_attach_window(
+                w.hwnd, &target,
+                (int32_t)w.mon_rect.left, (int32_t)w.mon_rect.top, width, height,
+                false, true);
+        }
     }
     if (d3d_video_ok) {
         w.dirty_frame = false;
@@ -1070,14 +1091,18 @@ extern "C" int fb_worker_run_live(HINSTANCE hinst, int argc, wchar_t **argv) {
     bool was_paused = false;
     bool cached_paused = false;
 
-    while (!w.stop_requested) {
+    auto pump_messages = [&w]() -> bool {
         MSG msg;
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-            if (msg.message == WM_QUIT) { w.stop_requested = true; break; }
+            if (msg.message == WM_QUIT) { w.stop_requested = true; return false; }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        if (w.stop_requested) break;
+        return !w.stop_requested;
+    };
+
+    while (!w.stop_requested) {
+        if (!pump_messages()) break;
 
         QueryPerformanceCounter(&tnow);
         double elapsed = (double)(tnow.QuadPart - t0.QuadPart) / (double)freq.QuadPart;
@@ -1090,28 +1115,38 @@ extern "C" int fb_worker_run_live(HINSTANCE hinst, int argc, wchar_t **argv) {
             last_poll = now_ms;
         }
 
-        bool paused = cached_paused;
-        if (paused) {
+        if (cached_paused) {
             if (!was_paused) {
                 fb_process_trim_working_set();
                 was_paused = true;
             }
+            LARGE_INTEGER pa = {}, pb = {};
+            QueryPerformanceCounter(&pa);
             Sleep(250);
+            QueryPerformanceCounter(&pb);
+            if (w.d3d_video.active()) {
+                w.d3d_video.shift_clock(
+                    (double)(pb.QuadPart - pa.QuadPart) * 1000.0 / (double)freq.QuadPart);
+            }
             QueryPerformanceCounter(&tprev);
             continue;
         }
         was_paused = false;
 
         if (w.d3d_video.active()) {
-            double target_fps = (double)fb::clampf((float)w.state.fps, 5.0f, 120.0f);
-            if (!w.d3d_video.wait_for_next_frame(target_fps, w.stop_requested)) break;
-            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-                if (msg.message == WM_QUIT) { w.stop_requested = true; break; }
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+            // Sleep until the next frame's presentation timestamp (media clock), waking
+            // immediately for window messages so close/resize/stop stay responsive.
+            while (!w.d3d_video.due_reached() && !w.stop_requested) {
+                DWORD wait_ms = w.d3d_video.ms_until_due();
+                if (wait_ms == 0u) break;
+                DWORD wr = MsgWaitForMultipleObjectsEx(0u, nullptr, wait_ms, QS_ALLINPUT,
+                                                       MWMO_INPUTAVAILABLE);
+                if (wr == WAIT_OBJECT_0 && !pump_messages()) break;
             }
             if (w.stop_requested) break;
-            QueryPerformanceCounter(&tprev);
+            QueryPerformanceCounter(&tnow);
+            double el2 = (double)(tnow.QuadPart - t0.QuadPart) / (double)freq.QuadPart;
+            if (w.max_seconds > 0.0 && el2 >= w.max_seconds) break;
             w.d3d_video.render_frame(w.state.adj);
             continue;
         }

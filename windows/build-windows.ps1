@@ -270,7 +270,7 @@ if (-not $WorkerOnly) {
 
 Build-Target -Role 'worker' -Entry $WorkerEntry -ExeName 'frame-blood-worker.exe' -Subsystem 'WINDOWS' `
     -ExtraObjs @($D3D12Obj, $WasapiObj, $VideoObj, $WebViewObj, $DesktopObj, $RtWorkerObj, $WorkerLiveObj, $VideoD3d11Obj, $EntryWorkerObj) `
-    -ExtraLibs @('user32.lib', 'gdi32.lib', 'winmm.lib', 'shell32.lib', 'ole32.lib', 'oleaut32.lib', 'uuid.lib', 'advapi32.lib', 'd3d11.lib', 'dcomp.lib', 'd3d12.lib', 'dxgi.lib', 'dxguid.lib', 'd2d1.lib', 'windowscodecs.lib', 'mf.lib', 'mfplat.lib', 'mfreadwrite.lib', 'mfuuid.lib')
+    -ExtraLibs @('user32.lib', 'gdi32.lib', 'winmm.lib', 'shell32.lib', 'ole32.lib', 'oleaut32.lib', 'uuid.lib', 'advapi32.lib', 'd3d11.lib', 'd3d12.lib', 'dxgi.lib', 'dxguid.lib', 'd2d1.lib', 'windowscodecs.lib', 'mf.lib', 'mfplat.lib', 'mfreadwrite.lib', 'mfuuid.lib')
 
 if (-not $WorkerOnly) {
     Build-Target -Role 'ui' -Entry $UiEntry -ExeName 'frame-blood-ui.exe' -Subsystem 'WINDOWS' `

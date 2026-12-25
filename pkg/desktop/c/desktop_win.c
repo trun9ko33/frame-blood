@@ -176,13 +176,13 @@ bool fb_desktop_attach_window(void *child_ptr, const FbEmbedTarget *target,
 
     LONG_PTR ex = GetWindowLongPtrW(child, GWL_EXSTYLE);
     LONG_PTR next_ex = ex | (LONG_PTR)(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW);
-    if (target->mode == FB_EMBED_RAISED_24H2_PROGMAN_CHILD ||
-        target->mode == FB_EMBED_DIRECT_PROGMAN_FALLBACK) {
-        if (direct_comp) {
-            next_ex = (next_ex & ~(LONG_PTR)WS_EX_LAYERED) | (LONG_PTR)WS_EX_NOREDIRECTIONBITMAP;
-        } else {
-            next_ex = (next_ex & ~(LONG_PTR)WS_EX_NOREDIRECTIONBITMAP) | (LONG_PTR)WS_EX_LAYERED;
-        }
+    if (direct_comp) {
+        /* Flip-model DXGI presentation (video worker) needs a child window without a GDI
+           redirection bitmap; WS_EX_LAYERED would hide all D3D/DXGI output. */
+        next_ex = (next_ex & ~(LONG_PTR)WS_EX_LAYERED) | (LONG_PTR)WS_EX_NOREDIRECTIONBITMAP;
+    } else if (target->mode == FB_EMBED_RAISED_24H2_PROGMAN_CHILD ||
+               target->mode == FB_EMBED_DIRECT_PROGMAN_FALLBACK) {
+        next_ex = (next_ex & ~(LONG_PTR)WS_EX_NOREDIRECTIONBITMAP) | (LONG_PTR)WS_EX_LAYERED;
     }
     SetWindowLongPtrW(child, GWL_EXSTYLE, next_ex);
 

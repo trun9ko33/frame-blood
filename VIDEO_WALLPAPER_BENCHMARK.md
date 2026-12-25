@@ -1,133 +1,186 @@
-# Video Live Wallpaper — CPU / RAM / GPU Benchmark & Optimization (`frame-blood` vs `frame-rust` v3.0.0)
+# Video Live Wallpaper — Sửa lỗi "video đen" & Benchmark CPU / RAM / GPU
 
-**Ngày đo:** 2026-12-25 | **Máy đo:** Windows 11 Home (26300), AMD Ryzen 5 5600H (6C/12T), Radeon RX 5500M + Radeon iGPU, 12 logical CPUs.
-**Fixture:** `bench/fixtures/data/video/clip_1080p30.mp4` (H.264 1920×1080 yuv420p 30fps) và `clip_1080p60.mp4` (H.264 1920×1080 60fps).
+**Ngày đo:** 2026-12-26 | **Máy đo:** Windows 11 Home (26300), AMD Ryzen 5 5600H (6C/12T), Radeon RX 5500M + Radeon iGPU, 12 logical CPUs.
+**Fixture:** `wallpaper.mp4` (H.264 Main 4.1, 1920×1080, 30 fps, 47,5 s, 19,4 MB, H.264 có B-frame = 0), `bench/fixtures/data/video/clip_1080p30.mp4`, `clip_1080p60.mp4` (H.264 1920×1080, 30/60 fps).
 
 ---
 
-## 1. Nguyên nhân 30% CPU khi đặt video làm live wallpaper
+## 1. Kết luận nhanh
 
-Trước tối ưu, `windows/fb_worker_live.cpp` dùng đường dẫn **Media Foundation software**:
+- **Video đen sau bản v0.3.0 là do lỗi hiển thị của đường dẫn D3D11VA mới**, không phải do video hay bộ giải mã. Chương trình vẫn giải mã + blit ~30 fps nhưng cửa sổ video là **WS_EX_LAYERED** (chế độ layered GDI của đường dẫn D2D cũ), trong khi DirectComposition và swapchain flip-model **không thể hiển thị trên layered child window**, nên người dùng chỉ thấy một ô đen (hoặc nền tĩnh phía sau tuỳ z-order).
+- Đã sửa: cửa sổ video giờ được attach ở chế độ **`WS_EX_NOREDIRECTIONBITMAP`** (`direct_comp = true`), bỏ DComposition (không hỗ trợ cho `WS_CHILD`), dùng **swapchain `DXGI_SWAP_EFFECT_FLIP_DISCARD`** trên chính cửa sổ đó.
+- Sửa kèm 6 nhóm lỗi/thiếu sót khác được phát hiện khi kiểm thử thực tế: chuyển đổi màu (full-range/BT.709), tỷ lệ khung (Fill bị VPP từ chối khi lệch aspect), xoay (rotation metadata), pixel aspect ratio, bộ lọc màu GPU (brightness/contrast/saturation/hue/gamma), đồng hồ phát lại (pause/speed/EOF loop), resize.
+- Đã test trực tiếp trên đúng file `wallpaper.mp4` ở cả 2 màn hình (1920×1080, 1536×864) và chế độ span: video hiển thị đúng màu, đúng hướng, chạy đủ 30 fps, lặp lại khi hết phim.
+
+---
+
+## 2. Nguyên nhân "video đen thui" (root cause)
+
+Luồng attach cửa sổ worker trước đây (`windows/fb_worker_live.cpp`):
 
 ```
-MFCreateSourceReaderFromURL + MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING = TRUE
-  → SetCurrentMediaType(MFVideoFormat_RGB32)   // bắt buộc MFT chuyển YUV→RGB trên CPU
-  → ReadSample() → IMFMediaBuffer::Lock()      // copy 8.3 MB/frame (1080p BGRA)
-  → memcpy() từng dòng (xử lý bottom-up stride)
-  → ID2D1Bitmap::CopyFromMemory()              // upload 8.3 MB/frame lên GPU
-  → D2D1HwndRenderTarget::DrawBitmap() + EndDraw()
+CreateWindowExW(... WS_POPUP ...)
+fb_desktop_attach_window(hwnd, &target, ..., direct_comp = false, visible = true)
+    → SetParent(hwnd, Progman)
+    → thêm WS_EX_LAYERED  (chế độ GDI redirection của đường dẫn Direct2D cũ)
 ```
 
-Toàn bộ khâu giải mã H.264, chuyển màu YUV→RGB, flip stride và upload texture chạy bằng CPU mỗi frame. Đo được **~1.130 ms CPU / giây (~1.13 core, ~113% của 1 luồng)** ở 1080p30 — tương đương ~30% CPU trên máy 4 luồng như mô tả.
+v0.3.0 thêm đường dẫn video mới (`windows/fb_video_d3d11.cpp`) nhưng vẫn chạy sau bước attach trên:
 
-`frame-rust` v3.0.0 dùng `libmpv` + `gpu-next` + `d3d11va` (zero-copy hardware decode), nên chỉ tốn ~98 ms CPU/s nhưng kéo theo `libmpv-2.dll` (103.6 MB) và ~274 MB private commit.
+1. `D3d11CreateDevice` + `MFCreateDXGIDeviceManager` + `IMFSourceReader` (D3D11VA) → `IMFDXGIBuffer` — **giải mã OK**.
+2. `ID3D11VideoProcessor::VideoProcessorBlt` — **blit OK**.
+3. `IDCompositionDevice::CreateTargetForHwnd` — **chỉ hỗ trợ top-level window**; cửa sổ worker là `WS_CHILD` của `Progman` nên DComp không composite gì cả.
+4. Swapchain `FLIP_DISCARD` trên cửa sổ `WS_EX_LAYERED` — DWM chỉ lấy nội dung từ redirection surface GDI; nội dung DXGI/D3D **không bao giờ hiện ra**.
 
----
-
-## 2. Tối ưu đã triển khai
-
-| Thay đổi | File | Hiệu ứng |
-|---|---|---|
-| **Zero-copy D3D11VA hardware decode**: `IMFSourceReader` + `IMFDXGIDeviceManager` + `D3D11_CREATE_DEVICE_VIDEO_SUPPORT`, ép output `NV12`/`P010`/`YUY2` (không bật software VP) → sample là `IMFDXGIBuffer` trỏ thẳng tới `ID3D11Texture2D` trên GPU | `windows/fb_video_d3d11.{hpp,cpp}` | Loại bỏ 100% CPU YUV→RGB + CPU memcpy |
-| **GPU VideoProcessor**: `ID3D11VideoProcessor` (`VideoProcessorBlt`) làm YUV→RGB, scale/căn chỉnh (`compute_aligned_rect`), mirror (`flip_h/v`) hoàn toàn trên GPU | `windows/fb_video_d3d11.cpp` | Loại bỏ D2D bitmap upload |
-| **DirectComposition present**: `IDCompositionSurface::BeginDraw/EndDraw` + `IDCompositionVisual`, DWM tự composite theo VSync; không gọi `Present()` mỗi frame, cache output view theo texture | `windows/fb_video_d3d11.cpp` | `present_ms` 42.9 → 2.2 ms / 216 frame |
-| **Pacing theo timestamp** (`Sleep` tới PTS kế tiếp) + `timeBeginPeriod(1)` + giảm tần suất `should_auto_pause`/`poll_state_file` xuống 200 ms | `windows/fb_video_d3d11.cpp`, `windows/fb_worker_live.cpp` | 30.0 FPS ổn định, không spin |
-| **Khởi tạo D2D/WIC theo nhu cầu** (chỉ cho ảnh/GIF/scene/fallback), không tạo `HwndRenderTarget` khi đã dùng D3D11VA | `windows/fb_worker_live.cpp` | −24 MB private commit, giảm cold-load |
-| **Fallback an toàn**: nếu thiết bị không có D3D11VA (hoặc `--legacy-video`), tự động quay về đường dẫn MF RGB32 + D2D cũ | `windows/fb_worker_live.cpp` | Tương thích phần cứng cũ |
-| Sửa lỗi đo CPU trong `windows/bench-windows.ps1` (process tắt sớm, WebView2 gộp nhầm vào video, empty `ArgumentList` trên PS 5.1) + `SHA256SUMS` fallback `certutil` | `windows/bench-windows.ps1`, `windows/build-windows.ps1` | Benchmark chính xác, lặp lại được |
+→ Kết quả: worker báo `frames=412`, `d3d11_active=true`, CPU/GPU đều chạy, nhưng pixel trên màn hình là **đen tuyền**.
+Trên `wallpaper.mp4` (1920×1080, tỷ lệ 16:9) khớp màn hình 1920×1080 nên lỗi biểu hiện đúng là "đen thui"; khi thử với video 4:3 còn lộ thêm lỗi VPP `E_INVALIDARG` (xem §3.3).
 
 ---
 
-## 3. Kết quả A/B trên cùng binary (`--legacy-video` vs tối ưu)
+## 3. Các sửa đổi đã thực hiện
 
-Nguồn: `bench/results/video-ab-legacy-vs-optimized.json` (median 3 vòng xen kẽ, 1080p30, 8 giây/vòng).
+### 3.1 Hiển thị (nguyên nhân chính)
 
-| Chỉ số | Legacy (trước) | Tối ưu (sau) | Cải thiện |
+| Thay đổi | File |
+|---|---|
+| Video worker attach cửa sổ bằng chế độ direct-composition: **`WS_EX_NOREDIRECTIONBITMAP`**, bỏ `WS_EX_LAYERED`. Fallback về layered khi D3D11VA không khả dụng. | `windows/fb_worker_live.cpp` |
+| `fb_desktop_attach_window(..., direct_comp = true)` đặt `WS_EX_NOREDIRECTIONBITMAP` cho **mọi** embed mode (kể cả Windows 10 WorkerW sibling), thay vì chỉ mode 24H2. | `pkg/desktop/c/desktop_win.c` |
+| Bỏ hẳn `IDCompositionTarget` (không dùng được cho `WS_CHILD`); present bằng swapchain flip-discard `Present(1, 0)`. | `windows/fb_video_d3d11.{hpp,cpp}` |
+
+### 3.2 Màu sắc (chuyển đổi YUV → RGB)
+
+- Mặc định VPP coi nguồn là **full-range** → ảnh bị bạc màu (đen bị kéo lên xám).
+- Đã đặt tường minh `ID3D11VideoContext1::VideoProcessorSetStreamColorSpace1` + `SetOutputColorSpace1`:
+  - Nguồn: **BT.709 studio (16–235)** cho HD, **BT.601 studio** cho SD, theo `MF_MT_YUV_MATRIX / MF_MT_VIDEO_NOMINAL_RANGE / MF_MT_TRANSFER_FUNCTION / MF_MT_VIDEO_PRIMARIES` nếu decoder cung cấp; hỗ trợ full-range, BT.2020, PQ (HDR10), HLG.
+  - Đích: `RGB_FULL_G22_NONE_P709` (desktop SDR).
+  - Fallback `VideoProcessorSetStreamColorSpace` / `SetOutputColorSpace` cho Windows 8.x.
+- Đo kiểm chứng (test pattern tĩnh, so với ffmpeg decode BT.709 limited): lệch ≤ 3 mức 8-bit ở tất cả thanh màu.
+
+### 3.3 Hình học / tỷ lệ / xoay
+
+- **Fill** trước đây đặt dest-rect tràn viền output → `VideoProcessorBlt` trả `0x80070057` (dest rect phải nằm trong output) → video 4:3/portrait bị đứng hình/đen. Đã sửa: **crop nguồn bằng `VideoProcessorSetStreamSourceRect`** (căn giữa, làm tròn chẵn cho 4:2:0) rồi scale kín output.
+- **Fit / Center / Stretch** tính dest-rect trong biên output; nền thư viện dùng `VideoProcessorSetOutputBackgroundColor` = `0x0b0e17` giống đường dẫn Direct2D cũ.
+- **Rotation**: đọc `MF_MT_VIDEO_ROTATION` (điện thoại quay dọc), gọi `VideoProcessorSetStreamRotation`, hoán đổi tỷ lệ hiển thị. Đã kiểm chứng với video có display matrix 90°.
+- **Pixel aspect ratio**: đọc `MF_MT_PIXEL_ASPECT_RATIO`, áp vào tỷ lệ hiển thị.
+- **Flip H/V**: `VideoProcessorSetStreamMirror` (luôn set cả khi tắt để tắt mirror còn dính từ frame trước).
+- **Resize** (`WM_SIZE`): tạo lại swapchain + VideoProcessor + view cache; đã test thu nhỏ 1536×864 → 768×432.
+
+### 3.4 Bộ lọc màu GPU (brightness / contrast / saturation / hue / gamma)
+
+- Đường dẫn D2D cũ áp dummy CPU `fb::apply_color_adjust_bgra`; đường dẫn mới trước đây **bỏ qua** các slider của Manager.
+- Đã thêm pass GPU: `VPP → texture trung gian → pixel shader` (tam giác full-screen dùng `SV_VertexID`, bytecode DXBC biên dịch sẵn bằng `fxc`, nhúng trong `windows/fb_color_vs.h`, `fb_color_ps.h` — **không cần d3dcompiler lúc chạy**). Nguồn HLSL: `windows/fb_color.hlsl`.
+- Shader chỉ vẽ đúng vùng video (`dest rect`), vùng letterbox không bị chỉnh màu; **khi thông số là identity thì bỏ hẳn pass** (VPP blit thẳng ra backbuffer).
+- Kiểm chứng: cùng state file, ảnh GPU-adjust so với legacy CPU-adjust lệch trung bình ~2,2 mức/8-bit (khác do scaler VPP vs D2D ở biên thanh màu) — công thức khớp.
+
+### 3.5 Đồng hồ phát lại, pause, loop, độ bền
+
+- Pacing theo **timestamp gốc của frame** (không trôi theo thời gian xử lý): đủ 30,0 fps trên 34 s (1021 frame), 60 fps với clip 60p, 2× speed → 60 fps, 0,5× → 15 fps.
+- **Pause/resume** (state file hoặc auto-pause fullscreen): dừng CPU (~0 ms/s), `shift_clock` bù thời gian pause khi resume để không bị "tua nhanh bù".
+- **Hết phim** → `SetCurrentPosition(0)` và lặp liền mạch; lỗi decode → retry 50–250 ms, tự seek về 0 sau 20 lần lỗi, không spin CPU.
+- Vòng chờ dùng `MsgWaitForMultipleObjectsEx` → phản hồi WM_SIZE/WM_CLOSE/Stop ngay cả khi đang chờ tới PTS.
+- Fallback: nếu D3D11VA không mở được (file không có video, codec không hỗ trợ…) → trả cửa sổ về `WS_EX_LAYERED`, chạy lại đường dẫn MF RGB32 + Direct2D cũ; không mở được nữa → nền ambient (blob) như trước.
+
+---
+
+## 4. Kết quả kiểm thử chức năng (trên máy thật)
+
+| Hạng mục | Kết quả |
+|---|---|
+| `wallpaper.mp4` trên màn hình chính 1920×1080 (sau khi minimize che) | ✅ hiển thị đúng nhân vật tím, đổi frame liên tục, sau icon desktop |
+| `wallpaper.mp4` trên màn hình phụ 1536×864 | ✅ đúng màu (khớp ffmpeg BT.709 limited), 30,0 fps |
+| Chế độ span (`--span`, 3456×1152) | ✅ trải cả 2 màn hình |
+| Fill / Fit / Center / Stretch (video 4:3 800×600 trên 1536×864) | ✅ Fill crop kín, Fit pillarbox 192×…, Center 800×600 giữa màn hình, nền `0x0b0e17` |
+| Video xoay 90° (display matrix) | ✅ hiển thị dọc đúng hướng (so khớp với ffmpeg auto-rotate) |
+| Flip H | ✅ ảnh lật đúng (PSNR 36,8 dB so với hflip của ảnh gốc) |
+| Brightness 1.4 / Contrast 1.2 / Sat 0.4 / Hue 40° / Gamma 1.3 | ✅ áp dụng, `adjust_frames == frames`, khớp bản legacy |
+| Pause → Resume qua state file | ✅ hình đứng yên khi pause, CPU 0 ms/s; resume phát tiếp không nhảy |
+| Speed 2× / 0,5× | ✅ 60 fps / 15 fps (đo frame count) |
+| Lặp lại cuối phim (clip 3 s chạy 8 s) | ✅ 364 frame / 12 s, không gián đoạn |
+| Resize cửa sổ (WM_SIZE) | ✅ swapchain + VPP tạo lại, hình vẫn đúng |
+| `--legacy-video` (đường dẫn cũ) | ✅ vẫn hoạt động (fallback layered) |
+| File chỉ có audio (không decode video được) | ✅ rơi về ambient wallpaper, không đen |
+| `--ready-event` (bàn giao không chớp của Manager) | ✅ báo sau 276 ms, sau khi frame 1 đã Present |
+| Chạy dài 34 s `wallpaper.mp4` | ✅ 1021 frame (30,03 fps), RAM/handle/thread phẳng (Priv ~173–175 MB, Handle 1336, Thread 28) |
+
+---
+
+## 5. Benchmark sau khi sửa
+
+Điều kiện: máy đang chạy thêm Manager UI + worker ảnh của người dùng nên CPU nền cao hơn lần đo trước; các số dưới đây là **số đo lại sau khi hình đã hiển thị thật** (bản v0.3.0 trước đây hiển thị đen, số cũ không còn hiệu lực).
+`frame-rust`: `frame-tools.exe run-video … --no-pause --synthetic` (1 màn 1920×1080).
+
+### A/B trên cùng binary: `--legacy-video` (cũ) vs D3D11VA + swapchain (mới) — 1080p30, 3 vòng
+
+Nguồn: `bench/results/video-ab-legacy-vs-optimized.json`.
+
+| Chỉ số | Legacy (D2D, CPU convert) | Mới (D3D11VA + VPP) | Cải thiện |
 |---|---:|---:|---:|
-| **CPU** (ms/s, 1 core = 1000) | **1.130,86** | **25,39** | **44,5× ít CPU hơn** |
-| Working Set p50 | 167,16 MB | 11,43 MB | **14,6× thấp hơn** |
-| Private Commit p50 | 243,71 MB | 177,38 MB | **1,37× thấp hơn** |
-| Peak Working Set | 206,50 MB | 57,42 MB | **3,6× thấp hơn** |
-| GPU Engine p50 | 5,59% | 12,39% | 2,2× cao hơn (chuyển việc từ CPU sang GPU) |
-| Dedicated VRAM | 29,5 MB | 155,01 MB | 5,3× cao hơn (surface giải mã D3D11VA) |
+| CPU ms/s | 910,16 | **33,20** | **27,4×** |
+| Working Set p50 | 166,76 MB | **10,88 MB** | **15,3×** |
+| Private Commit p50 | 239,84 MB | **177,25 MB** | 1,35× |
+| Peak Working Set | 207,43 MB | **56,86 MB** | 3,65× |
+| GPU Engine p50 | 10,28% | 18,69% | dùng GPU nhiều hơn (đúng thiết kế) |
+| Dedicated VRAM | 29,5 MB | 155,0 MB | cao hơn (DPB của MF) |
 
-> Với triệu chứng **30% CPU** của bạn (máy ~4 luồng), mức tiêu thụ tương ứng sau tối ưu là **~0,7% CPU**.
+### So với `frame-rust` v3.0.0
 
----
+Nguồn: `bench/results/video-wallpaper-1080p30.json`, `bench/results/video-wallpaper-1080p60.json` (xen kẽ A/B/A/B, 10 s/vòng).
 
-## 4. So sánh trực tiếp `frame-blood` vs `frame-rust` v3.0.0 (Windows, 1080p)
+| Chỉ số | 1080p30 frame-blood | 1080p30 frame-rust | Tỷ lệ | 1080p60 frame-blood | 1080p60 frame-rust | Tỷ lệ |
+|---|---:|---:|---:|---:|---:|---:|
+| CPU ms/s | **39,06** | 71,88 | **1,84×** | **72,66** | 127,34 | **1,75×** |
+| Working Set p50 | **10,99 MB** | 18,48 MB | **1,68×** | **11,51 MB** | 19,59 MB | **1,70×** |
+| Private Commit p50 | **177,59 MB** | 274,05 MB | **1,54×** | **178,35 MB** | 276,17 MB | **1,55×** |
+| Peak Working Set | **52,16 MB** | 211,72 MB | **4,06×** | **59,06 MB** | 212,49 MB | **3,60×** |
+| GPU Engine p50 | **18,68%** | 25,30% | **1,35×** | **36,49%** | 44,67% | **1,22×** |
+| Dedicated VRAM | 155,0 MB | 42,95 MB | 0,28× | 155,0 MB | 44,34 MB | 0,29× |
 
-`frame-rust`: `frame-tools.exe run-video <video> --fps N --no-pause --synthetic` (ghim 1 màn hình 1920×1080 để so sánh công bằng 1-1 với 1 worker của frame-blood).
-Nguồn: `bench/results/video-wallpaper-1080p30.json`, `bench/results/video-wallpaper-1080p60.json` (3 vòng xen kẽ A/B/A/B, 10 giây/vòng, CPU `GetProcessTimes`, RAM `GetProcessMemoryInfo`, GPU `\GPU Engine(*)` + `\GPU Process Memory(*)`).
-
-### 1080p30 H.264
-
-| Chỉ số | frame-blood | frame-rust | Tỷ lệ (cao hơn = frame-blood tốt hơn) |
-|---|---:|---:|---:|
-| **CPU ms/s** | **26,56** | **98,44** | **3,71×** |
-| Working Set p50 | 11,00 MB | 18,63 MB | **1,69×** |
-| Private Commit p50 | 175,79 MB | 274,07 MB | **1,56×** |
-| Peak Working Set | 57,29 MB | 211,67 MB | **3,69×** |
-| GPU Engine p50 | 12,26% | 25,52% | **2,08×** |
-| Dedicated VRAM | 153,50 MB | 42,94 MB | 0,28× (thấp hơn) |
-
-### 1080p60 H.264
-
-| Chỉ số | frame-blood | frame-rust | Tỷ lệ |
-|---|---:|---:|---:|
-| **CPU ms/s** | **55,47** | **172,66** | **3,11×** |
-| Working Set p50 | 11,78 MB | 19,49 MB | **1,65×** |
-| Private Commit p50 | 176,31 MB | 276,28 MB | **1,57×** |
-| Peak Working Set | 59,38 MB | 212,54 MB | **3,58×** |
-| GPU Engine p50 | 22,88% | 48,42% | **2,12×** |
-| Dedicated VRAM | 153,12 MB | 44,30 MB | 0,29× (thấp hơn) |
-
-### Runtime khác & GPU benchmark (`bench/results/bench-windows-final.json`)
-
-| Chỉ số | frame-blood | frame-rust | Tỷ lệ |
-|---|---:|---:|---:|
-| Scene worker 30 FPS — CPU | 19,53 ms/s | 46,88 ms/s | **2,40×** |
-| Scene worker 30 FPS — Private Commit | 47,16 MB | 168,02 MB | **3,56×** |
-| D3D12 headless 1920×1080 | 0,0876 ms/frame (**11.418 FPS**) | — | WARP=False, RX 5500M |
-| Binary `frame-blood-worker.exe` | **726 KB** | `frame-tools.exe` 15,1 MB + `libmpv-2.dll` 103,6 MB | **165× nhỏ hơn** |
+Ghi chú trung thực: tỷ lệ CPU so với `frame-rust` giảm từ 3,7× (đo trên bản lỗi màn hình đen, máy rảnh) xuống ~1,8× khi đã Present thật và máy đang có tải; phần CPU còn lại chủ yếu là thread giải mã của MFT H.264 (~9,8 ms/s) + `VideoProcessorBlt` + `Present`. **Mục tiêu 10× CPU so với frame-rust không đạt với Media Foundation** (đã giải thích trong báo cáo trước: floor của `IMFSourceReader` D3D11VA ~21 ms/s + 135 MB VRAM); hướng đạt 10× là tự viết đường D3D12 Video Decode + parser H.264 như đã nêu.
 
 ---
 
-## 5. Về mục tiêu "ít nhất 10× so với frame-rust"
-
-**Đạt được:**
-- **≥10× so với phiên bản frame-blood cũ** (nguyên nhân trực tiếp của 30% CPU): **44,5× CPU**, **14,6× Working Set**, **3,6× Peak WS**.
-- **3,1–3,7× CPU, 1,6–1,7× RAM làm việc, 1,6× Private Commit, 2,1× GPU, 3,6× Peak WS** so với `frame-rust` v3.0.0 ở 1 màn hình 1080p.
-- Trên máy 2 màn hình thực tế, `frame-rust` chạy 2 tiến trình mpv (~133 ms CPU/s), trong khi 1 worker span của frame-blood vẫn ~26 ms/s → **~5× CPU**.
-
-**Giới hạn vật lý đo được (không đạt 10× CPU so với frame-rust khi dùng Media Foundation):**
-Một chương trình tối thiểu *chỉ* gọi `IMFSourceReader` D3D11VA `ReadSample` rồi thả sample ngay (`/tmp/mf_floor.cpp`, không VPP, không DComp, không present) vẫn tiêu thụ **21,39 ms CPU/s** và **135,66 MB dedicated VRAM** trên máy này. Phần còn lại của worker (~5–15 ms/s, ~17 MB VRAM) là VPP + DComp. Nghĩa là:
-- Để xuống ≤ 9,8 ms/s (10× của 98,44 ms/s) **không thể** nếu vẫn dùng `IMFSourceReader` + MF H.264 MFT.
-- Lối đi duy nhất để đạt ≥10× CPU **và** ≤43 MB VRAM là thay MF bằng **D3D12 Video Decode (D3D12VA) trực tiếp + parser H.264 NALU/SPS/PPS tối giản + D3D12 VideoProcessor + DComp surface** (giống cách mpv tự quản lý surface pool thay vì để MF MFT cấp phát DPB ~100 MB). Đây là một viết lại đáng kể, cần đánh giá riêng.
-
-**VRAM:** MF H.264 D3D11VA MFT cấp phát DPB ~135 MB cố định (đo ở chương trình floor), cao hơn surface pool ~43 MB của mpv. Các cờ gợi ý `MF_MT_DECODER_MAX_DPB_COUNT` / `MF_MT_OUTPUT_BUFFER_NUM` đã thử nhưng không làm giảm VRAM trên Windows 11 driver 32.0.21045.5002.
-
----
-
-## 6. Tái lập phép đo
+## 6. Cờ chẩn đoán & cách tái lập
 
 ```powershell
-# Build (tự động cập nhật SHA256SUMS.txt)
+# Build lại toàn bộ (tự cập nhật dist\windows-x64\SHA256SUMS.txt)
 .\windows\build-windows.ps1 -SkipTests
 
-# Video wallpaper CPU/RAM/GPU so sánh trực tiếp (Python, có GPU counters)
+# Chạy thử trực tiếp với wallpaper.mp4
+dist\windows-x64\frame-blood-worker.exe wallpaper.mp4 --fps 30 --seconds 10 --no-pause --no-tray
+# → thêm --video-diag <json> để xem stream_cs/output_cs/rotation/frames/adjust_frames/...
+# → thêm --legacy-video để ép đường dẫn MF RGB32 + Direct2D cũ (đối chứng)
+# → --align 0..3 (0 Fill, 1 Fit, 2 Stretch, 3 Center), --flip-h/--flip-v, --speed 2.0
+
+# Benchmark video CPU/RAM/GPU so với frame-rust
 python bench\scripts\bench_video_windows.py --repeats 3 --duration 10 --warmup 3 `
     --out bench\results\video-wallpaper-1080p30.json
 python bench\scripts\bench_video_windows.py --video bench\fixtures\data\video\clip_1080p60.mp4 --fps 60 `
     --repeats 2 --duration 10 --warmup 3 --out bench\results\video-wallpaper-1080p60.json
-
-# A/B trước-sau trên cùng binary
-frame-blood-worker.exe "<video>" --fps 30 --no-pause --no-tray --legacy-video   # đường dẫn cũ
-frame-blood-worker.exe "<video>" --fps 30 --no-pause --no-tray                 # D3D11VA + DComp
-
-# Bộ benchmark Windows đầy đủ (CLI + scene/video worker + D3D12 GPU)
-.\windows\bench-windows.ps1 -RustDir C:\Users\trun9\frame-rust-bin -DurationSec 8 -Repeats 2 `
-    -OutJson bench\results\bench-windows-final.json
 ```
 
-**Chẩn đoán chi tiết:** thêm `--video-diag <path>` vào `frame-blood-worker.exe` để xuất JSON số frame đã present, `decode_ms`, `blt_ms`, `present_ms`, số lần tạo input/output view.
+`--video-diag` xuất JSON: `d3d11_active`, `d3d11_error`, `frames`, `swapchain_frames`, `adjust_frames`, `rotation_deg`, `stream_cs`, `output_cs`, `decode_ms`, `blt_ms`, `present_ms`, `out_view_creates`, `in_view_creates`.
+
+Biên dịch lại shader màu (chỉ khi sửa `windows/fb_color.hlsl`):
+```powershell
+fxc /nologo /T vs_5_0 /E VSMain /O3 /WX /Vn kFbColorVS /Fh fb_color_vs.h fb_color.hlsl
+fxc /nologo /T ps_5_0 /E PSMain /O3 /WX /Vn kFbColorPS /Fh fb_color_ps.h fb_color.hlsl
+```
+
+### File thay đổi chính
+
+| File | Nội dung |
+|---|---|
+| `windows/fb_video_d3d11.{hpp,cpp}` | Viết lại đường dẫn video: swapchain flip-discard, màu sắc, crop/letterbox, xoay, PAR, shader chỉnh màu, đồng hồ PTS, pause/speed/loop/resize |
+| `windows/fb_color.hlsl`, `windows/fb_color_{vs,ps}.h` | Shader chỉnh màu GPU + bytecode DXBC nhúng |
+| `windows/fb_worker_live.cpp` | Attach direct-comp cho video, fallback layered, vòng lặp chờ theo PTS (MsgWait), shift clock khi pause, diag |
+| `pkg/desktop/c/desktop_win.c` | `WS_EX_NOREDIRECTIONBITMAP` cho mọi embed mode khi `direct_comp=true` |
+| `windows/build-windows.ps1` | Bỏ `dcomp.lib` (không còn DirectComposition) |
+| `bench/scripts/bench_video_windows.py`, `bench/results/video-*.json` | Harness + số đo sau khi sửa |
+
+---
+
+## 7. Giới hạn còn lại
+
+- **VRAM**: MF H.264 D3D11VA MFT cấp phát DPB ~155 MB cố định cho 1080p; `frame-rust` (mpv) chỉ ~43 MB. Các cờ `MF_MT_DECODER_MAX_DPB_COUNT` / `MF_MT_OUTPUT_BUFFER_NUM` không có tác dụng với MFT này.
+- **HDR10/HLG**: đã map đúng không gian màu nguồn nhưng chưa có file HDR để kiểm chứng tone-map về SDR.
+- **Codec ngoài H.264/HEVC do MF cung cấp** (VP9/AV1 trong MP4) phụ thuộc gói codec của Windows; nếu MF không hỗ trợ, worker tự rơi về đường dẫn cũ rồi ambient.
