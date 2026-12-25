@@ -118,6 +118,8 @@ $C23Flags = @(
 
 $Cpp20Flags = @(
     '-c', '-std=c++20', '-fno-exceptions', '-fno-rtti', '-O3', '-march=x86-64-v3',
+    # CI runners ship a newer MSVC STL than Clang; allow the STL<string>/<vector> usage.
+    '-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH',
     '-ffunction-sections', '-fdata-sections', '-fms-runtime-lib=dll',
     '--target=x86_64-pc-windows-msvc',
     '-Wall', '-Wextra', '-Werror',
